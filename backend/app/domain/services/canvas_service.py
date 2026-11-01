@@ -23,7 +23,13 @@ from app.domain.models.pricing import PriceRule
 from app.domain.models.project import Project
 from app.domain.models.script import ScriptEpisode, ScriptScene
 from app.domain.models.user import AppUser
-from app.domain.services import asset_service, project_service, script_service, storyboard_service
+from app.domain.services import (
+    asset_service,
+    project_service,
+    script_service,
+    storyboard_service,
+    subject_prompt_service,
+)
 from app.errors import Conflict, NotFound, ValidationError
 from app.logging import get_logger
 
@@ -569,7 +575,10 @@ def _asset_node_data(asset: Asset) -> dict[str, Any]:
 
 
 async def _assets_for_episode(
-    session: AsyncSession, project_id: str, segments: list[Any]
+    session: AsyncSession,
+    project_id: str,
+    episode: ScriptEpisode,
+    segments: list[Any],
 ) -> list[Asset]:
     """返回设定资产和本集分镜实际引用的媒体，供资产节点同步。"""
     segment_ids = {str(seg.id) for seg in segments}
@@ -578,6 +587,20 @@ async def _assets_for_episode(
         for seg in segments
         for shot in (getattr(seg, "shots", None) or [])
     }
+    subject_ids: set[str] = set()
+    for cast in episode.cast_json or []:
+        if isinstance(cast, dict) and _txt(cast.get("name")):
+            subject_ids.add(
+                subject_prompt_service.subject_id("character", _txt(cast.get("name")))
+            )
+    for scene in episode.scenes or []:
+        if _txt(scene.location):
+            subject_ids.add(subject_prompt_service.subject_id("scene", _txt(scene.location)))
+    for prop in episode.props_json or []:
+        if isinstance(prop, dict) and _txt(prop.get("name")):
+            subject_ids.add(
+                subject_prompt_service.subject_id("prop", _txt(prop.get("name")))
+            )
     rows = list(
         await session.scalars(
             select(Asset)
@@ -588,8 +611,7 @@ async def _assets_for_episode(
     return [
         asset
         for asset in rows
-        if asset.role in {"character", "scene", "prop"}
-        or str(asset.target_id or "") in segment_ids | shot_ids
+        if str(asset.target_id or "") in subject_ids | segment_ids | shot_ids
         or asset.id in {str(seg.render_asset_id) for seg in segments if seg.render_asset_id}
     ]
 
@@ -623,7 +645,7 @@ async def canvas_from_episode(
 
     # 段没有 episode_id，经 scene 关联；用现成的按集查询，别在画布层再写一遍 join
     segments = await storyboard_service.list_segments_by_episode(session, episode_id)
-    assets = await _assets_for_episode(session, project_id, segments)
+    assets = await _assets_for_episode(session, project_id, episode, segments)
 
     scenes = sorted(episode.scenes, key=lambda s: s.scene_no) if episode.scenes else []
     text_node = cs.make_node(
@@ -849,6 +871,8 @@ def plan_episode_sync(
             by_asset[str(aid)] = n
     summary["assets_added"] = []
     summary["assets_changed"] = []
+    summary["assets_removed"] = []
+    live_assets = {str(asset.id) for asset in assets}
     for i, asset in enumerate(assets):
         data = _asset_node_data(asset)
         node = by_asset.get(str(asset.id))
@@ -872,6 +896,11 @@ def plan_episode_sync(
             summary["assets_changed"].append(
                 {"name": asset.name or asset.id, "fields": diff}
             )
+    for asset_id, node in by_asset.items():
+        data = node.get("data") or {}
+        if asset_id not in live_assets and data.get("source") == "project":
+            ops.append({"op": "delete_node", "id": node["id"]})
+            summary["assets_removed"].append(str(data.get("name") or asset_id))
 
     # ---- 设定区（角色 / 场景 / 道具）----
     # 画布上早先没有设定节点的（老画布），第一次 sync 会补齐；
@@ -969,6 +998,129 @@ async def _find_episode_canvas(
     return None
 
 
+def _prepare_canvas_binding(
+    canvas: Canvas,
+    episode: ScriptEpisode,
+    segments: list[Any],
+    settings: list[dict[str, Any]],
+) -> tuple[Canvas, dict[str, int]]:
+    """给未绑定画布的模板占位节点临时加绑定键，让同步计划能原位复用它们。
+
+    这里只改深拷贝，不直接碰 ORM 对象。真正写库仍由 plan + apply_ops 完成，
+    因此占位节点会进入版本历史，冲突处理也和普通画布保存一致。
+    """
+    working = copy.copy(canvas)
+    doc = copy.deepcopy(canvas.doc_json or cs.blank_doc())
+    nodes = doc.get("nodes") or []
+    reused = {"text": 0, "video": 0, "image": 0}
+
+    text_placeholders = []
+    video_placeholders = []
+    image_placeholders = []
+    for node in nodes:
+        data = node.get("data") or {}
+        kind = node.get("kind")
+        if kind == "text" and not data.get("episode_id"):
+            content = str(data.get("content") or "")
+            title = str(data.get("title") or "")
+            if (
+                not content.strip()
+                or "把这一集的分场与节拍贴到这里" in content
+                or re.match(r"^第\s*\d+\s*集\s*[·｜|]\s*剧本$", title)
+            ):
+                text_placeholders.append(node)
+        elif kind == "video" and not data.get("segment_id"):
+            if not str(data.get("prompt") or "").strip() and not data.get("asset_id"):
+                video_placeholders.append(node)
+        elif kind == "image" and not data.get("subject_kind"):
+            if (
+                not str(data.get("prompt") or "").strip()
+                and not data.get("asset_id")
+                and not data.get("url")
+            ):
+                image_placeholders.append(node)
+
+    if text_placeholders:
+        text_placeholders[0].setdefault("data", {})["episode_id"] = episode.id
+        reused["text"] = 1
+    for node, segment in zip(video_placeholders, segments):
+        node.setdefault("data", {})["segment_id"] = segment.id
+        reused["video"] += 1
+    for node, item in zip(image_placeholders, settings):
+        data = node.setdefault("data", {})
+        data["subject_kind"] = item["kind"]
+        data["subject_key"] = item["data"]["subject_key"]
+        reused["image"] += 1
+
+    working.doc_json = doc
+    return working, reused
+
+
+async def bind_canvas_to_episode(
+    session: AsyncSession,
+    user: AppUser,
+    canvas_id: str,
+    episode_id: str,
+    *,
+    with_settings: bool = True,
+) -> tuple[Canvas, dict[str, Any]]:
+    """把已有未绑定画布绑定到一集，并在原画布内同步，不另建画布。"""
+    canvas = await get_owned(session, user, canvas_id)
+    for node in (canvas.doc_json or {}).get("nodes") or []:
+        bound = str((node.get("data") or {}).get("episode_id") or "")
+        if bound:
+            if bound != episode_id:
+                raise ValidationError("这张画布已经绑定其他剧集，不能直接改绑")
+            synced, report, _ = await sync_canvas_from_episode(
+                session, user, canvas.project_id, episode_id, with_settings=with_settings
+            )
+            return synced, report
+
+    project = await project_service.get_project(session, user.id, canvas.project_id)
+    ratio = str((project.locks_json or {}).get("aspect_ratio") or "9:16")
+    if ratio not in cs.VIDEO_RATIOS:
+        ratio = "9:16"
+    episode = await session.scalar(
+        select(ScriptEpisode)
+        .where(
+            ScriptEpisode.id == episode_id,
+            ScriptEpisode.project_id == canvas.project_id,
+        )
+        .options(selectinload(ScriptEpisode.scenes).selectinload(ScriptScene.beats))
+    )
+    if episode is None:
+        raise NotFound("分集不存在", detail={"episode_id": episode_id})
+    segments = await storyboard_service.list_segments_by_episode(session, episode_id)
+    assets = await _assets_for_episode(session, canvas.project_id, episode, segments)
+    scenes = sorted(episode.scenes, key=lambda scene: scene.scene_no)
+    settings = collect_settings(episode, scenes, segments) if with_settings else []
+    working, reused = _prepare_canvas_binding(canvas, episode, segments, settings)
+    ops, summary, _ = plan_episode_sync(
+        working,
+        episode,
+        segments,
+        assets,
+        ratio,
+        with_settings=with_settings,
+    )
+    synced, report = await apply_ops(
+        session, user, canvas.id, ops, note=f"bind episode {episode.episode_no}"
+    )
+    synced.origin = "from_episode"
+    await session.commit()
+    report.update(
+        {
+            "bound": True,
+            "episode_id": episode.id,
+            "segments": len(segments),
+            "assets": len(assets),
+            "reused_placeholders": reused,
+            "summary": summary,
+        }
+    )
+    return synced, report
+
+
 async def sync_canvas_from_episode(
     session: AsyncSession,
     user: AppUser,
@@ -1010,7 +1162,7 @@ async def sync_canvas_from_episode(
     if episode is None:
         raise NotFound("分集不存在", detail={"episode_id": episode_id})
     segments = await storyboard_service.list_segments_by_episode(session, episode_id)
-    assets = await _assets_for_episode(session, project_id, segments)
+    assets = await _assets_for_episode(session, project_id, episode, segments)
 
     ops, summary, _text_id = plan_episode_sync(
         existing,
@@ -1098,7 +1250,7 @@ async def preview_episode_sync(
         ratio = "9:16"
 
     segments = await storyboard_service.list_segments_by_episode(session, episode_id)
-    assets = await _assets_for_episode(session, canvas.project_id, segments)
+    assets = await _assets_for_episode(session, canvas.project_id, episode, segments)
     ops, summary, _ = plan_episode_sync(
         canvas, episode, segments, assets, ratio, with_settings=with_settings
     )

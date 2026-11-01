@@ -225,17 +225,26 @@ async def canvas_sync(
 
     canvas = await canvas_service.get_owned(session, user, canvas_id)
     doc = canvas.doc_json or {}
+    requested_episode_id = str(payload.get("episode_id") or "").strip()
     episode_id = ""
     for n in doc.get("nodes") or []:
         eid = (n.get("data") or {}).get("episode_id")
         if eid:
             episode_id = str(eid)
             break
+    if not episode_id and requested_episode_id:
+        canvas, report = await canvas_service.bind_canvas_to_episode(
+            session, user, canvas_id, requested_episode_id
+        )
+        data = await _with_prices(session, canvas)
+        return {**data, "report": report, "created": False}
     if not episode_id:
         raise ValidationError(
             "这张画布不是从剧集铺出来的，没有可同步的源",
-            hint="只有 canvas_from_episode 生成的画布才能同步",
+            hint="请选择一集绑定到当前画布",
         )
+    if requested_episode_id and requested_episode_id != episode_id:
+        raise ValidationError("这张画布已经绑定其他剧集，不能直接改绑")
 
     canvas, report, created = await canvas_service.sync_canvas_from_episode(
         session, user, canvas.project_id, episode_id

@@ -66,6 +66,7 @@ function staleLabel(info: CanvasStale): string {
   if (s.settings_removed?.length) bits.push(`删除素材 ${s.settings_removed.length}`)
   if (s.assets_added?.length) bits.push(`新增资产 ${s.assets_added.length}`)
   if (s.assets_changed?.length) bits.push(`资产 ${s.assets_changed.length}`)
+  if (s.assets_removed?.length) bits.push(`移出资产 ${s.assets_removed.length}`)
   return bits.length ? bits.join(' · ') : '项目数据有改动'
 }
 
@@ -266,6 +267,7 @@ function CanvasInner({ projectId }: { projectId: string }) {
   const [busy, setBusy] = useState(false)
   const [projectName, setProjectName] = useState('')
   const [episodeMenu, setEpisodeMenu] = useState(false)
+  const [episodeMenuMode, setEpisodeMenuMode] = useState<'create' | 'bind'>('create')
   const [pendingKind, setPendingKind] = useState<string | null>(null)
   const [selMenu, setSelMenu] = useState<{ x: number; y: number } | null>(null)
   const [nodeMenu, setNodeMenu] = useState<{ id: string; x: number; y: number } | null>(null)
@@ -473,6 +475,13 @@ function CanvasInner({ projectId }: { projectId: string }) {
   /** 双向同步前先保存画布；回写后端会再用项目真值整理一次绑定节点。 */
   const handleSyncCanvas = useCallback(async (direction: 'to_canvas' | 'to_project') => {
     if (!activeId || syncingCanvas) return
+    const bound = doc.nodes.some((node) => Boolean(node.data.episode_id))
+    if (!bound) {
+      setEpisodeMenuMode('bind')
+      setEpisodeMenu(true)
+      notify('先选择当前画布对应的剧集', 'warn')
+      return
+    }
     if (doc.saveState === 'dirty' || doc.saveState === 'saving') {
       const ok = await doc.save({ note: `before ${direction} sync` })
       if (!ok) {
@@ -894,6 +903,36 @@ function CanvasInner({ projectId }: { projectId: string }) {
       notify(e instanceof ApiError ? e.message : '生成失败', 'bad')
     } finally {
       setBusy(false)
+    }
+  }
+
+  const bindCurrentCanvas = async (episodeId: string) => {
+    if (!activeId || !episodeId) return
+    if (doc.saveState === 'dirty' || doc.saveState === 'saving') {
+      const ok = await doc.save({ note: 'before episode binding' })
+      if (!ok) {
+        notify('画布尚未保存，先处理保存冲突再绑定剧集', 'warn')
+        return
+      }
+    }
+    setBusy(true)
+    setSyncingCanvas(true)
+    try {
+      const data = await api.post<{ report?: { reused_placeholders?: Record<string, number> } }>(
+        `/canvases/${activeId}/sync`,
+        { direction: 'to_canvas', episode_id: episodeId },
+      )
+      await doc.reload()
+      await loadList()
+      setStaleInfo(null)
+      const reused = Object.values(data.report?.reused_placeholders ?? {}).reduce((a, b) => a + b, 0)
+      notify(reused ? `已绑定剧集，并复用 ${reused} 个模板节点` : '已绑定剧集并同步到当前画布')
+      window.setTimeout(() => void flow.fitView({ padding: 0.18, maxZoom: 1, duration: 360 }), 120)
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : '绑定剧集失败', 'bad')
+    } finally {
+      setBusy(false)
+      setSyncingCanvas(false)
     }
   }
 
@@ -1534,7 +1573,16 @@ function CanvasInner({ projectId }: { projectId: string }) {
               <TopActionRow name="grid" label="整理对齐" onClick={() => { setActionsOpen(false); tidyNodes() }} />
               <TopActionRow name="image" label="按比例预设重排" onClick={() => { setActionsOpen(false); void relayoutByPreset() }} />
               <TopActionRow name="download" label="导入工程" onClick={() => { setActionsOpen(false); fileRef.current?.click() }} />
-              <TopActionRow name="grid" label="按分集铺开" disabled={episodes.length === 0} onClick={() => { setActionsOpen(false); setEpisodeMenu(true) }} />
+              <TopActionRow
+                name="grid"
+                label="新建分集画布"
+                disabled={episodes.length === 0}
+                onClick={() => {
+                  setActionsOpen(false)
+                  setEpisodeMenuMode('create')
+                  setEpisodeMenu(true)
+                }}
+              />
               <div className="mx-2 my-1 border-t border-white/[0.07]" />
               <TopActionRow name="link" label="分享画布" onClick={() => { setActionsOpen(false); handleShare() }} />
               <TopActionRow name="diamond" label="开通会员" onClick={() => { setActionsOpen(false); notify('会员中心即将上线', 'warn') }} />
@@ -1658,9 +1706,13 @@ function CanvasInner({ projectId }: { projectId: string }) {
         资产
       </button>
 
-      {/* 分集铺开菜单 */}
+      {/* 选择分集：既可新建一张画布，也可给当前模板画布补绑定 */}
       {episodeMenu && (
         <div className="absolute bottom-16 left-1/2 z-30 max-h-56 w-56 -translate-x-1/2 overflow-auto rounded-2xl bg-[#1b1b1b]/95 p-1.5 shadow-[0_16px_40px_rgba(0,0,0,0.55)] backdrop-blur">
+          <div className="flex items-center justify-between px-2 py-1.5 text-[10px] text-ink-faint">
+            <span>{episodeMenuMode === 'bind' ? '绑定到当前画布' : '新建分集画布'}</span>
+            <button onClick={() => setEpisodeMenu(false)} className="text-ink-dim hover:text-ink">关闭</button>
+          </div>
           {episodes.length === 0 ? (
             <p className="px-2 py-1.5 text-[11px] text-ink-faint">还没有分集</p>
           ) : (
@@ -1669,7 +1721,8 @@ function CanvasInner({ projectId }: { projectId: string }) {
                 key={e.id}
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] text-ink-dim hover:bg-white/[0.08] hover:text-ink"
                 onClick={() => {
-                  void createFromEpisode(e.id)
+                  if (episodeMenuMode === 'bind') void bindCurrentCanvas(e.id)
+                  else void createFromEpisode(e.id)
                   setEpisodeMenu(false)
                 }}
               >

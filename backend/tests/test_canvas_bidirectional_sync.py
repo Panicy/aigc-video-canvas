@@ -3,6 +3,7 @@ from types import SimpleNamespace as NS
 from app.domain.services.canvas_service import (
     _episode_payload_from_canvas,
     _episode_text_data,
+    _prepare_canvas_binding,
     _shots_from_canvas_prompt,
 )
 
@@ -84,3 +85,40 @@ def test_canvas_shot_prompt_round_trips_canonical_fields() -> None:
 
 def test_freeform_h3_prompt_is_not_guessed_into_shots() -> None:
     assert _shots_from_canvas_prompt("镜头跟随人物冲出仓库，风声持续增强。") is None
+
+
+def test_binding_reuses_template_placeholders_without_mutating_saved_doc() -> None:
+    canvas = NS(
+        doc_json={
+            "nodes": [
+                {
+                    "id": "text-1",
+                    "kind": "text",
+                    "data": {
+                        "title": "第 1 集 · 剧本",
+                        "content": "（把这一集的分场与节拍贴到这里，或让智能体先写一版）",
+                    },
+                },
+                {"id": "video-1", "kind": "video", "data": {"prompt": ""}},
+                {"id": "image-1", "kind": "image", "data": {"prompt": ""}},
+                {"id": "custom", "kind": "text", "data": {"content": "用户自己的备注"}},
+            ],
+            "edges": [],
+        }
+    )
+    episode = NS(id="episode-1")
+    segment = NS(id="segment-1")
+    setting = {
+        "kind": "character",
+        "data": {"subject_key": "林遥"},
+    }
+
+    working, reused = _prepare_canvas_binding(canvas, episode, [segment], [setting])
+    nodes = {node["id"]: node for node in working.doc_json["nodes"]}
+
+    assert reused == {"text": 1, "video": 1, "image": 1}
+    assert nodes["text-1"]["data"]["episode_id"] == "episode-1"
+    assert nodes["video-1"]["data"]["segment_id"] == "segment-1"
+    assert nodes["image-1"]["data"]["subject_key"] == "林遥"
+    assert "episode_id" not in canvas.doc_json["nodes"][0]["data"]
+    assert "episode_id" not in nodes["custom"]["data"]
