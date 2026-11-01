@@ -19,7 +19,7 @@ from app.errors import NotFound, ValidationError
 
 # MiniMax H3 单次生成上限。场次可由多个生成段组成。
 MAX_SEGMENT_SECONDS = 15
-H3_DURATIONS = (4, 5, 6, 8, 10, 12, 15)
+H3_DURATIONS = tuple(range(4, 16))
 
 
 # ---------------- 读 ----------------

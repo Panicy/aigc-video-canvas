@@ -70,7 +70,7 @@ NODE_SPECS: dict[str, dict[str, Any]] = {
 # 视频节点支持的档位（与 catalog / compshare provider 对齐）
 VIDEO_RESOLUTIONS = ["480P", "768P", "1080P", "2K", "4K"]
 VIDEO_RATIOS = ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
-VIDEO_DURATIONS = [4, 5, 6, 8, 10, 12, 15]
+VIDEO_DURATIONS = list(range(4, 16))
 
 # 机位预设：景别 + 视角 + 运镜 的组合。
 # 对齐 beefTV「3D 导演台」那套机位名（正面中景 / 侧面跟拍 / 45°俯拍 / 低角度仰拍 / 过肩 / 鸟瞰…），

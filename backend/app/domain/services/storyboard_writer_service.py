@@ -23,7 +23,7 @@ log = get_logger(__name__)
 SKILL_NAME = "sd-storyboard-engine"
 SKILL_VERSION = "7.4.26"
 MAX_SEGMENT_SECONDS = 15
-H3_DURATIONS = (4, 5, 6, 8, 10, 12, 15)
+H3_DURATIONS = tuple(range(4, 16))
 MAX_SKILL_BRIEF_CHARS = 21000
 
 _BRIEF_CACHE: dict[str, str] = {}

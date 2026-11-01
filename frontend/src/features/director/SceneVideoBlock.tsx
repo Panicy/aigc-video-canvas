@@ -18,7 +18,7 @@ import type { useGeneration } from '@/features/generation/useGeneration'
 import SeamPanel from '@/features/director/SeamPanel'
 
 /** H3 支持的时长档位（catalog 里 minimax-h3 的 durations） */
-const DURATIONS = [4, 5, 6, 8, 10, 12, 15]
+const DURATIONS = Array.from({ length: 12 }, (_, index) => index + 4)
 
 const RESOLUTION_LABELS: Record<string, string> = {
   '480P': '480P · 原生 / 省点',
@@ -838,7 +838,11 @@ export default function SceneVideoBlock({
               <label className="flex items-center gap-1">
                 时长
                 <span className="rounded border border-border px-2 py-1 font-mono text-ink-dim">
-                  {duration ? `${duration}s` : '非法'}
+                  {duration
+                    ? `${duration}s`
+                    : seg?.target_duration_s
+                      ? `${Math.round(seg.target_duration_s)}s · 需重拆`
+                      : '未设置'}
                 </span>
               </label>
               {duration > 0 && (

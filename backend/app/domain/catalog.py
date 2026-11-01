@@ -84,7 +84,8 @@ MOCK_IMAGE_MODEL = "mock-image-1"
 
 VIDEO_RESOLUTIONS = ["480P", "768P", "1080P", "2K", "4K"]
 VIDEO_RATIOS = ["9:16", "16:9", "1:1", "4:3", "3:4", "21:9", "adaptive"]
-VIDEO_DURATIONS = [4, 5, 6, 8, 10, 12, 15]
+# H3 接口接受整数秒。产品仍按老李技能把单个生成段锁在 15 秒内。
+VIDEO_DURATIONS = list(range(4, 16))
 
 # 点/秒。可按后台改（price_rule 里 unit=second）。
 # 参考：H3 平台侧 480P=5 / 768P=10 / 1080P=19 / 2K=20 / 4K=22 积分每秒，

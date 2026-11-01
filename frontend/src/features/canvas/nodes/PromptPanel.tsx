@@ -234,7 +234,7 @@ export function VideoSettingsMenu({
   onMute: (v: boolean) => void
   onCompliance: (v: boolean) => void
 }) {
-  const durations = [4, 5, 6, 8, 10, 12, 15]
+  const durations = Array.from({ length: 12 }, (_, index) => index + 4)
   return (
     <div className="w-[320px] p-3">
       <div className="mb-1.5 text-[11px] text-ink-faint">比例</div>
