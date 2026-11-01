@@ -30,7 +30,7 @@ class FakeStreamClient:
 
 @pytest.mark.asyncio
 async def test_write_episode_streams_and_revises_the_previous_draft() -> None:
-    client = FakeStreamClient([_script(30), _script(380)])
+    client = FakeStreamClient([_script(250), _script(380)])
     with patch(
         "app.domain.services.agent_service._client_for",
         new=AsyncMock(return_value=client),
@@ -53,14 +53,14 @@ async def test_write_episode_streams_and_revises_the_previous_draft() -> None:
     assert client.calls[1]["max_tokens"] == writer._revision_max_tokens(90)
     assert client.calls[0]["max_tokens"] < 3000
     assert client.calls[1]["max_tokens"] < client.calls[0]["max_tokens"]
-    assert client.calls[1]["temperature"] == 0.2
+    assert client.calls[1]["temperature"] == 0.1
     retry_prompt = client.calls[1]["messages"][-1]["content"]
     assert "待修订正文" in retry_prompt
     assert "2~3 场" in retry_prompt
     assert "90~94 秒" in retry_prompt
     assert "整份输出控制在" in retry_prompt
     assert "不得贴着下限" in retry_prompt
-    assert _script(30) in retry_prompt
+    assert _script(250) in retry_prompt
     assert client.calls[1]["messages"][0]["content"] == writer._revision_system_prompt(expand=True)
     assert "不得删除或缩短" in retry_prompt
     assert "项目故事约束" not in client.calls[0]["messages"][-1]["content"]
@@ -131,6 +131,10 @@ async def test_write_episode_rejects_extremely_overlong_draft() -> None:
 
     assert text == ""
     assert "未通过时长门禁" in warning
+    retry_prompt = client.calls[1]["messages"][-1]["content"]
+    assert "上一版作废" in retry_prompt
+    assert "只根据分集大纲从零重写" in retry_prompt
+    assert _script(1200) not in retry_prompt
 
 
 @pytest.mark.asyncio

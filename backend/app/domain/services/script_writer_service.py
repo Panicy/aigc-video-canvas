@@ -441,8 +441,26 @@ def _retry_prompt(
         revision_head
         + f"上一版预估 {est} 秒、{previous_beats} 个节拍、台词 {dialogue_chars} 字，"
         f"低于 {lo}~{hi} 秒范围。不得删除或缩短已有有效节拍；"
-        f"至少新增 {max(2, (aim_lo - est + 2) // 3)} 个能推进因果的动作、对话或反应节拍，"
+        f"新增 {max(2, (aim_lo - est + 2) // 3)}~"
+        f"{max(4, (aim_lo - est + 2) // 3 + 3)} 个能推进因果的动作、对话或反应节拍，"
         "补足开场压力、冲突升级与结尾钩子，不要机械拉长原句。"
+    )
+
+
+def _extreme_retry_prompt(
+    *,
+    original_prompt: str,
+    est: int,
+    target_duration_s: int,
+) -> str:
+    """偏差过大时舍弃坏稿，避免模型继续模仿数分钟的文本。"""
+    lo, hi = duration_bounds(target_duration_s)
+    return (
+        original_prompt
+        + "\n\n【上一版作废】\n"
+        + f"上一版预估 {est} 秒，与 {lo}~{hi} 秒门禁偏差过大。"
+        "不得续写、复述或模仿上一版；只根据分集大纲从零重写一份完整正文。"
+        "严格遵守上面的场次、节拍、字符和时长上限，达到上限立即结束。"
     )
 
 
@@ -461,12 +479,12 @@ def _output_char_bounds(target_duration_s: int) -> tuple[int, int]:
 
 def _script_max_tokens(target_duration_s: int) -> int:
     """首版只留一集正文所需输出量，避免模型把 90 秒写成数分钟。"""
-    return max(1400, min(5200, int(target_duration_s * 28)))
+    return max(1200, min(4200, int(target_duration_s * 20)))
 
 
 def _revision_max_tokens(target_duration_s: int) -> int:
     """修订稿应比首版更短；当前可选模型均使用无思考正文通道。"""
-    return max(1200, min(4800, int(target_duration_s * 24)))
+    return max(1100, min(3600, int(target_duration_s * 17)))
 
 
 def _revision_system_prompt(*, expand: bool = False) -> str:
@@ -474,7 +492,8 @@ def _revision_system_prompt(*, expand: bool = False) -> str:
     if expand:
         return (
             "你是短剧剧本扩写师。严格保留输入剧本全部有效事件与台词，不得删减或缩写。"
-            "只新增能推进因果、冲突或人物反应的节拍来补足指定时长，保持原有专业剧本格式。"
+            "只新增能推进因果、冲突或人物反应的节拍来补足指定时长，"
+            "绝对不得超过用户给出的总节拍数和字符上限，保持原有专业剧本格式。"
             "只输出完整剧本正文；不要输出思考过程、说明、代码块或验收报告。"
         )
     return (
@@ -581,7 +600,7 @@ async def write_episode(
             )
             async for event in client.stream(
                 [{"role": "system", "content": active_system_prompt}, {"role": "user", "content": prompt}],
-                temperature=0.45 if attempt == 0 else 0.2,
+                temperature=0.35 if attempt == 0 else 0.1,
                 max_tokens=(
                     _script_max_tokens(target_duration_s)
                     if attempt == 0
@@ -618,11 +637,18 @@ async def write_episode(
                 time.monotonic() - attempt_started_at,
                 "重写" if attempt + 1 < version_limit else "停止本轮",
             )
-            prompt = _retry_prompt(
-                previous_text=text,
-                est=est,
-                target_duration_s=target_duration_s,
-            )
+            if est > hi * 2 or (0 < est < lo * 0.7):
+                prompt = _extreme_retry_prompt(
+                    original_prompt=user_prompt,
+                    est=est,
+                    target_duration_s=target_duration_s,
+                )
+            else:
+                prompt = _retry_prompt(
+                    previous_text=text,
+                    est=est,
+                    target_duration_s=target_duration_s,
+                )
             continue
         except Exception as exc:  # noqa: BLE001
             last = str(exc)
