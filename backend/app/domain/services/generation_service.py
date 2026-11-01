@@ -586,6 +586,11 @@ async def submit_video(
     )
     task.idempotency_key = key
     session.add(task)
+    if segment is not None:
+        # 记住这个生成段实际采用的模型参数，下一次打开或重试时恢复用户选择。
+        segment.model = model_name
+        segment.resolution = resolution
+        segment.ratio = ratio
     await session.flush()
 
     reserved = await billing_service.reserve(

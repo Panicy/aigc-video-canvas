@@ -101,12 +101,12 @@ VIDEO_MODELS: list[dict[str, Any]] = [
     {
         "provider": "compshare",
         "model": "MiniMax-H3",
-        "label": "MiniMax H3（2K 原生 · 24fps）",
+        "label": "MiniMax H3（768P 原生 · 可超分至 4K）",
         "resolutions": VIDEO_RESOLUTIONS,
         "ratios": VIDEO_RATIOS,
         "durations": VIDEO_DURATIONS,
         "points_per_second": VIDEO_POINTS_PER_SECOND,
-        "note": "单次最长 15s；长场次按 D 锁拆成多个生成段",
+        "note": "480P / 768P 原生；1080P / 2K / 4K 为超分档；单次最长 15s",
     },
     {
         "provider": "compshare",

@@ -362,6 +362,7 @@ export type SceneVideoPlan = {
     target_duration_s: number
     ratio: string
     model: string
+    resolution: string
     render_asset_id: string | null
   } | null
   /** 还没拆镜时为 true —— 这时 segments 为空，得先「自动拆镜」 */
@@ -374,6 +375,7 @@ export type SceneVideoPlan = {
     target_duration_s: number
     ratio: string
     model: string
+    resolution: string
     render_asset_id: string | null
     shots: {
       shot_no: number

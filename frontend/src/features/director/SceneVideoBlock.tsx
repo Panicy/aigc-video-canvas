@@ -20,6 +20,14 @@ import SeamPanel from '@/features/director/SeamPanel'
 /** H3 支持的时长档位（catalog 里 minimax-h3 的 durations） */
 const DURATIONS = [4, 5, 6, 8, 10, 12, 15]
 
+const RESOLUTION_LABELS: Record<string, string> = {
+  '480P': '480P · 原生 / 省点',
+  '768P': '768P · 原生 / 推荐',
+  '1080P': '1080P · 超分',
+  '2K': '2K · 超分',
+  '4K': '4K · 超分',
+}
+
 const ROUTE_LABELS: Record<string, string> = {
   drama: '文戏拆镜',
   combat: '动作拆镜',
@@ -117,6 +125,7 @@ export default function SceneVideoBlock({
   const [showStoryboardPrompt, setShowStoryboardPrompt] = useState(false)
   const [segIdx, setSegIdx] = useState(0)
   const [duration, setDuration] = useState(0)
+  const [resolution, setResolution] = useState('768P')
   const [renderUrls, setRenderUrls] = useState<Record<string, string>>({})
   const [frameAssets, setFrameAssets] = useState<Asset[]>([])
   const [framesLoading, setFramesLoading] = useState(false)
@@ -167,6 +176,19 @@ export default function SceneVideoBlock({
   useEffect(() => {
     if (seg) setDuration(pickDuration(seg.target_duration_s))
   }, [seg?.id, seg?.target_duration_s])
+
+  // 分辨率属于生成段参数。切段时恢复该段上次选择；切模型时回退到该模型支持的档位。
+  useEffect(() => {
+    const supported = gen.currentVideoModel?.resolutions ?? ['768P']
+    const saved = seg?.resolution || '768P'
+    setResolution(
+      supported.includes(saved)
+        ? saved
+        : supported.includes('768P')
+          ? '768P'
+          : supported[0] || '768P',
+    )
+  }, [gen.currentVideoModel?.model, seg?.id, seg?.resolution])
 
   // 已生成但不在最近任务列表里的段成片，单独取签名地址
   useEffect(() => {
@@ -324,7 +346,7 @@ export default function SceneVideoBlock({
       {
         prompt: compiled.text,
         segmentId: seg.id,
-        resolution: '768P',
+        resolution,
         duration,
         ratio: seg.ratio || '9:16',
         firstFrameAssetId: feedArgs.firstFrameAssetId,
@@ -799,11 +821,31 @@ export default function SceneVideoBlock({
                 </span>
               )}
               <label className="flex items-center gap-1">
+                分辨率
+                <select
+                  className="field-sm min-w-36 py-1 text-[10px]"
+                  value={resolution}
+                  onChange={(event) => setResolution(event.target.value)}
+                  disabled={running || busy}
+                >
+                  {(gen.currentVideoModel?.resolutions ?? ['768P']).map((value) => (
+                    <option key={value} value={value}>
+                      {RESOLUTION_LABELS[value] ?? value}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="flex items-center gap-1">
                 时长
                 <span className="rounded border border-border px-2 py-1 font-mono text-ink-dim">
                   {duration ? `${duration}s` : '非法'}
                 </span>
               </label>
+              {duration > 0 && (
+                <span className="rounded border border-border px-2 py-1 font-mono text-ink-dim">
+                  预计 {(gen.currentVideoModel?.points_per_second?.[resolution] ?? 0) * duration} 点
+                </span>
+              )}
               {h3Compiling && <span className="text-accent">编译 H3 原生稿并过门禁…</span>}
               {running && (
                 <span className="flex items-center gap-1 text-accent">
