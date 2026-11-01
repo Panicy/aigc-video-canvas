@@ -313,7 +313,8 @@ function CanvasInner({ projectId }: { projectId: string }) {
   const { balance } = useBalance()
 
   const doc = useCanvasDoc(activeId)
-  const [episodeFilter, setEpisodeFilter] = useState('all')
+  // 项目画布同时最多展示两集：既能对照连续性，也避免一次渲染整部剧拖慢画布。
+  const [episodeFilters, setEpisodeFilters] = useState<string[]>([])
   const [showRelations, setShowRelations] = useState(true)
   const [visibleCategories, setVisibleCategories] = useState<Record<GraphCategory, boolean>>({
     episode: true,
@@ -363,10 +364,10 @@ function CanvasInner({ projectId }: { projectId: string }) {
     filterCanvasRef.current = activeId
     if (doc.detail.origin === 'from_project' && graphEpisodeOptions.length > 0) {
       // 大项目先展示第一集的工作链，避免首屏同时挂载上百节点和几百条边。
-      setEpisodeFilter(graphEpisodeOptions[0].id)
+      setEpisodeFilters([graphEpisodeOptions[0].id])
       setShowRelations(true)
     } else {
-      setEpisodeFilter('all')
+      setEpisodeFilters([])
       setShowRelations(true)
     }
   }, [activeId, doc.detail, graphEpisodeOptions])
@@ -381,7 +382,13 @@ function CanvasInner({ projectId }: { projectId: string }) {
           (Array.isArray(n.data.episode_ids) ? n.data.episode_ids[0] : '') ??
           '',
       )
-      if (isProjectGraph && nodeEpisode) setEpisodeFilter(nodeEpisode)
+      if (isProjectGraph && nodeEpisode) {
+        setEpisodeFilters((current) => {
+          if (current.includes(nodeEpisode)) return current
+          if (current.length < 2) return [...current, nodeEpisode]
+          return [current[0], nodeEpisode]
+        })
+      }
       const category = graphCategory(n)
       setVisibleCategories((current) => ({ ...current, [category]: true }))
       doc.onNodesChange([
@@ -440,13 +447,14 @@ function CanvasInner({ projectId }: { projectId: string }) {
   /* 给同类节点编号：卡片标题「图片节点 1 / 视频节点 2」这么来的 */
   const flowNodes = useMemo(() => {
     let candidates = doc.nodes
-    if (isProjectGraph && episodeFilter !== 'all') {
+    if (isProjectGraph && episodeFilters.length > 0) {
+      const selectedEpisodeIds = new Set(episodeFilters)
       const belongsToEpisode = (node: RFNode) => {
         const direct = String(node.data.episode_id ?? '')
         const episodeIds = Array.isArray(node.data.episode_ids)
           ? node.data.episode_ids.map(String)
           : []
-        return direct === episodeFilter || episodeIds.includes(episodeFilter)
+        return selectedEpisodeIds.has(direct) || episodeIds.some((id) => selectedEpisodeIds.has(id))
       }
       const scoped = new Set(
         doc.nodes
@@ -484,7 +492,7 @@ function CanvasInner({ projectId }: { projectId: string }) {
       }
       return { ...n, data }
     })
-  }, [doc.edges, doc.nodes, episodeFilter, isProjectGraph, visibleCategories])
+  }, [doc.edges, doc.nodes, episodeFilters, isProjectGraph, visibleCategories])
 
   const flowEdges = useMemo(
     () => {
@@ -509,7 +517,7 @@ function CanvasInner({ projectId }: { projectId: string }) {
       void flow.fitView({ nodes: flowNodes, padding: 0.18, maxZoom: 0.9, duration: 320 })
     }, 80)
     return () => window.clearTimeout(timer)
-  }, [episodeFilter, flow, flowNodes, isProjectGraph, visibleCategories])
+  }, [episodeFilters, flow, flowNodes, isProjectGraph, visibleCategories])
 
   /** 多选时的虚线分组框（flow 坐标） */
   const groupBounds = useMemo(() => {
@@ -1997,22 +2005,43 @@ function CanvasInner({ projectId }: { projectId: string }) {
       {isProjectGraph && (
         <div className="absolute left-1/2 top-[54px] z-20 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto rounded-xl border border-white/[0.08] bg-[#171717]/95 p-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.45)] backdrop-blur">
           <select
-            value={episodeFilter}
+            value={episodeFilters[0] ?? ''}
             onChange={(event) => {
               const value = event.target.value
-              setEpisodeFilter(value)
-              // 全项目会产生数百条 SVG 边，默认收起；单集查看时自动恢复关系线。
-              setShowRelations(value !== 'all')
+              if (!value) return
+              setEpisodeFilters((current) => [value, ...current.slice(1).filter((id) => id !== value)])
+              setShowRelations(true)
             }}
-            className="h-7 min-w-24 shrink-0 rounded-lg border border-white/[0.09] bg-white/[0.06] px-2 text-[11px] text-ink outline-none"
-            title="按剧集筛选"
+            className="h-7 w-44 shrink-0 rounded-lg border border-white/[0.09] bg-white/[0.06] px-2 text-[11px] text-ink outline-none"
+            title="主剧集"
           >
-            <option value="all">全部剧集</option>
-            {graphEpisodeOptions.map((episode) => (
-              <option key={episode.id} value={episode.id}>
-                第 {episode.episode_no} 集 · {episode.title}
-              </option>
-            ))}
+            {graphEpisodeOptions
+              .filter((episode) => episode.id !== episodeFilters[1])
+              .map((episode) => (
+                <option key={episode.id} value={episode.id}>
+                  第 {episode.episode_no} 集 · {episode.title}
+                </option>
+              ))}
+          </select>
+          <span className="shrink-0 text-[10px] text-ink-faint">对照</span>
+          <select
+            value={episodeFilters[1] ?? ''}
+            onChange={(event) => {
+              const value = event.target.value
+              setEpisodeFilters((current) => (value ? [current[0], value].filter(Boolean) : current.slice(0, 1)))
+              setShowRelations(true)
+            }}
+            className="h-7 w-44 shrink-0 rounded-lg border border-white/[0.09] bg-white/[0.06] px-2 text-[11px] text-ink outline-none"
+            title="可选对照剧集，最多同时显示两集"
+          >
+            <option value="">＋ 添加对照剧集</option>
+            {graphEpisodeOptions
+              .filter((episode) => episode.id !== episodeFilters[0])
+              .map((episode) => (
+                <option key={episode.id} value={episode.id}>
+                  第 {episode.episode_no} 集 · {episode.title}
+                </option>
+              ))}
           </select>
           <span className="mx-0.5 h-4 w-px shrink-0 bg-white/[0.09]" />
           {GRAPH_CATEGORIES.map((category) => {
