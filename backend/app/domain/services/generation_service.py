@@ -416,7 +416,7 @@ async def submit_video(
     *,
     prompt: str,
     model: str | None = None,
-    resolution: str = "768P",
+    resolution: str = "480P",
     ratio: str = "9:16",
     duration: int = 5,
     segment_id: str | None = None,

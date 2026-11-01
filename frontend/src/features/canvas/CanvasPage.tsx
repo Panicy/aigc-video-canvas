@@ -625,7 +625,7 @@ function CanvasInner({ projectId }: { projectId: string }) {
           {
             prompt: String(node.data.prompt ?? ''),
             model,
-            resolution: String(node.data.resolution ?? '768P'),
+            resolution: String(node.data.resolution ?? '480P'),
             ratio: String(node.data.ratio ?? '9:16'),
             duration: Number(node.data.duration ?? 5),
             segment_id: node.data.segment_id ?? undefined,

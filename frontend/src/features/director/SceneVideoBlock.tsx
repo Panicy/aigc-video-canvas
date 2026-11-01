@@ -21,8 +21,8 @@ import SeamPanel from '@/features/director/SeamPanel'
 const DURATIONS = Array.from({ length: 12 }, (_, index) => index + 4)
 
 const RESOLUTION_LABELS: Record<string, string> = {
-  '480P': '480P · 原生 / 省点',
-  '768P': '768P · 原生 / 推荐',
+  '480P': '480P · 原生 / 默认',
+  '768P': '768P · 原生 / 标准',
   '1080P': '1080P · 超分',
   '2K': '2K · 超分',
   '4K': '4K · 超分',
@@ -132,7 +132,7 @@ export default function SceneVideoBlock({
   const [showStoryboardPrompt, setShowStoryboardPrompt] = useState(false)
   const [segIdx, setSegIdx] = useState(0)
   const [duration, setDuration] = useState(0)
-  const [resolution, setResolution] = useState('768P')
+  const [resolution, setResolution] = useState('480P')
   const [renderUrls, setRenderUrls] = useState<Record<string, string>>({})
   const [frameAssets, setFrameAssets] = useState<Asset[]>([])
   const [framesLoading, setFramesLoading] = useState(false)
@@ -186,14 +186,14 @@ export default function SceneVideoBlock({
 
   // 分辨率属于生成段参数。切段时恢复该段上次选择；切模型时回退到该模型支持的档位。
   useEffect(() => {
-    const supported = gen.currentVideoModel?.resolutions ?? ['768P']
-    const saved = seg?.resolution || '768P'
+    const supported = gen.currentVideoModel?.resolutions ?? ['480P']
+    const saved = seg?.resolution || '480P'
     setResolution(
       supported.includes(saved)
         ? saved
-        : supported.includes('768P')
-          ? '768P'
-          : supported[0] || '768P',
+        : supported.includes('480P')
+          ? '480P'
+          : supported[0] || '480P',
     )
   }, [gen.currentVideoModel?.model, seg?.id, seg?.resolution])
 
@@ -867,7 +867,7 @@ export default function SceneVideoBlock({
                   onChange={(event) => setResolution(event.target.value)}
                   disabled={running || busy}
                 >
-                  {(gen.currentVideoModel?.resolutions ?? ['768P']).map((value) => (
+                  {(gen.currentVideoModel?.resolutions ?? ['480P']).map((value) => (
                     <option key={value} value={value}>
                       {RESOLUTION_LABELS[value] ?? value}
                     </option>

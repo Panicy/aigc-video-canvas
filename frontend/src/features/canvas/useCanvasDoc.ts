@@ -246,7 +246,7 @@ export function useCanvasDoc(canvasId: string) {
       // 后端估价还没回来时前端兜底算一遍（同一套价格表）
       const prices = detail?.prices ?? {}
       if (node.type === 'video') {
-        const res = String(node.data.resolution ?? '768P')
+        const res = String(node.data.resolution ?? '480P')
         const dur = Number(node.data.duration ?? 5)
         return (prices[`video:${res}`] ?? 0) * dur
       }

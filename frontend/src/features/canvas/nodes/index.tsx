@@ -393,7 +393,7 @@ export function VideoNode({ id, data, selected }: NodeProps<RFNode>) {
 
   const prompt = String(data.prompt ?? '')
   const status = String(data.status ?? 'idle')
-  const res = String(data.resolution ?? '768P')
+  const res = String(data.resolution ?? '480P')
   const ratio = String(data.ratio ?? 'adaptive')
   const dur = Number(data.duration ?? 10)
   const running = ['queued', 'submitted', 'running'].includes(status)

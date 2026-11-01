@@ -1388,7 +1388,7 @@ class AgentToolbox:
         self,
         prompt: str,
         segment_id: str | None = None,
-        resolution: str = "768P",
+        resolution: str = "480P",
         duration: int = 5,
         ratio: str = "9:16",
         model: str | None = None,

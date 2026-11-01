@@ -341,7 +341,7 @@ def _segment_video_data(seg: Any, ratio: str) -> dict[str, Any]:
         "prompt": "\n".join(prompt_bits)[:7000],
         "model": "MiniMax-H3",
         "provider": "compshare",
-        "resolution": "768P",
+        "resolution": seg.resolution or "480P",
         "ratio": ratio,
         "duration": max(4, min(30, round(float(seg.target_duration_s) or 5))),
         "segment_id": seg.id,

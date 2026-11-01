@@ -48,7 +48,7 @@ export default function SegmentVideoBlock({
 
   const [open, setOpen] = useState(false)
   const [prompt, setPrompt] = useState(() => defaultPrompt(seg, shots, scene))
-  const [resolution, setResolution] = useState('768P')
+  const [resolution, setResolution] = useState(seg.resolution || '480P')
   const [duration, setDuration] = useState(defaultDuration)
   const [ratio, setRatio] = useState(seg.ratio || '9:16')
   const [renderUrl, setRenderUrl] = useState<string | null>(null)
@@ -164,7 +164,7 @@ export default function SegmentVideoBlock({
                 value={resolution}
                 onChange={(e) => setResolution(e.target.value)}
               >
-                {(gen.currentVideoModel?.resolutions ?? ['768P']).map((r) => (
+                {(gen.currentVideoModel?.resolutions ?? ['480P']).map((r) => (
                   <option key={r}>{r}</option>
                 ))}
               </select>

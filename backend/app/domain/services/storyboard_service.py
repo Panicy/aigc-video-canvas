@@ -858,7 +858,7 @@ async def scene_video_plan(
                 "target_duration_s": sg.target_duration_s,
                 "ratio": sg.ratio,
                 "model": sg.model,
-                "resolution": sg.resolution or "768P",
+                "resolution": sg.resolution or "480P",
                 "render_asset_id": sg.render_asset_id,
                 "shots": [_shot_out(x) for x in sorted(sg.shots, key=lambda y: y.shot_no)],
                 "storyboard": (
@@ -900,7 +900,7 @@ async def scene_video_plan(
             "target_duration_s": seg.target_duration_s,
             "ratio": seg.ratio,
             "model": seg.model,
-            "resolution": seg.resolution or "768P",
+            "resolution": seg.resolution or "480P",
             "render_asset_id": seg.render_asset_id,
         },
         "segments": segment_plans,

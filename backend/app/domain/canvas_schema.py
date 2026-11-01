@@ -173,7 +173,7 @@ def _default_data(kind: str) -> dict[str, Any]:
             "prompt": "",
             "model": "MiniMax-H3",
             "provider": "compshare",
-            "resolution": "768P",
+            "resolution": "480P",
             "ratio": "9:16",
             "duration": 5,
             "segment_id": None,
@@ -211,7 +211,7 @@ def normalize_node(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
 
     # 视频节点的枚举兜底
     if kind == "video":
-        res = str(data.get("resolution") or "768P").upper()
+        res = str(data.get("resolution") or "480P").upper()
         if res not in VIDEO_RESOLUTIONS:
             # 720p / 512p 这类不在 H3 支持列表
             fallback = {"720P": "768P", "512P": "480P", "2K": "2K", "4K": "4K"}.get(res)
@@ -219,8 +219,8 @@ def normalize_node(raw: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                 issues.append(f"分辨率 {res} 不支持，已改为 {fallback}")
                 res = fallback
             else:
-                issues.append(f"分辨率 {res} 不支持，已回落到 768P")
-                res = "768P"
+                issues.append(f"分辨率 {res} 不支持，已回落到 480P")
+                res = "480P"
         data["resolution"] = res
 
         ratio = str(data.get("ratio") or "9:16")
@@ -477,7 +477,7 @@ def import_toonflow(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]
                 "prompt": str(data_in.get("prompt") or ""),
                 "model": model["model"] or "MiniMax-H3",
                 "provider": model["provider"] or "compshare",
-                "resolution": str(data_in.get("resolution") or "768P"),
+                "resolution": str(data_in.get("resolution") or "480P"),
                 "ratio": str(data_in.get("ratio") or "9:16"),
                 "duration": _as_int(data_in.get("duration"), 5),
                 "mute_audio": mute,
@@ -576,7 +576,7 @@ def estimate_node(node: dict[str, Any], prices: dict[str, int]) -> dict[str, Any
         tier = "4K" if model.endswith("4K") else ("2K" if model.endswith("2K") else "1K")
         return {"points": prices.get(f"image:{model}:{tier}", 0), "unit": "image"}
     if kind == "video":
-        res = str(data.get("resolution") or "768P")
+        res = str(data.get("resolution") or "480P")
         duration = _as_int(data.get("duration"), 5)
         per = prices.get(f"video:{res}", 0)
         return {"points": per * duration, "unit": "second", "per_second": per, "seconds": duration}

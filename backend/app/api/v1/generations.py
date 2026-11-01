@@ -133,7 +133,7 @@ async def submit_video(
         project_id,
         prompt=str(payload.get("prompt") or ""),
         model=payload.get("model"),
-        resolution=str(payload.get("resolution") or "768P"),
+        resolution=str(payload.get("resolution") or "480P"),
         ratio=str(payload.get("ratio") or "9:16"),
         duration=int(payload.get("duration") or 5),
         segment_id=payload.get("segment_id"),

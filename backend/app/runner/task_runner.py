@@ -558,7 +558,7 @@ async def _build_video_request(
     req = VideoRequest(
         prompt=task.prompt,
         model=task.model,
-        resolution=str(params.get("resolution") or "768P"),
+        resolution=str(params.get("resolution") or "480P"),
         duration=int(params.get("duration") or 5),
         ratio=str(params.get("ratio") or "9:16"),
         mute_audio=bool(params.get("mute_audio")),

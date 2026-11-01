@@ -45,7 +45,7 @@ _TERMINAL_FAILED = {"failed", "cancelled", "blocked", "rejected"}
 class VideoRequest:
     prompt: str
     model: str = "MiniMax-H3"
-    resolution: str = "768P"
+    resolution: str = "480P"
     duration: int = 5
     ratio: str = "16:9"
     first_frame: bytes | None = None
