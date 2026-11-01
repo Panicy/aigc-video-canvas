@@ -297,7 +297,10 @@ function CanvasInner({ projectId }: { projectId: string }) {
   const [paneMenu, setPaneMenu] = useState<{ x: number; y: number; fx: number; fy: number } | null>(null)
   const [panelTab, setPanelTab] = useState<'canvases' | 'assets'>('canvases')
   const [arranging, setArranging] = useState(false)
-  /** 画布工具：select=左键框选，pan=左键移动画布（Shift 仍可框选） */
+  /**
+   * 画布工具：select=选择/拖动节点，pan=左键移动画布。
+   * 框选统一使用 Shift + 拖空白，避免全项目缩小时误把拖节点识别成框选。
+   */
   const [tool, setTool] = useState<'select' | 'pan'>('select')
   const fileRef = useRef<HTMLInputElement>(null)
   const flow = useReactFlow()
@@ -1804,7 +1807,7 @@ function CanvasInner({ projectId }: { projectId: string }) {
       <div className="absolute bottom-16 left-4 z-20 flex items-center gap-0.5 rounded-full bg-[#1b1b1b]/92 p-1 shadow-[0_14px_40px_rgba(0,0,0,0.55)] backdrop-blur">
         {(
           [
-            { key: 'select', icon: 'cursor', label: '框选（V）' },
+            { key: 'select', icon: 'cursor', label: '选择（V）· Shift 拖动框选' },
             { key: 'pan', icon: 'hand', label: '移动画布（H）' },
           ] as const
         ).map((t) => (
@@ -2152,7 +2155,7 @@ function CanvasInner({ projectId }: { projectId: string }) {
               fitViewOptions={{ padding: 0.25, maxZoom: 1 }}
               deleteKeyCode={['Backspace', 'Delete']}
               zoomOnDoubleClick={false}
-              selectionOnDrag={tool === 'select'}
+              selectionOnDrag={false}
               panOnDrag={tool === 'select' ? [1, 2] : true}
               panActivationKeyCode="Space"
               selectionKeyCode="Shift"
