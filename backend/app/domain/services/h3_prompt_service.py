@@ -66,7 +66,7 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 9
+H3_COMPILER_REVISION = 10
 
 _REF_LABEL_RE = re.compile(r"<(?:Subject|Picture)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
@@ -75,11 +75,12 @@ _BLACKOUT_RE = re.compile(
     r"(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black",
     re.I,
 )
+_FINAL_BLACKOUT_SECONDS = r"0\.(?:[1-6]\d?|7[0-5]?)"
 _FINAL_FRACTION_BLACKOUT_RE = re.compile(
-    r"(?:final|last)\s+0\.(?:[1-7])\s*(?:seconds?|s)\b.{0,100}"
+    rf"(?:final|last)\s+{_FINAL_BLACKOUT_SECONDS}\s*(?:seconds?|s)\b.{{0,100}}"
     r"(?:(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black)|"
     r"(?:(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black)"
-    r".{0,100}(?:final|last)\s+0\.(?:[1-7])\s*(?:seconds?|s)\b",
+    rf".{{0,100}}(?:final|last)\s+{_FINAL_BLACKOUT_SECONDS}\s*(?:seconds?|s)\b",
     re.I | re.S,
 )
 _VISIBLE_AFTER_BLACKOUT_RE = re.compile(
@@ -133,6 +134,56 @@ def _normalize_dialogue_tags(text: str) -> str:
         return f"<d>{content}</d>"
 
     return re.sub(r"<d>(.*?)</d>", replace, text, flags=re.S | re.I)
+
+
+def _dialogue_tag_values(text: str) -> list[str]:
+    """Return dialogue payloads without H3's language prefix for exact source comparison."""
+    values: list[str] = []
+    for payload in re.findall(r"<d>(.*?)</d>", text, flags=re.S | re.I):
+        value = re.sub(r"^\s*\[Chinese\]\s*", "", payload, flags=re.I).strip()
+        if value:
+            values.append(value)
+    return values
+
+
+def _ensure_source_dialogues(detail: str, shots: list[dict[str, Any]]) -> str:
+    """Restore verbatim source dialogue inside its matching shot block."""
+    labels = list(re.finditer(r"\[Shot\s+(\d+)\]", detail, flags=re.I))
+    if not labels:
+        return detail
+    dialogue_by_shot = {
+        int(shot.get("shot_no") or 0): str(shot.get("dialogue") or "").strip()
+        for shot in shots
+        if str(shot.get("dialogue") or "").strip()
+    }
+    if not dialogue_by_shot:
+        return detail
+
+    parts = [detail[: labels[0].start()]]
+    for index, label in enumerate(labels):
+        end = labels[index + 1].start() if index + 1 < len(labels) else len(detail)
+        block = detail[label.start() : end]
+        dialogue = dialogue_by_shot.get(int(label.group(1)))
+        if dialogue and dialogue not in _dialogue_tag_values(block):
+            addition = f" The speaking subject says <d>[Chinese] {dialogue}</d>."
+            blackout = _BLACKOUT_RE.search(block)
+            if blackout:
+                # Keep the restored line before the entire blackout sentence, rather than
+                # splicing it between "cuts to" and "solid black". A decimal point in
+                # "0.35 seconds" is not a sentence boundary.
+                sentence_ends = list(
+                    re.finditer(r"[.!?](?=\s+(?:[A-Z<\[]|$))", block[: blackout.start()])
+                )
+                if sentence_ends:
+                    insert_at = sentence_ends[-1].end()
+                else:
+                    shot_label = re.match(r"\[Shot\s+\d+\]", block, flags=re.I)
+                    insert_at = shot_label.end() if shot_label else 0
+            else:
+                insert_at = len(block.rstrip())
+            block = block[:insert_at].rstrip() + addition + " " + block[insert_at:].lstrip()
+        parts.append(block)
+    return "".join(parts).strip()
 
 
 def _normalize_non_diegetic_music(value: Any) -> str:
@@ -879,15 +930,17 @@ Hard rules:
             raw_fields.get("non_diegetic_music")
         )
         detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
+        fields[detail_key] = _ensure_source_dialogues(fields[detail_key], shots)
         instruction = _instruction(mode, duration, len(shots))
         if instruction:
             fields["instruction"] = instruction
         issues = validate_fields(fields, mode=mode, duration=duration)
         prompt_body = "\n".join(str(fields.get(key) or "") for key in required)
+        tagged_dialogues = _dialogue_tag_values(prompt_body)
         missing_dialogues = [
             shot["dialogue"]
             for shot in shots
-            if shot.get("dialogue") and str(shot["dialogue"]) not in prompt_body
+            if shot.get("dialogue") and str(shot["dialogue"]).strip() not in tagged_dialogues
         ]
         if missing_dialogues:
             issues.append(

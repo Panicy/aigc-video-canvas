@@ -3,6 +3,7 @@ from app.domain.services.h3_prompt_service import (
     _bind_storyboard_references,
     _clean_workflow_language,
     _dedupe_shot_labels,
+    _ensure_source_dialogues,
     _json_object,
     _normalize_dialogue_tags,
     _normalize_incidental_cjk,
@@ -90,6 +91,32 @@ def test_h3_gate_allows_blackout_in_final_fraction() -> None:
         " For the final 0.3 seconds, the frame cuts to solid black while the impact sound continues."
     )
     assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
+
+    fields["detailed_description"] = _valid_ref_fields()["detailed_description"] + (
+        " For the final 0.35 seconds, the frame cuts to solid black while the impact sound continues."
+    )
+    assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
+
+
+def test_h3_compile_restores_verbatim_dialogue_in_matching_shot() -> None:
+    detail = (
+        "[Shot 1] <Subject 1> drops through the opening. "
+        "[Shot 2] At 00:03.500, the camera cuts to <Subject 2> beside the railing. "
+        "For the final 0.35 seconds, the frame cuts to solid black."
+    )
+    repaired = _ensure_source_dialogues(
+        detail,
+        [
+            {"shot_no": 1, "dialogue": "账本留下。"},
+            {"shot_no": 2, "dialogue": "我不会让你们得逞。"},
+        ],
+    )
+
+    first_block, second_block = repaired.split("[Shot 2]", 1)
+    assert "<d>[Chinese] 账本留下。</d>" in first_block
+    assert "<d>[Chinese] 我不会让你们得逞。</d>" in second_block
+    assert second_block.index("<d>[Chinese] 我不会让你们得逞。</d>") < second_block.index("solid black")
+    assert "</d>. For the final 0.35 seconds" in second_block
 
 
 def test_h3_compile_disables_hidden_reasoning_only_for_spark() -> None:
