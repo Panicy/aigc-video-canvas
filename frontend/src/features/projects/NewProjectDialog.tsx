@@ -190,6 +190,7 @@ export default function NewProjectDialog({
   }, [onClose, busy])
 
   const picked = templates.find((t) => t.key === template) ?? templates[0]
+  const visibleSteps = contentStart === 'blank' ? ['选起点'] : STEPS
   const segments = Math.max(1, Math.ceil(target / segment))
   const modelCap = locks.lock_model_version === 'seedance-2.5' ? 30 : 15
   const multi = Boolean(locks.lock_model_version) && target / modelCap > 1
@@ -246,6 +247,10 @@ export default function NewProjectDialog({
 
   const goNext = () => {
     if (step === 0) {
+      if (contentStart === 'blank') {
+        void submit()
+        return
+      }
       if (!name.trim()) {
         const guess = deriveName(idea)
         setName(guess || '未命名项目')
@@ -261,7 +266,7 @@ export default function NewProjectDialog({
   }
 
   const submit = async () => {
-    if (!name.trim()) {
+    if (contentStart === 'upload' && !name.trim()) {
       setError('项目名不能为空')
       setStep(1)
       return
@@ -272,15 +277,15 @@ export default function NewProjectDialog({
       let created = createdProject
       if (!created) {
         created = await api.post<Project>('/projects', {
-          name: name.trim(),
-          description: idea.trim(),
-          target_duration_s: target,
-          episode_count: episodeCount,
-          template,
-          aspect_ratio: ratio,
-          segment_duration: segment,
+          name: name.trim() || '未命名项目',
+          description: contentStart === 'blank' ? '' : idea.trim(),
+          target_duration_s: contentStart === 'blank' ? 0 : target,
+          episode_count: contentStart === 'blank' ? 0 : episodeCount,
+          template: contentStart === 'blank' ? template : 'storyboard',
+          aspect_ratio: contentStart === 'blank' ? '' : ratio,
+          segment_duration: contentStart === 'blank' ? 5 : segment,
           initial_content: contentStart,
-          ...locks,
+          ...(contentStart === 'blank' ? {} : locks),
         })
         setCreatedProject(created)
       }
@@ -327,7 +332,7 @@ export default function NewProjectDialog({
         {/* 头：步骤条 */}
         <div className="flex shrink-0 items-center gap-3 px-5 pb-1 pt-4">
           <div className="flex items-center gap-1.5">
-            {STEPS.map((s, i) => (
+            {visibleSteps.map((s, i) => (
               <button
                 key={s}
                 onClick={() => i < step && !busy && setStep(i)}
@@ -436,19 +441,37 @@ export default function NewProjectDialog({
                 </label>
               )}
 
-              <label className="mt-4 block">
-                <span className="mb-1.5 flex items-center gap-2 text-[11.5px] text-ink-dim">
-                  一句话想法
-                  <span className="text-[10px] text-ink-faint">可跳过，之后也能改</span>
-                </span>
-                <textarea
-                  className="field"
-                  rows={3}
-                  placeholder="例：民国盗墓短剧，40 集竖屏，每集 90 秒，冷调写实"
-                  value={idea}
-                  onChange={(e) => onIdea(e.target.value)}
-                />
-              </label>
+              {contentStart === 'blank' ? (
+                <label className="mt-4 block">
+                  <span className="mb-1.5 flex items-center gap-2 text-[11.5px] text-ink-dim">
+                    项目名
+                    <span className="text-[10px] text-ink-faint">可不填，创建后再改</span>
+                  </span>
+                  <input
+                    className="field"
+                    placeholder="未命名项目"
+                    value={name}
+                    onChange={(event) => setName(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' && !busy) void submit()
+                    }}
+                  />
+                </label>
+              ) : (
+                <label className="mt-4 block">
+                  <span className="mb-1.5 flex items-center gap-2 text-[11.5px] text-ink-dim">
+                    一句话说明
+                    <span className="text-[10px] text-ink-faint">可跳过，之后也能改</span>
+                  </span>
+                  <textarea
+                    className="field"
+                    rows={3}
+                    placeholder="例：冷调写实，重点保持人物和场景连续性"
+                    value={idea}
+                    onChange={(e) => onIdea(e.target.value)}
+                  />
+                </label>
+              )}
             </div>
           )}
 
@@ -737,7 +760,7 @@ export default function NewProjectDialog({
         <div className="flex shrink-0 items-center gap-2 px-5 py-4">
           <span className="text-[10.5px] text-ink-faint">
             {step === 0
-              ? contentStart === 'upload' ? '文件解析完成后才能继续' : '空白项目不会自动写内容'
+              ? contentStart === 'upload' ? '文件解析完成后才能继续' : '直接创建空白画布'
               : step === 1
                 ? contentStart === 'upload' ? '集数来自上传文件' : '集数只用于排产'
                 : step === 2
@@ -759,7 +782,11 @@ export default function NewProjectDialog({
               onClick={goNext}
               disabled={busy || !canNext}
             >
-              {busy ? '创建中…' : step === 3 ? '创建项目' : '下一步'}
+              {busy
+                ? contentStart === 'upload' ? '创建并导入中…' : '创建中…'
+                : contentStart === 'blank' && step === 0
+                  ? '创建空白项目'
+                  : step === 3 ? '创建项目' : '下一步'}
             </button>
           </div>
         </div>
