@@ -369,8 +369,8 @@ export default function SceneSegmentWorkbench({
           </div>
         </div>
       )}
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/25 bg-accent/[0.04] px-3 py-2">
+    <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border border-accent/25 bg-accent/[0.015]">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-accent/20 bg-accent/[0.04] px-3 py-2">
         <span className="text-[11px] font-medium text-ink">当前生成段 {seg.segment_no}</span>
         <span className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[9px] text-accent">{seg.target_duration_s}s</span>
         <span className="rounded bg-surface px-1.5 py-0.5 text-[9px] text-ink-dim">{seg.shots.length} 镜头</span>
@@ -378,8 +378,8 @@ export default function SceneSegmentWorkbench({
         <span className="ml-auto text-[9px] text-ink-faint">剧本节拍 {seg.beat_start}–{seg.beat_end}</span>
       </div>
 
-      <div className="grid items-start gap-2 lg:grid-cols-2 xl:grid-cols-[minmax(230px,0.85fr)_minmax(300px,1.15fr)_minmax(270px,0.95fr)]">
-        <section className="min-w-0 rounded-lg border border-border-soft bg-surface/35 p-2.5">
+      <div className="grid min-w-0 max-w-full items-start gap-2 overflow-hidden p-2 lg:grid-cols-2 xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)_minmax(0,0.95fr)]">
+        <section className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border-soft bg-surface/35 p-2.5">
           <div className="mb-2 flex flex-wrap items-center gap-1.5">
             <span className="text-[10px] font-medium text-ink">故事板图</span>
             <span className="rounded bg-accent/10 px-1.5 py-0.5 text-[9px] text-accent">
@@ -392,7 +392,7 @@ export default function SceneSegmentWorkbench({
             <>
               <div className="relative flex min-h-56 items-center justify-center overflow-hidden rounded-md border border-border-soft bg-black/25">
                 {storyboardUrl ? (
-                  <img src={storyboardUrl} alt={`第${seg.segment_no}段故事板`} className="max-h-[420px] w-full object-contain" />
+                  <img src={storyboardUrl} alt={`第${seg.segment_no}段故事板`} className="max-h-[420px] w-full max-w-full object-contain" />
                 ) : (
                   <div className="grid w-full grid-cols-2 gap-1.5 p-2">
                     {seg.storyboard.panels.map((panel, index) => (
@@ -410,7 +410,7 @@ export default function SceneSegmentWorkbench({
                 )}
               </div>
               <p className="mt-1.5 text-[9px] leading-relaxed text-ink-faint">一张图预演整段动作相位，不等于逐镜出图，也不会直接当首帧。</p>
-              <div className="mt-2 flex flex-wrap gap-1.5">
+              <div className="mt-2 flex min-w-0 flex-wrap gap-1.5">
                 <button className="btn-primary py-1 text-[10px] disabled:opacity-50" disabled={storyboardBusy || storyboardRunning} onClick={() => submitStoryboard(Boolean(storyboardUrl))}>
                   {storyboardUrl ? '重新生成故事板' : '生成故事板图'}
                 </button>
@@ -434,14 +434,14 @@ export default function SceneSegmentWorkbench({
           )}
         </section>
 
-        <section className="min-w-0 rounded-lg border border-border-soft bg-surface/35 p-2.5">
+        <section className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border-soft bg-surface/35 p-2.5">
           <div className="mb-2 flex items-center gap-2">
             <span className="text-[10px] font-medium text-ink">分镜提示词</span>
             <span className="text-[9px] text-ink-faint">{seg.shots.length} 镜 · 按顺序合并成一份 H3 提示词</span>
           </div>
           <div className="space-y-1.5">
             {seg.shots.map((shot) => (
-              <article key={`${seg.id}-${shot.shot_no}`} className="rounded-md border border-border-soft bg-surface/55 p-2">
+              <article key={`${seg.id}-${shot.shot_no}`} className="min-w-0 max-w-full overflow-hidden rounded-md border border-border-soft bg-surface/55 p-2">
                 <div className="flex flex-wrap items-center gap-1.5 text-[9px]">
                   <span className="font-medium text-accent">镜 {shot.shot_no}</span>
                   <span className="rounded bg-canvas px-1 py-0.5 font-mono text-ink-dim">{shot.duration_s}s</span>
@@ -450,8 +450,8 @@ export default function SceneSegmentWorkbench({
                   <span className="rounded bg-canvas px-1 py-0.5 text-ink-faint">{shot.camera_move}</span>
                 </div>
                 {shot.narrative_function && <p className="mt-1 text-[9px] text-ink-faint">职责：{shot.narrative_function}</p>}
-                {shot.action && <p className="mt-1 text-[10px] leading-relaxed text-ink-dim">{shot.action}</p>}
-                {shot.dialogue && <p className="mt-1 border-l-2 border-accent/45 pl-2 text-[10px] leading-relaxed text-ink">{shot.dialogue}</p>}
+                {shot.action && <p className="mt-1 break-words text-[10px] leading-relaxed text-ink-dim">{shot.action}</p>}
+                {shot.dialogue && <p className="mt-1 break-words border-l-2 border-accent/45 pl-2 text-[10px] leading-relaxed text-ink">{shot.dialogue}</p>}
                 {(shot.state_before || shot.state_after) && <p className="mt-1 text-[9px] text-ink-faint">{shot.state_before || '起始状态'} → {shot.state_after || '结束状态'}</p>}
               </article>
             ))}
@@ -482,7 +482,7 @@ export default function SceneSegmentWorkbench({
           </div>
         </section>
 
-        <section className="min-w-0 rounded-lg border border-border-soft bg-surface/35 p-2.5 lg:col-span-2 xl:col-span-1">
+        <section className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border-soft bg-surface/35 p-2.5 lg:col-span-2 xl:col-span-1">
           <div>
             <div className="mb-2 flex items-center gap-2">
               <span className="text-[10px] font-medium text-ink">关联资产</span>
@@ -493,7 +493,7 @@ export default function SceneSegmentWorkbench({
                 {segmentSettingAssets.map((asset) => (
                   <div key={asset.asset_id} className="overflow-hidden rounded border border-border-soft bg-surface/60" title={`${asset.kind} · ${asset.label} · ${asset.anchor}`}>
                     {asset.thumb_url || asset.url ? (
-                      <img src={asset.thumb_url || asset.url || ''} alt={asset.label} className="aspect-[4/3] w-full object-cover" />
+                    <img src={asset.thumb_url || asset.url || ''} alt={asset.label} className="aspect-[4/3] w-full max-w-full object-cover" />
                     ) : (
                       <div className="flex aspect-[4/3] items-center justify-center text-[9px] text-ink-faint">无图</div>
                     )}
@@ -548,7 +548,7 @@ export default function SceneSegmentWorkbench({
 
             <div className="flex aspect-video items-center justify-center bg-black/35 p-2">
               {videoUrl ? (
-                <video src={videoUrl} controls className="h-full w-full rounded bg-black object-contain" />
+                <video src={videoUrl} controls className="h-full w-full max-w-full rounded bg-black object-contain" />
               ) : running ? (
                 <div className="text-center text-[10px] text-accent"><span className="mx-auto mb-2 block h-5 w-5 animate-spin rounded-full border-2 border-accent border-t-transparent" />正在生成本段视频… {task?.progress ?? 0}%</div>
               ) : (
@@ -580,21 +580,31 @@ export default function SceneSegmentWorkbench({
           </div>
         </section>
       </div>
-    </div>
 
-    {seg.plan.issues.length > 0 && (
-      <div className="space-y-1">
-        {seg.plan.issues.map((issue, index) => (
-          <div key={`${issue.rule}-${index}`} className={`rounded border px-2 py-1 text-[10px] ${issue.severity === 'fail' ? 'border-bad/40 bg-bad/10 text-bad' : issue.severity === 'warn' ? 'border-warn/40 bg-warn/10 text-warn' : 'border-border bg-surface text-ink-faint'}`}>
-            <span className="font-mono">{issue.rule}</span> {issue.message}
-          </div>
-        ))}
-      </div>
-    )}      {duration === 0 && (
-        <p className="text-[10px] text-warn">
-          旧分镜段目标为 {seg.target_duration_s}s，不属于 H3 的 {DURATIONS.join('/')} 秒档位。请重新智能拆镜，系统不会静默改时长。
-        </p>
+      {(seg.plan.issues.length > 0 || duration === 0) && (
+        <div className="space-y-1 border-t border-border-soft p-2">
+          {seg.plan.issues.map((issue, index) => (
+            <div
+              key={`${issue.rule}-${index}`}
+              className={`max-w-full break-words rounded border px-2 py-1 text-[10px] ${
+                issue.severity === 'fail'
+                  ? 'border-bad/40 bg-bad/10 text-bad'
+                  : issue.severity === 'warn'
+                    ? 'border-warn/40 bg-warn/10 text-warn'
+                    : 'border-border bg-surface text-ink-faint'
+              }`}
+            >
+              <span className="font-mono">{issue.rule}</span> {issue.message}
+            </div>
+          ))}
+          {duration === 0 && (
+            <p className="max-w-full break-words text-[10px] text-warn">
+              旧分镜段目标为 {seg.target_duration_s}s，不属于 H3 的 {DURATIONS.join('/')} 秒档位。请重新智能拆镜，系统不会静默改时长。
+            </p>
+          )}
+        </div>
       )}
+    </div>
     </>
   )
 }

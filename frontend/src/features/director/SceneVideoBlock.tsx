@@ -60,7 +60,7 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
   }
 
   return (
-    <div className="mt-3 rounded-lg border border-border-soft bg-canvas">
+    <div className="mt-3 min-w-0 max-w-full overflow-hidden rounded-lg border border-border-soft bg-canvas">
       <div className="flex flex-wrap items-center gap-2 border-b border-border-soft px-2.5 py-1.5">
         <button onClick={() => setOpen((value) => !value)} className="flex items-center gap-1.5 text-[11px] font-medium text-ink hover:text-accent">
           <span className="text-[9px] text-ink-faint">{open ? '▼' : '▶'}</span>场景视频生产
@@ -98,7 +98,7 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
           <button onClick={() => void autoStoryboard()} disabled={loading} className="btn-primary ml-auto py-1 text-[11px] disabled:opacity-50">{loading ? '生成分镜中…' : '生成分镜'}</button>
         </div>
       ) : (
-        <div className="space-y-4 p-2.5">
+        <div className="min-w-0 max-w-full space-y-4 overflow-hidden p-2.5">
           <div className="rounded-lg border border-accent/20 bg-accent/[0.055] px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
               <span className="font-medium text-accent">本场直接生产</span>
