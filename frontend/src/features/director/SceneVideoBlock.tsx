@@ -534,8 +534,8 @@ export default function SceneVideoBlock({
           {/* 段选择 */}
           <div>
             <div className="mb-1.5 flex items-center gap-2 text-[10px]">
-              <span className="font-medium text-ink">1. 选择生成段</span>
-              <span className="text-ink-faint">一个生成段 = 一份资产引用 + 一份 H3 提示词 + 一条视频</span>
+              <span className="font-medium text-ink">1. 生成段与镜头</span>
+              <span className="text-ink-faint">镜头直接列出；点击生成段进入对应生产工作台</span>
             </div>
             <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
               {plan.segments.map((sg, i) => {
@@ -588,6 +588,20 @@ export default function SceneVideoBlock({
                         {hasVideo ? '● 视频已完成' : '○ 待生成视频'}
                       </span>
                     </span>
+                    <span className="mt-2 block space-y-1 border-t border-border-soft/70 pt-1.5">
+                      {sg.shots.map((shot) => (
+                        <span
+                          key={`${sg.id}-overview-${shot.shot_no}`}
+                          className="flex min-w-0 items-center gap-1.5 text-[9px] text-ink-faint"
+                        >
+                          <span className="shrink-0 font-medium text-accent">镜 {shot.shot_no}</span>
+                          <span className="shrink-0 font-mono">{shot.duration_s}s</span>
+                          <span className="truncate text-ink-dim">
+                            {shot.action || shot.dialogue || shot.narrative_function}
+                          </span>
+                        </span>
+                      ))}
+                    </span>
                   </button>
                 )
               })}
@@ -596,8 +610,8 @@ export default function SceneVideoBlock({
 
           {seg && (
             <>
-              <div className="overflow-hidden rounded-lg border border-accent/25 bg-accent/[0.025]">
-                <div className="flex flex-wrap items-center gap-2 border-b border-accent/20 px-3 py-2">
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/25 bg-accent/[0.04] px-3 py-2">
                   <span className="text-[11px] font-medium text-ink">当前生成段 {seg.segment_no}</span>
                   <span className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[9px] text-accent">{seg.target_duration_s}s</span>
                   <span className="rounded bg-surface px-1.5 py-0.5 text-[9px] text-ink-dim">{seg.shots.length} 镜头</span>
@@ -605,8 +619,8 @@ export default function SceneVideoBlock({
                   <span className="ml-auto text-[9px] text-ink-faint">剧本节拍 {seg.beat_start}–{seg.beat_end}</span>
                 </div>
 
-                <div className="grid lg:grid-cols-[minmax(230px,0.85fr)_minmax(300px,1.15fr)_minmax(270px,0.95fr)]">
-                  <section className="min-w-0 border-b border-border-soft p-2.5 lg:border-b-0 lg:border-r">
+                <div className="grid items-start gap-2 lg:grid-cols-2 xl:grid-cols-[minmax(230px,0.85fr)_minmax(300px,1.15fr)_minmax(270px,0.95fr)]">
+                  <section className="min-w-0 rounded-lg border border-border-soft bg-surface/35 p-2.5">
                     <div className="mb-2 flex flex-wrap items-center gap-1.5">
                       <span className="text-[10px] font-medium text-ink">故事板图</span>
                       <span className="rounded bg-accent/10 px-1.5 py-0.5 text-[9px] text-accent">
@@ -661,12 +675,12 @@ export default function SceneVideoBlock({
                     )}
                   </section>
 
-                  <section className="min-w-0 border-b border-border-soft p-2.5 lg:border-b-0 lg:border-r">
+                  <section className="min-w-0 rounded-lg border border-border-soft bg-surface/35 p-2.5">
                     <div className="mb-2 flex items-center gap-2">
                       <span className="text-[10px] font-medium text-ink">分镜提示词</span>
                       <span className="text-[9px] text-ink-faint">{seg.shots.length} 镜 · 按顺序合并成一份 H3 提示词</span>
                     </div>
-                    <div className="max-h-[510px] space-y-1.5 overflow-y-auto pr-1">
+                    <div className="space-y-1.5">
                       {seg.shots.map((shot) => (
                         <article key={`${seg.id}-${shot.shot_no}`} className="rounded-md border border-border-soft bg-surface/55 p-2">
                           <div className="flex flex-wrap items-center gap-1.5 text-[9px]">
@@ -709,7 +723,7 @@ export default function SceneVideoBlock({
                     </div>
                   </section>
 
-                  <section className="flex min-w-0 flex-col p-2.5">
+                  <section className="min-w-0 rounded-lg border border-border-soft bg-surface/35 p-2.5 lg:col-span-2 xl:col-span-1">
                     <div>
                       <div className="mb-2 flex items-center gap-2">
                         <span className="text-[10px] font-medium text-ink">关联资产</span>
@@ -736,7 +750,7 @@ export default function SceneVideoBlock({
                       )}
                     </div>
 
-                    <div className="mt-3 flex min-h-0 flex-1 flex-col rounded-md border border-border-soft bg-canvas">
+                    <div className="mt-3 overflow-hidden rounded-md border border-border-soft bg-canvas">
                       <div className="border-b border-border-soft px-2 py-1.5">
                         <div className="flex items-center gap-2">
                           <span className="text-[10px] font-medium text-ink">生成视频</span>
@@ -773,9 +787,9 @@ export default function SceneVideoBlock({
                         </div>
                       )}
 
-                      <div className="flex min-h-44 flex-1 items-center justify-center bg-black/25 p-2">
+                      <div className="flex aspect-video items-center justify-center bg-black/35 p-2">
                         {videoUrl ? (
-                          <video src={videoUrl} controls className="max-h-72 w-full rounded bg-black" />
+                          <video src={videoUrl} controls className="h-full w-full rounded bg-black object-contain" />
                         ) : running ? (
                           <div className="text-center text-[10px] text-accent"><span className="mx-auto mb-2 block h-5 w-5 animate-spin rounded-full border-2 border-accent border-t-transparent" />正在生成本段视频… {task?.progress ?? 0}%</div>
                         ) : (
