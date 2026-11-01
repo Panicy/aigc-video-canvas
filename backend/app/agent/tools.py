@@ -625,6 +625,7 @@ class AgentToolbox:
         # 专业拆镜工具内部已经有“初稿 + 一次修正”。Agent 层禁止再次整场重跑，
         # 否则低质量模型会在同一请求里循环几十轮。
         self.storyboard_design_called = False
+        self.storyboard_design_error: dict[str, Any] | None = None
         # 记下本轮读了哪些技能文件，前端可以展示"它看了什么"
         self.loaded_files: list[str] = []
 
@@ -1180,17 +1181,24 @@ class AgentToolbox:
                 ),
             )
         if self.storyboard_design_called:
+            previous = self.storyboard_design_error or {}
+            previous_message = str(previous.get("message") or "上一轮没有返回可用分镜")
             raise AppError(
-                "本次任务的专业拆镜工具已执行过，内部两版均未通过门禁，停止重复生成",
+                f"专业拆镜工具已执行，本轮不再重复消耗模型调用。上次结果：{previous_message}",
                 code="storyboard_design_retry_exhausted",
-                hint="查看上一条工具错误中的具体字段；调整正文或更换模型后重新点击智能体拆镜",
+                detail=previous,
+                hint="运行日志已保留具体失败字段；修正后重新点击本场智能体拆镜",
             )
         self.storyboard_design_called = True
-        result = await storyboard_service.design_storyboard_scene_with_skill(
-            self.session,
-            self.user.id,
-            scene_id,
-        )
+        try:
+            result = await storyboard_service.design_storyboard_scene_with_skill(
+                self.session,
+                self.user.id,
+                scene_id,
+            )
+        except AppError as exc:
+            self.storyboard_design_error = exc.to_payload()
+            raise
         self.storyboard_changed = bool(result.get("created"))
         rows = await storyboard_service.list_segments(self.session, scene_id)
         coverage = None

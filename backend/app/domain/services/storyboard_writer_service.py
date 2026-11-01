@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import combinations_with_replacement
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +93,88 @@ def _int(value: Any, default: int = 0) -> int:
         return default
 
 
+def _duration_plan(source_duration_s: int) -> list[int]:
+    """把剧本时长换成 H3 可提交的段长，优先精确、少段且均衡。"""
+    source = max(1, int(source_duration_s or 0))
+    tolerance = max(2, round(source * 0.1))
+    candidates: list[tuple[tuple[int, int, int, int], list[int]]] = []
+    for total in range(max(4, source - tolerance), source + tolerance + 1):
+        minimum_count = max(1, (total + MAX_SEGMENT_SECONDS - 1) // MAX_SEGMENT_SECONDS)
+        maximum_count = max(minimum_count, (total + min(H3_DURATIONS) - 1) // min(H3_DURATIONS))
+        for count in range(minimum_count, maximum_count + 1):
+            matches = [
+                combo
+                for combo in combinations_with_replacement(H3_DURATIONS, count)
+                if sum(combo) == total
+            ]
+            if not matches:
+                continue
+            combo = min(
+                matches,
+                key=lambda item: (
+                    max(item) - min(item),
+                    sum(abs(value * count - total) for value in item),
+                    item,
+                ),
+            )
+            plan = list(reversed(combo))
+            candidates.append(
+                (
+                    (abs(total - source), count, max(combo) - min(combo), -total),
+                    plan,
+                )
+            )
+            break
+    if not candidates:
+        return [min(H3_DURATIONS, key=lambda value: abs(value - source))]
+    return min(candidates, key=lambda item: item[0])[1]
+
+
+def _rebalance_shot_durations(shots: list[Any], target_s: int) -> bool:
+    """保持模型给出的相对节奏，把整数镜长校正到指定 H3 段长。"""
+    if not shots or any(not isinstance(shot, dict) for shot in shots):
+        return False
+    if len(shots) > target_s:
+        return False
+    weights = [max(1, _int(shot.get("duration_s"), 1)) for shot in shots]
+    remaining = target_s - len(shots)
+    weight_total = sum(weights)
+    quotas = [remaining * weight / weight_total for weight in weights]
+    extras = [int(value) for value in quotas]
+    leftover = remaining - sum(extras)
+    order = sorted(
+        range(len(shots)),
+        key=lambda index: (quotas[index] - extras[index], weights[index], -index),
+        reverse=True,
+    )
+    for index in order[:leftover]:
+        extras[index] += 1
+    for shot, extra in zip(shots, extras, strict=True):
+        shot["duration_s"] = 1 + extra
+    return True
+
+
+def _apply_duration_plan(value: dict[str, Any], plan: list[int]) -> list[dict[str, Any]]:
+    """修复纯工程性的镜长误差；不改变镜头、节拍、台词或故事板内容。"""
+    segments = value.get("segments")
+    if not isinstance(segments, list) or len(segments) != len(plan):
+        return []
+    repairs: list[dict[str, Any]] = []
+    for segment_no, (segment, target_s) in enumerate(zip(segments, plan, strict=True), start=1):
+        if not isinstance(segment, dict):
+            return []
+        shots = segment.get("shots")
+        if not isinstance(shots, list):
+            return []
+        before = sum(_int(shot.get("duration_s")) for shot in shots if isinstance(shot, dict))
+        if before == target_s:
+            continue
+        if not _rebalance_shot_durations(shots, target_s):
+            return []
+        repairs.append({"segment_no": segment_no, "before_s": before, "after_s": target_s})
+    return repairs
+
+
 def _validate_and_normalize(
     value: dict[str, Any],
     *,
@@ -100,11 +183,17 @@ def _validate_and_normalize(
     source_duration_s: int,
     scene_id: str,
     locks: dict[str, Any],
+    duration_plan: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """校验技能产物并转换为 ``upsert_segment`` 的输入。"""
     raw_segments = value.get("segments")
     if not isinstance(raw_segments, list) or not raw_segments:
         raise ValueError("segments 必须是非空数组")
+    if duration_plan and len(raw_segments) != len(duration_plan):
+        raise ValueError(
+            f"本场必须生成 {len(duration_plan)} 段，段长依次为 {duration_plan} 秒；"
+            f"当前返回 {len(raw_segments)} 段"
+        )
 
     scene_plan = value.get("scene_plan") if isinstance(value.get("scene_plan"), dict) else {}
     expected = sorted(beat_numbers)
@@ -180,6 +269,10 @@ def _validate_and_normalize(
 
         if duration > MAX_SEGMENT_SECONDS:
             raise ValueError(f"段{segment_no} 共 {duration} 秒，超过 H3 15 秒上限")
+        if duration_plan and duration != duration_plan[segment_no - 1]:
+            raise ValueError(
+                f"段{segment_no} 必须为 {duration_plan[segment_no - 1]} 秒，当前为 {duration} 秒"
+            )
         if duration not in H3_DURATIONS:
             raise ValueError(
                 f"段{segment_no} 共 {duration} 秒，不是 H3 可提交时长；"
@@ -331,7 +424,13 @@ def _system_prompt() -> str:
 只输出严格 JSON，不要 Markdown，不要解释。"""
 
 
-def _user_prompt(project: Any, episode: Any, scene: Any, beats: list[Any]) -> str:
+def _user_prompt(
+    project: Any,
+    episode: Any,
+    scene: Any,
+    beats: list[Any],
+    duration_plan: list[int],
+) -> str:
     return f"""请按漫剧老李技能为这一场设计完整文字分镜、H3 生成段和逐段故事板面板链。
 
 源数据：
@@ -345,6 +444,9 @@ def _user_prompt(project: Any, episode: Any, scene: Any, beats: list[Any]) -> st
 5. 每镜必须写 narrative_function、action、expression、anchor_character、状态前后、光影、色调、声音；有台词必须写 emphasis 重音。
 6. 每段 storyboard 至少 4 格，起始→过程→反应→出口；复杂动作按七态增加。出口帧写全人物、手位、道具状态、光影、轴线、未完成动作。
 7. 每段必须给 clean_grid_prompt，明确 2×2 或相应版式、逐面板画面、统一画风和资产占位，并明确禁止任何文字/字幕/箭头/水印。
+
+本场 H3 工程分段已经由系统计算完成：必须恰好输出 {len(duration_plan)} 段，按顺序每段总时长为
+{json.dumps(duration_plan, ensure_ascii=False)} 秒，总计 {sum(duration_plan)} 秒。镜头内容和切点由你设计，但各段 shots 的 duration_s 相加必须严格等于对应段长。
 
 JSON 结构：
 {{
@@ -375,7 +477,9 @@ async def design_scene(
     from app.domain.services import agent_service
 
     client = await agent_service._client_for(session, model)
-    base_prompt = _user_prompt(project, episode, scene, beats)
+    source_duration_s = sum(max(1, int(b.est_seconds or 0) or 2) for b in beats)
+    duration_plan = _duration_plan(source_duration_s)
+    base_prompt = _user_prompt(project, episode, scene, beats, duration_plan)
     prompt = base_prompt
     last_error = ""
     for attempt in range(2):
@@ -396,13 +500,32 @@ async def design_scene(
         raw = "".join(chunks)
         try:
             parsed = _json_object(raw)
+            duration_repairs = _apply_duration_plan(parsed, duration_plan)
+            if duration_repairs:
+                from app.domain.services import activity_log
+
+                activity_log.record(
+                    "storyboard",
+                    f"校正拆镜时长 · 第{episode.episode_no}集第{scene.scene_no}场",
+                    "模型镜头内容已保留，系统按 H3 合法段长校正镜头秒数",
+                    status="info",
+                    meta={
+                        "episode_no": episode.episode_no,
+                        "scene_no": scene.scene_no,
+                        "duration_plan": duration_plan,
+                        "repairs": duration_repairs,
+                        "phase": "duration_normalized",
+                    },
+                    project_id=project.id,
+                )
             return _validate_and_normalize(
                 parsed,
                 beat_numbers=[int(b.beat_no) for b in beats],
                 source_dialogues=[str(b.dialogue or "") for b in beats if str(b.dialogue or "").strip()],
-                source_duration_s=sum(max(1, int(b.est_seconds or 0) or 2) for b in beats),
+                source_duration_s=source_duration_s,
                 scene_id=scene.id,
                 locks=project.locks_json or {},
+                duration_plan=duration_plan,
             )
         except (ValueError, json.JSONDecodeError) as exc:
             last_error = str(exc)
@@ -412,6 +535,24 @@ async def design_scene(
                 scene.scene_no,
                 attempt + 1,
                 last_error,
+            )
+            from app.domain.services import activity_log
+
+            activity_log.record(
+                "storyboard",
+                f"拆镜门禁检查 · 第{episode.episode_no}集第{scene.scene_no}场 · 第{attempt + 1}版",
+                last_error,
+                status="info" if attempt == 0 else "fail",
+                meta={
+                    "episode_no": episode.episode_no,
+                    "scene_no": scene.scene_no,
+                    "attempt": attempt + 1,
+                    "duration_plan": duration_plan,
+                    "error": last_error,
+                    "next_action": "自动生成修正版" if attempt == 0 else "本次停止并保留失败字段",
+                    "phase": "contract_validation",
+                },
+                project_id=project.id,
             )
             prompt = (
                 base_prompt

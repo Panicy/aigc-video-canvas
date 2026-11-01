@@ -537,8 +537,8 @@ async def auto_storyboard_scene(
 3. 调用 get_camera_enums，取得合法景别、视角和运镜。
 4. 调用 read_skill_file(skill='sd-storyboard-engine', section='四、工作流程')。
 5. 调用 read_skill_file(skill='sd-storyboard-engine', path='references/storyboard-sheet-template.md')。
-6. 调用 design_storyboard_scene(scene_id='{scene.id}')，让专业执行器生成并保存分镜、每段不超过15秒的 H3 生成段、CLEAN_GRID 故事板和出口帧。
-7. 查看工具返回的节拍覆盖与逐段质检。若失败，依据错误修正；成功后用 list_segments(scene_id='{scene.id}') 复核数量。
+6. 只调用一次 design_storyboard_scene(scene_id='{scene.id}')，让专业执行器生成并保存分镜、每段不超过15秒的 H3 生成段、CLEAN_GRID 故事板和出口帧。专业执行器内部会完成初稿、时长守恒校正和一次修正版，禁止在同一会话重复调用。
+7. 查看工具返回的节拍覆盖与逐段质检。成功后用 list_segments(scene_id='{scene.id}') 复核数量；失败时原样汇报具体门禁字段和处理建议，不要再次调用工具。
 
 禁止绕过 design_storyboard_scene 自己在聊天里虚构完成结果；禁止改写原剧本台词。最后仅汇报技能读取文件、生成段数、镜头数、总时长、节拍覆盖和质检结论。"""
 
@@ -1162,7 +1162,15 @@ async def compile_segment(
             if scene is not None and int(p.get("scene_no") or 0) == int(scene.scene_no or 0)
         ]
 
-    blocking = cached.get("blocking") or {}
+    raw_blocking = cached.get("blocking")
+    if isinstance(raw_blocking, dict):
+        blocking = dict(raw_blocking)
+    elif isinstance(raw_blocking, str) and raw_blocking.strip():
+        # 技能分镜的 scene_plan.blocking 是导演文字；七段式编译器使用结构化站位。
+        # 把导演文字保留为一条站位声明，再由背景锚点补齐逐人 positions。
+        blocking = {"positions": [raw_blocking.strip()]}
+    else:
+        blocking = {}
 
     # ---- 背景锚点锁：站位声明自动带锚点（人相对背景不动） ----
     # 权威：segment-splicing.md §背景锚点锁 —— 站位声明每人绑定身后最可辨识背景物，
