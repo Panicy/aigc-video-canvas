@@ -26,6 +26,23 @@ export class ApiError extends Error {
   }
 }
 
+function parseResponse(text: string): unknown {
+  if (!text) return null
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    return text
+  }
+}
+
+function errorBody(status: number, statusText: string, payload: unknown): ApiErrorBody {
+  if (payload && typeof payload === 'object' && 'message' in payload) {
+    return payload as ApiErrorBody
+  }
+  const message = typeof payload === 'string' && payload.trim() ? payload.trim() : statusText
+  return { code: `http_${status}`, message: message || `HTTP ${status}` }
+}
+
 export const tokens = {
   get access() {
     return localStorage.getItem(ACCESS_KEY)
@@ -97,11 +114,13 @@ export async function request<T>(
   if (res.status === 204) return undefined as T
 
   const text = await res.text()
-  const payload = text ? (JSON.parse(text) as unknown) : null
+  const payload = parseResponse(text)
 
   if (!res.ok) {
-    const body = (payload ?? { code: 'unknown', message: res.statusText }) as ApiErrorBody
-    throw new ApiError(res.status, body)
+    throw new ApiError(res.status, errorBody(res.status, res.statusText, payload))
+  }
+  if (typeof payload === 'string') {
+    throw new ApiError(502, { code: 'invalid_response', message: '服务器返回格式错误' })
   }
   return payload as T
 }
@@ -131,10 +150,12 @@ export const api = {
     }
 
     const text = await res.text()
-    const payload = text ? (JSON.parse(text) as unknown) : null
+    const payload = parseResponse(text)
     if (!res.ok) {
-      const body = (payload ?? { code: 'unknown', message: res.statusText }) as ApiErrorBody
-      throw new ApiError(res.status, body)
+      throw new ApiError(res.status, errorBody(res.status, res.statusText, payload))
+    }
+    if (typeof payload === 'string') {
+      throw new ApiError(502, { code: 'invalid_response', message: '服务器返回格式错误' })
     }
     return payload as T
   },

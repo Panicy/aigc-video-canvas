@@ -369,7 +369,7 @@ export default function SceneVideoBlock({
       await load()
       onPlanChanged?.()
     } catch (e) {
-      setError(e instanceof Error ? e.message : '智能体拆镜失败')
+      setError(e instanceof Error ? e.message : '生成分镜失败')
     } finally {
       setLoading(false)
     }
@@ -398,17 +398,17 @@ export default function SceneVideoBlock({
                 onClick={() => void autoStoryboard()}
                 disabled={loading}
                 className="rounded border border-border px-1.5 py-0.5 text-[10px] text-ink-dim hover:border-accent/50 hover:text-accent disabled:opacity-50"
-                title="启动智能体读取漫剧老李技能，先生成并校验新稿；通过门禁后再替换已有分镜"
+                title="调用智能体读取漫剧老李技能，生成镜头、H3 视频段和故事板规划"
               >
-                {loading ? '智能体拆镜中…' : plan?.segments.length ? '重新智能拆镜' : '智能体拆镜'}
+                {loading ? '生成分镜中…' : plan?.segments.length ? '重新生成分镜' : '生成分镜'}
               </button>
               <button
                 onClick={() => void load()}
                 disabled={loading}
                 className="rounded border border-border px-1.5 py-0.5 text-[10px] text-ink-dim hover:border-accent/50 hover:text-accent disabled:opacity-50"
-                title="重新编译七段式"
+                title="按当前已有分镜重新编译投喂中间稿，不会重做镜头"
               >
-                编译七段式
+                刷新投喂稿
               </button>
             </>
           )}
@@ -422,14 +422,14 @@ export default function SceneVideoBlock({
       ) : plan.segments.length === 0 ? (
         <div className="flex flex-wrap items-center gap-2 p-2.5">
           <span className="text-[11px] text-ink-dim">
-            这一场还没拆镜 —— 点「智能体拆镜」，由智能体读取漫剧老李技能并生成镜头、H3 生成段和 CLEAN_GRID 故事板提示词。
+            这一场还没拆镜 —— 点「生成分镜」，由智能体读取漫剧老李技能并生成镜头、H3 生成段和 CLEAN_GRID 故事板提示词。
           </span>
           <button
             onClick={() => void autoStoryboard()}
             disabled={loading}
             className="btn-primary ml-auto py-1 text-[11px] disabled:opacity-50"
           >
-            {loading ? '智能体拆镜中…' : '智能体拆镜'}
+            {loading ? '生成分镜中…' : '生成分镜'}
           </button>
         </div>
       ) : (

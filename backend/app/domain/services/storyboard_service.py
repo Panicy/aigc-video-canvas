@@ -813,8 +813,6 @@ async def scene_video_plan(
                     "thumb_url": None,
                 }
 
-    from app.domain.services import asset_service
-
     for code in list(asset_map):
         a = await asset_service.get_asset(session, asset_map[code]["asset_id"])
         urls = asset_service.signed_urls(a)
