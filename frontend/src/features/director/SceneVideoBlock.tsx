@@ -1,8 +1,8 @@
 /**
  * 场次成片区块（剧本页内嵌）。
  *
- * 一场戏 → 若干个不超过 15 秒的 H3 生成段：
- *   生成段规划 → 整段故事板 → 七段式投喂稿 → 视频任务。
+ * 一场戏 → 若干个不超过 15 秒的 H3 生成段 → 段内若干镜头：
+ *   镜头只负责摄影与剪辑编排；故事板、参考资产、提示词和成片都归属于生成段。
  *
  * 默认使用故事板与人物 / 场景 / 道具做全能参考；需要精确构图或跨段衔接时，
  * 切换为单幅段首帧 / 段尾帧。两种模式由后端约束为互斥。
@@ -144,7 +144,7 @@ export default function SceneVideoBlock({
   const h3CompilingRef = useRef(false)
   /**
    * 喂图模式 —— 后端硬约束：首尾帧与参考素材不能混用，必须二选一。
-   * refs   = 人物/场景/道具 + 故事板，锁定角色和空间一致性（默认）
+   * refs   = 人物/场景/道具 + 安全的故事板，锁定角色和空间一致性（默认）
    * frames = 段首/段尾的单幅画面，强控制构图和衔接（高级）
    */
   const [feedMode, setFeedMode] = useState<'refs' | 'frames'>('refs')
@@ -447,11 +447,11 @@ export default function SceneVideoBlock({
           className="flex items-center gap-1.5 text-[11px] font-medium text-ink hover:text-accent"
         >
           <span className="text-[9px] text-ink-faint">{open ? '▼' : '▶'}</span>
-          视频生产
+          场景视频生产
         </button>
         {plan && plan.segments.length > 0 && (
           <span className="font-mono text-[10px] text-ink-faint">
-            {plan.segments.length} 个生成段 · 每段 ≤ {plan.limits.max_segment_seconds}s
+            {plan.segments.length} 个生成段 · {plan.segments.reduce((sum, item) => sum + item.shots.length, 0)} 镜头 · 输出 {plan.segments.length} 条视频
           </span>
         )}
         <div className="ml-auto flex items-center gap-1.5">
@@ -469,9 +469,9 @@ export default function SceneVideoBlock({
                 onClick={() => void load()}
                 disabled={loading}
                 className="rounded border border-border px-1.5 py-0.5 text-[10px] text-ink-dim hover:border-accent/50 hover:text-accent disabled:opacity-50"
-                title="按当前已有分镜重新编译投喂中间稿，不会重做镜头"
+                title="按当前镜头重新整理生成段方案，不会重做镜头"
               >
-                刷新投喂稿
+                刷新段方案
               </button>
             </>
           )}
@@ -531,22 +531,22 @@ export default function SceneVideoBlock({
         <div className="space-y-3 p-2.5">
           <div className="rounded-lg border border-accent/20 bg-accent/[0.055] px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
-              <span className="font-medium text-accent">生产逻辑</span>
-              <span className="text-ink-dim">生成段规划</span>
+              <span className="font-medium text-accent">结构</span>
+              <span className="text-ink-dim">1 个场景</span>
               <span className="text-ink-faint">→</span>
-              <span className="text-ink-dim">整段故事板</span>
+              <span className="text-ink-dim">{plan.segments.length} 个生成段（每段一次视频任务）</span>
               <span className="text-ink-faint">→</span>
-              <span className="text-ink-dim">H3 段视频</span>
+              <span className="text-ink-dim">每段包含若干镜头</span>
             </div>
             <p className="mt-1 text-[10px] leading-relaxed text-ink-faint">
-              默认使用故事板和人物、场景、道具做全能参考；只有需要强衔接时才准备段首帧或段尾帧。
+              镜头只描述机位、动作和剪辑顺序，不单独配资产、写提示词或生成视频。资产、故事板、H3 提示词和成片统一归到生成段。
             </p>
           </div>
 
           {/* 关联设定：人物 / 场景 / 道具 + 设定图 */}
           <details className="rounded-lg border border-border-soft bg-surface/30 px-2.5 py-2">
             <summary className="cursor-pointer text-[10px] font-medium text-ink-dim">
-              本场统一资产 · {plan.subjects.characters.length} 人物 / {plan.subjects.props.length} 道具
+              场景资产库 · 自动供各生成段按需引用 · {plan.subjects.characters.length} 人物 / {plan.subjects.props.length} 道具
             </summary>
             <div className="mt-2 flex flex-wrap gap-1.5">
               {plan.subjects.characters.map((c) => (
@@ -578,8 +578,8 @@ export default function SceneVideoBlock({
           {/* 段选择 */}
           <div>
             <div className="mb-1.5 flex items-center gap-2 text-[10px]">
-              <span className="font-medium text-ink">1. 选择视频生成段</span>
-              <span className="text-ink-faint">一个段对应一次 H3 生成任务</span>
+              <span className="font-medium text-ink">1. 选择生成段</span>
+              <span className="text-ink-faint">一个生成段 = 一份资产引用 + 一份 H3 提示词 + 一条视频</span>
             </div>
             <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
               {plan.segments.map((sg, i) => {
@@ -619,9 +619,9 @@ export default function SceneVideoBlock({
                       >
                         生成段 {sg.segment_no}
                       </span>
-                      <span className="font-mono text-ink-faint">{sg.target_duration_s}s</span>
+                      <span className="font-mono text-ink-faint">{sg.target_duration_s}s · {sg.shots.length} 镜</span>
                       <span className="ml-auto text-[9px] text-ink-faint">
-                        拍 {sg.beat_start}–{sg.beat_end}
+                        1 次视频
                       </span>
                     </span>
                     <span className="mt-1 flex gap-2 text-[9.5px]">
@@ -638,18 +638,61 @@ export default function SceneVideoBlock({
             </div>
           </div>
 
+          {seg && (
+            <div className="overflow-hidden rounded-lg border border-accent/25 bg-accent/[0.035]">
+              <div className="flex flex-wrap items-center gap-2 border-b border-accent/15 px-3 py-2">
+                <span className="text-[11px] font-medium text-ink">当前生产单元 · 生成段 {seg.segment_no}</span>
+                <span className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[9px] text-accent">
+                  {seg.target_duration_s}s
+                </span>
+                <span className="rounded bg-surface px-1.5 py-0.5 text-[9px] text-ink-dim">
+                  {seg.shots.length} 个镜头
+                </span>
+                <span className="rounded bg-surface px-1.5 py-0.5 text-[9px] text-ink-dim">
+                  输出 1 条视频
+                </span>
+                <span className="ml-auto text-[9px] text-ink-faint">剧本节拍 {seg.beat_start}–{seg.beat_end}</span>
+              </div>
+              <div className="px-3 py-2">
+                <div className="mb-1.5 flex items-center gap-2 text-[10px]">
+                  <span className="font-medium text-ink-dim">段内镜头</span>
+                  <span className="text-ink-faint">只用于摄影与剪辑编排，不单独生成</span>
+                </div>
+                <div className="flex gap-1.5 overflow-x-auto pb-1">
+                  {seg.shots.map((shot, index) => (
+                    <div key={`${seg.id}-${shot.shot_no}`} className="flex shrink-0 items-stretch gap-1.5">
+                      <div className="w-44 rounded border border-border-soft bg-surface/70 px-2 py-1.5">
+                        <div className="flex items-center gap-1.5 text-[9px]">
+                          <span className="font-medium text-accent">镜 {shot.shot_no}</span>
+                          <span className="font-mono text-ink-faint">{shot.duration_s}s</span>
+                          <span className="ml-auto text-ink-faint">{shot.shot_size}</span>
+                        </div>
+                        <p className="mt-1 line-clamp-2 text-[9.5px] leading-relaxed text-ink-dim">
+                          {shot.action || shot.dialogue || shot.narrative_function}
+                        </p>
+                      </div>
+                      {index < seg.shots.length - 1 && (
+                        <span className="self-center text-[10px] text-ink-faint">→</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* 故事板图：一生成段一张多面板 CLEAN_GRID，作为视频参考图，不作为首帧。 */}
           {seg?.storyboard && (
             <div className="overflow-hidden rounded border border-border-soft bg-surface/40">
               <div className="flex flex-wrap items-center gap-2 border-b border-border-soft px-2 py-1.5 text-[10px]">
-                <span className="font-medium text-ink">2. 整段故事板</span>
+                <span className="font-medium text-ink">2. 确认本段故事板</span>
                 <span className="rounded bg-accent/10 px-1.5 py-0.5 text-accent">
                   漫剧老李 · {ROUTE_LABELS[seg.storyboard_route] || '文戏拆镜'}
                 </span>
                 <span className="font-mono text-ink-faint">
                   段{seg.segment_no} · {seg.storyboard.panel_count}格 · {seg.storyboard.layout}
                 </span>
-                <span className="text-ink-faint">确认动作过程、站位和段首段尾</span>
+                <span className="text-ink-faint">一张图预演整段动作，不等于逐镜出图</span>
                 <button
                   className="ml-auto rounded border border-border px-1.5 py-0.5 text-ink-dim hover:border-accent/50 hover:text-accent"
                   onClick={() => setShowStoryboardPrompt((value) => !value)}
@@ -753,7 +796,7 @@ export default function SceneVideoBlock({
             </div>
           )}
 
-          {/* 七段式是上游中间稿；H3 原生稿必须按当前素材模式另行编译。 */}
+          {/* 提示词是生成段的自动产物，默认收起；七段式仅供排障。 */}
           {seg && (
             <div className="rounded border border-border-soft">
               <button
@@ -764,8 +807,8 @@ export default function SceneVideoBlock({
                 }}
                 className="flex w-full items-center gap-2 px-2 py-1 text-[10px] text-ink-dim hover:text-ink"
               >
-                <span className="font-medium text-ink">3. H3 视频提示词</span>
-                <span>{h3Prompt ? `${h3Prompt.mode} 原生稿` : '按当前素材编译三字段/六段式'}</span>
+                <span className="font-medium text-ink">自动内容 · 本段 H3 提示词</span>
+                <span>{h3Prompt ? `${h3Prompt.mode} 原生稿` : '生成视频时按当前参考方式自动编译'}</span>
                 {h3Prompt && <span className="font-mono text-ink-faint">{h3Prompt.text.length} 字符</span>}
                 <span className="ml-auto">{showPrompt ? '收起' : '展开'}</span>
               </button>
@@ -785,10 +828,12 @@ export default function SceneVideoBlock({
             </div>
           )}
 
-          {/* H3 输入模式与视频生成 */}
+          {/* 生成段级输入与视频生成 */}
           <div className="overflow-hidden rounded border border-border-soft bg-surface/30">
             <div className="flex flex-wrap items-center gap-2 border-b border-border-soft px-2.5 py-2 text-[10px]">
-              <span className="font-medium text-ink">H3 输入模式</span>
+              <span className="font-medium text-ink">3. 生成当前段</span>
+              <span className="text-ink-faint">段内 {seg?.shots.length ?? 0} 个镜头共用一次 H3 任务</span>
+              <span className="ml-auto text-ink-dim">参考方式</span>
               <button
                 onClick={() => setFeedMode('refs')}
                 className={`rounded px-2 py-1 transition-colors ${
@@ -797,7 +842,7 @@ export default function SceneVideoBlock({
                     : 'border border-border text-ink-dim hover:text-ink'
                 }`}
               >
-                全能参考 · 推荐
+                统一资产 + 故事板 · 推荐
               </button>
               <button
                 onClick={() => setFeedMode('frames')}
@@ -807,7 +852,7 @@ export default function SceneVideoBlock({
                     : 'border border-border text-ink-dim hover:text-ink'
                 }`}
               >
-                首尾帧 · 高级
+                首尾帧控构图 · 高级
               </button>
               <span className="text-ink-faint">两种模式不能混用</span>
             </div>
@@ -815,7 +860,7 @@ export default function SceneVideoBlock({
             {feedMode === 'refs' ? (
               <div className="px-2.5 py-2 text-[10px] leading-relaxed text-ink-faint">
                 <p>
-                  使用本段故事板和人物、场景、道具设定图，适合多人物、多镜头和大多数剧情段。
+                  系统从场景资产库中选取本段需要的人物、场景和道具；安全的整段故事板会作为动作参考。镜头不会各自重复绑定资产。
                 </p>
                 <p className={referenceAssetIds.length > 0 ? 'mt-1 text-ok' : 'mt-1 text-warn'}>
                   当前绑定 {referenceAssetIds.length} 张参考图

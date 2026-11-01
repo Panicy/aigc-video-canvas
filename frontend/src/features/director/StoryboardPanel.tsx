@@ -12,7 +12,6 @@ import type {
   Shot,
 } from '@/api/types'
 import { ImageLightbox, ShotImageCell } from '@/features/generation/ImageParts'
-import SegmentVideoBlock from '@/features/generation/SegmentVideoBlock'
 import { shotPrompt, useGeneration } from '@/features/generation/useGeneration'
 
 // 与后端 camera_rules 保持一致的本地即时校验（保存后仍以后端为准）
@@ -228,7 +227,10 @@ function SegmentCard({
   return (
     <div className="card p-3">
       <div className="mb-2 flex flex-wrap items-center gap-2">
-        <span className="font-mono text-[11px] text-ink-faint">S{seg.segment_no}</span>
+        <span className="text-[11px] font-medium text-ink">生成段 {seg.segment_no}</span>
+        <span className="rounded bg-accent/10 px-1.5 py-0.5 text-[9px] text-accent">
+          {shots.length} 镜头 · 输出 1 条视频
+        </span>
         <span
           className={`rounded border px-1.5 py-0.5 text-[10px] ${QC_TONE[worst]}`}
         >
@@ -270,18 +272,6 @@ function SegmentCard({
 
         <div className="ml-auto flex gap-1.5">
           <button
-            onClick={() => void generateMissing()}
-            disabled={missingCount === 0}
-            title={
-              gen.currentModel
-                ? `用 ${gen.currentModel.label} 生成缺失的分镜图（${gen.currentModel.points} 点/张）`
-                : '生成缺失的分镜图'
-            }
-            className="rounded border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent hover:bg-accent/20 disabled:opacity-40"
-          >
-            {missingCount > 0 ? `出图 · 缺 ${missingCount}` : '图已齐'}
-          </button>
-          <button
             onClick={() => setShots((p) => [...p, newShot(p.length + 1, beatStart)])}
             className="rounded border border-border px-1.5 py-0.5 text-[10px] text-ink-dim hover:border-accent/50 hover:text-accent"
           >
@@ -291,7 +281,7 @@ function SegmentCard({
             onClick={() => void compile()}
             className="rounded border border-border px-1.5 py-0.5 text-[10px] text-ink-dim hover:border-accent/50 hover:text-accent"
           >
-            编译七段式
+            检查段提示词
           </button>
           <button
             onClick={() => void save()}
@@ -302,6 +292,10 @@ function SegmentCard({
           </button>
         </div>
       </div>
+
+      <p className="mb-2 rounded border border-accent/20 bg-accent/[0.04] px-2 py-1.5 text-[10px] leading-relaxed text-ink-faint">
+        这里仅编辑段内镜头的机位、动作和时长。保存后，整段共用场景资产、整段故事板和一份 H3 提示词，只提交一次视频任务。
+      </p>
 
       {/* 机位节奏条：一眼看出是否连续撞景别 */}
       <div className="mb-2 flex h-2 overflow-hidden rounded">
@@ -323,7 +317,6 @@ function SegmentCard({
           <thead>
             <tr className="border-b border-border text-left text-[10px] text-ink-faint">
               <th className="w-8 py-1">#</th>
-              <th className="w-12 py-1">分镜图</th>
               <th className="w-24 py-1">景别</th>
               <th className="w-24 py-1">视角</th>
               <th className="w-24 py-1">运镜</th>
@@ -336,16 +329,6 @@ function SegmentCard({
             {shots.map((s, i) => (
               <tr key={s.id} className="border-b border-border-soft/60">
                 <td className="py-1 font-mono text-ink-faint">{s.shot_no}</td>
-                <td className="py-1">
-                  <ShotImageCell
-                    task={gen.byTarget[s.id]}
-                    busy={gen.busy[`shot-${s.id}`]}
-                    disabled={s.id.startsWith('new-')}
-                    disabledHint="新建的镜头要先保存，拿到真实 ID 才能出图"
-                    onGenerate={() => void generateOne(s)}
-                    onPreview={setPreview}
-                  />
-                </td>
                 <td className="py-1">
                   <select
                     className="field-sm"
@@ -418,6 +401,45 @@ function SegmentCard({
         </table>
       </div>
 
+      <details className="mt-2 rounded border border-border-soft bg-canvas">
+        <summary className="cursor-pointer px-2 py-1.5 text-[10px] text-ink-dim hover:text-ink">
+          可选 · 逐镜参考图
+          <span className="ml-1 text-ink-faint">— 仅用于单镜诊断，不参与默认 H3 视频生成</span>
+        </summary>
+        <div className="border-t border-border-soft p-2">
+          <div className="mb-2 flex items-center gap-2 text-[10px] text-ink-faint">
+            <span>需要单独检查某个构图时再出图；正常生产只需整段故事板。</span>
+            <button
+              onClick={() => void generateMissing()}
+              disabled={missingCount === 0}
+              title={
+                gen.currentModel
+                  ? `用 ${gen.currentModel.label} 生成可选逐镜参考图（${gen.currentModel.points} 点/张）`
+                  : '生成可选逐镜参考图'
+              }
+              className="ml-auto rounded border border-border px-1.5 py-0.5 text-[10px] text-ink-dim hover:border-accent/50 hover:text-accent disabled:opacity-40"
+            >
+              {missingCount > 0 ? `补齐 ${missingCount} 张` : '参考图已齐'}
+            </button>
+          </div>
+          <div className="grid gap-2 sm:grid-cols-4 lg:grid-cols-6">
+            {shots.map((shot) => (
+              <div key={shot.id} className="rounded border border-border-soft bg-surface/50 p-1.5">
+                <p className="mb-1 text-[9px] text-ink-faint">镜 {shot.shot_no}</p>
+                <ShotImageCell
+                  task={gen.byTarget[shot.id]}
+                  busy={gen.busy[`shot-${shot.id}`]}
+                  disabled={shot.id.startsWith('new-')}
+                  disabledHint="新建的镜头要先保存，拿到真实 ID 才能出图"
+                  onGenerate={() => void generateOne(shot)}
+                  onPreview={setPreview}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      </details>
+
       {issues.length > 0 && (
         <ul className="mt-2 space-y-1">
           {issues.map((i, idx) => (
@@ -432,8 +454,9 @@ function SegmentCard({
         </ul>
       )}
 
-      {/* 段成片：把这一段交给 H3 */}
-      <SegmentVideoBlock seg={seg} shots={shots} scene={scene} gen={gen} />
+      <div className="mt-2 rounded border border-border-soft bg-canvas px-2 py-1.5 text-[10px] leading-relaxed text-ink-faint">
+        保存镜头编排后，请回到剧本页的「场景视频生产」确认整段故事板并生成视频。那里会按生成段统一绑定资产、编译漫剧老李 H3 提示词并提交一次任务。
+      </div>
 
       {/* 七段式的段4 / 段6：站位声明与音效 */}
       <details className="mt-2 rounded-lg border border-border-soft bg-canvas">
