@@ -48,7 +48,7 @@ function deriveEpisodes(idea: string): number | null {
 
 const STEPS = ['选起点', '基本盘', '七道锁', '确认']
 
-type ContentStart = 'blank' | 'upload'
+type ContentStart = 'idea' | 'upload' | 'blank'
 type UploadedParse = FullParseResult & {
   source_file: { name: string; chars: number; bytes: number }
 }
@@ -136,7 +136,7 @@ const LOCK_GROUPS: {
 export default function NewProjectDialog({
   onClose,
   onCreated,
-  initialTemplate = 'blank',
+  initialTemplate = 'storyboard',
   initialIdea = '',
 }: {
   onClose: () => void
@@ -145,7 +145,7 @@ export default function NewProjectDialog({
   initialIdea?: string
 }) {
   const [step, setStep] = useState(0)
-  const [contentStart, setContentStart] = useState<ContentStart>('blank')
+  const [contentStart, setContentStart] = useState<ContentStart>('idea')
   const [scriptFile, setScriptFile] = useState<File | null>(null)
   const [scriptParse, setScriptParse] = useState<UploadedParse | null>(null)
   const [fileParsing, setFileParsing] = useState(false)
@@ -229,7 +229,7 @@ export default function NewProjectDialog({
   }
 
   const canNext = useMemo(() => {
-    if (step === 0) return Boolean(template) && (contentStart === 'blank' || Boolean(scriptParse))
+    if (step === 0) return Boolean(template) && (contentStart !== 'upload' || Boolean(scriptParse))
     if (step === 1) return name.trim().length > 0
     if (step === 2) {
       const baseReady = Boolean(
@@ -281,10 +281,10 @@ export default function NewProjectDialog({
           description: contentStart === 'blank' ? '' : idea.trim(),
           target_duration_s: contentStart === 'blank' ? 0 : target,
           episode_count: contentStart === 'blank' ? 0 : episodeCount,
-          template: contentStart === 'blank' ? template : 'storyboard',
+          template: contentStart === 'upload' ? 'storyboard' : template,
           aspect_ratio: contentStart === 'blank' ? '' : ratio,
           segment_duration: contentStart === 'blank' ? 5 : segment,
-          initial_content: contentStart,
+          initial_content: contentStart === 'idea' ? 'generate' : contentStart,
           ...(contentStart === 'blank' ? {} : locks),
         })
         setCreatedProject(created)
@@ -378,22 +378,22 @@ export default function NewProjectDialog({
             <div className="anim-fade">
               <h2 className="text-[15px] font-medium">从哪个起点开始？</h2>
               <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
-                先决定项目有没有现成剧本；上传的文件会先解析，创建后直接写入分集。
+                从想法建立完整基本盘、导入现成剧本，或直接打开一张空白画布。
               </p>
 
-              <div className="mt-4 grid grid-cols-2 gap-2">
+              <div className="mt-4 grid gap-2 sm:grid-cols-3">
                 <button
                   type="button"
-                  onClick={() => { setContentStart('blank'); setTemplate('blank') }}
+                  onClick={() => { setContentStart('idea'); setTemplate('storyboard') }}
                   className={`rounded-xl px-3.5 py-3 text-left transition-colors ${
-                    contentStart === 'blank'
+                    contentStart === 'idea'
                       ? 'bg-accent/[0.1] ring-1 ring-inset ring-accent/60'
                       : 'bg-white/[0.04] hover:bg-white/[0.07]'
                   }`}
                 >
-                  <span className="block text-[12.5px] text-ink">空白项目</span>
+                  <span className="block text-[12.5px] text-ink">基本盘创建</span>
                   <span className="mt-1 block text-[10.5px] leading-relaxed text-ink-faint">
-                    只建立项目与画布，不自动生成大纲
+                    设置集数、时长和生产锁，从想法生成大纲
                   </span>
                 </button>
                 <button
@@ -408,6 +408,20 @@ export default function NewProjectDialog({
                   <span className="block text-[12.5px] text-ink">上传剧本</span>
                   <span className="mt-1 block text-[10.5px] leading-relaxed text-ink-faint">
                     解析分集、人物和场次后直接导入
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setContentStart('blank'); setTemplate('blank') }}
+                  className={`rounded-xl px-3.5 py-3 text-left transition-colors ${
+                    contentStart === 'blank'
+                      ? 'bg-accent/[0.1] ring-1 ring-inset ring-accent/60'
+                      : 'bg-white/[0.04] hover:bg-white/[0.07]'
+                  }`}
+                >
+                  <span className="block text-[12.5px] text-ink">空白项目</span>
+                  <span className="mt-1 block text-[10.5px] leading-relaxed text-ink-faint">
+                    不设基本盘，直接进入空白画布
                   </span>
                 </button>
               </div>
@@ -460,13 +474,15 @@ export default function NewProjectDialog({
               ) : (
                 <label className="mt-4 block">
                   <span className="mb-1.5 flex items-center gap-2 text-[11.5px] text-ink-dim">
-                    一句话说明
+                    {contentStart === 'idea' ? '一句话想法' : '补充说明'}
                     <span className="text-[10px] text-ink-faint">可跳过，之后也能改</span>
                   </span>
                   <textarea
                     className="field"
                     rows={3}
-                    placeholder="例：冷调写实，重点保持人物和场景连续性"
+                    placeholder={contentStart === 'idea'
+                      ? '例：民国盗墓短剧，40 集竖屏，每集 90 秒，冷调写实'
+                      : '例：冷调写实，重点保持人物和场景连续性'}
                     value={idea}
                     onChange={(e) => onIdea(e.target.value)}
                   />
@@ -481,7 +497,7 @@ export default function NewProjectDialog({
               <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
                 {contentStart === 'upload'
                   ? '集数已从上传文件识别；这里确认项目名与制作时长。'
-                  : '设置空白项目的计划集数与制作时长；画幅在下一步锁里选。'}
+                  : '设置计划集数与制作时长；创建后按基本盘生成分集大纲。'}
               </p>
 
               <div className="mt-4 space-y-4">
@@ -558,7 +574,7 @@ export default function NewProjectDialog({
                   <span className="mb-1.5 flex items-baseline gap-2 text-[11.5px] text-ink-dim">
                     {contentStart === 'upload' ? '识别集数' : '计划集数'}
                     <span className="text-[10px] text-ink-faint">
-                      {contentStart === 'upload' ? '由上传剧本确定' : '只用于排产，不自动生成内容'}
+                      {contentStart === 'upload' ? '由上传剧本确定' : '创建后按此集数生成分集大纲'}
                     </span>
                   </span>
                   {contentStart === 'upload' ? (
@@ -705,12 +721,12 @@ export default function NewProjectDialog({
               <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
                 {contentStart === 'upload'
                   ? `创建后直接导入 ${episodeCount} 集剧本，并打开剧本页检查内容。`
-                  : '创建后保持空白，不自动生成大纲或正文。'}
+                  : `创建后按基本盘生成 ${episodeCount} 集大纲，并打开剧本页查看进度。`}
               </p>
 
               <div className="mt-4 overflow-hidden rounded-xl bg-white/[0.04]">
                 {[
-                  ['内容起点', contentStart === 'upload' ? '上传剧本' : '空白项目'],
+                  ['内容起点', contentStart === 'upload' ? '上传剧本' : '基本盘创建'],
                   ['起点', picked.label],
                   ['项目名', name || '未命名项目'],
                   ['集数', episodeCount > 0 ? `${episodeCount} 集` : '未设定'],
@@ -760,9 +776,13 @@ export default function NewProjectDialog({
         <div className="flex shrink-0 items-center gap-2 px-5 py-4">
           <span className="text-[10.5px] text-ink-faint">
             {step === 0
-              ? contentStart === 'upload' ? '文件解析完成后才能继续' : '直接创建空白画布'
+              ? contentStart === 'upload'
+                ? '文件解析完成后才能继续'
+                : contentStart === 'blank'
+                  ? '直接创建空白画布'
+                  : '从想法建立完整基本盘'
               : step === 1
-                ? contentStart === 'upload' ? '集数来自上传文件' : '集数只用于排产'
+                ? contentStart === 'upload' ? '集数来自上传文件' : '集数决定生成几集大纲'
                 : step === 2
                   ? '锁随创建一起冻结'
                   : '创建后可继续调整'}

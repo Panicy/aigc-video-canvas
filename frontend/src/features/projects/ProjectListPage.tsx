@@ -105,7 +105,7 @@ export default function ProjectListPage() {
   // 侧栏「新建项目」跳过来时自动开弹窗；可带 template 预选起点
   useEffect(() => {
     if (params.get('new') === '1') {
-      setCreating(params.get('template') || 'blank')
+      setCreating(params.get('template') || 'storyboard')
       params.delete('new')
       params.delete('template')
       setParams(params, { replace: true })
@@ -123,7 +123,7 @@ export default function ProjectListPage() {
       <main className="mx-auto max-w-[1400px] px-8 py-7">
         {/* 新建入口：liblib 的大虚线卡 */}
         <button
-          onClick={() => setCreating('blank')}
+          onClick={() => setCreating('storyboard')}
           className="panel-dashed group flex h-[150px] w-full flex-col items-center justify-center gap-3"
         >
           <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-white text-[20px] leading-none text-black transition-transform duration-200 group-hover:scale-[1.06]">
@@ -268,7 +268,7 @@ export default function ProjectListPage() {
           onCreated={(p, meta) => {
             setCreating(null)
             // 上传剧本已经完成分集落库，直接打开剧本页；空白项目进入画布。
-            if (meta.importedEpisodes > 0) {
+            if (meta.importedEpisodes > 0 || p.episode_count > 0) {
               navigate(p.canvas_id ? `/projects/${p.id}?canvas=${p.canvas_id}&script=1` : `/projects/${p.id}/script`)
             } else if (p.canvas_id) {
               navigate(`/projects/${p.id}?canvas=${p.canvas_id}`)
