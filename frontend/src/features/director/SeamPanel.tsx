@@ -76,9 +76,15 @@ function issueTone(sev: string): string {
 
 export default function SeamPanel({
   sceneId,
+  nextSegmentNo,
+  embedded = false,
   onChanged,
 }: {
   sceneId: string
+  /** 只展示进入该段的衔接约束；段缝属于后一段的入口。 */
+  nextSegmentNo?: number
+  /** 嵌入生成段工作台时去掉独立卡片外框。 */
+  embedded?: boolean
   /** 尾帧登记后通知外层刷新 */
   onChanged?: () => void
 }) {
@@ -103,12 +109,11 @@ export default function SeamPanel({
   }, [sceneId])
 
   useEffect(() => {
-    if (open) void load()
-  }, [open, load])
+    if (open || nextSegmentNo != null) void load()
+  }, [nextSegmentNo, open, load])
 
   /** 抽上一段的末帧 → 上传登记 */
-  const captureSeam = async (seamIndex: number) => {
-    const seam = report?.seams[seamIndex]
+  const captureSeam = async (seam: SeamReport['seams'][number]) => {
     if (!seam || !report) return
     const seg = report.segments.find((s) => s.segment_no === seam.prev_segment_no)
     if (!seg?.render_asset_id) {
@@ -139,25 +144,29 @@ export default function SeamPanel({
     }
   }
 
-  const seamCount = report?.seams.length ?? 0
+  const visibleSeams = nextSegmentNo == null
+    ? (report?.seams ?? [])
+    : (report?.seams.filter((seam) => seam.next_segment_no === nextSegmentNo) ?? [])
+  const seamCount = visibleSeams.length
   const issueCount =
-    report?.seams.reduce((n, s) => n + s.issues.length, 0) ?? 0
+    visibleSeams.reduce((n, s) => n + s.issues.length, 0)
   const badCount =
-    report?.seams.filter((s) => !s.gap_ok).length ?? 0
+    visibleSeams.filter((s) => !s.gap_ok).length
   const anchorBadCount =
-    report?.seams.filter((s) => s.bg_anchor_ok === false).length ?? 0
+    visibleSeams.filter((s) => s.bg_anchor_ok === false).length
+  const currentSeam = visibleSeams[0]
 
   return (
-    <div className="mt-2 rounded-lg border border-border-soft bg-canvas">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border-soft px-2.5 py-1.5">
+    <div className={embedded ? 'border-b border-accent/15 bg-black/10' : 'mt-2 rounded-lg border border-border-soft bg-canvas'}>
+      <div className={`flex flex-wrap items-center gap-2 px-3 py-2 ${open ? 'border-b border-border-soft' : ''}`}>
         <button
           onClick={() => setOpen((v) => !v)}
           className="flex items-center gap-1.5 text-[11px] font-medium text-ink hover:text-accent"
         >
           <span className="text-[9px] text-ink-faint">{open ? '▼' : '▶'}</span>
-          段缝衔接
+          {nextSegmentNo != null ? `承接上一段${currentSeam ? ` · ${currentSeam.prev_segment_no}→${currentSeam.next_segment_no}` : ''}` : '段缝衔接'}
         </button>
-        {report && seamCount > 0 && (
+        {report && seamCount > 0 && nextSegmentNo == null && (
           <span className="font-mono text-[10px] text-ink-faint">
             {seamCount} 处接缝
           </span>
@@ -218,7 +227,7 @@ export default function SeamPanel({
             {report.splice_note}
           </p>
 
-          {report.seams.map((s, i) => (
+          {visibleSeams.map((s) => (
             <div
               key={`${s.prev_segment_no}-${s.next_segment_no}`}
               className="rounded border border-border-soft bg-surface p-2"
@@ -290,7 +299,7 @@ export default function SeamPanel({
                       未登记
                     </span>
                     <button
-                      onClick={() => void captureSeam(i)}
+                      onClick={() => void captureSeam(s)}
                       disabled={grabbing === `seg-${s.prev_segment_no}`}
                       className="rounded border border-accent/50 px-1.5 py-0.5 text-accent hover:bg-accent/10 disabled:opacity-50"
                       title="从上一段成片的真实末帧截图，登记为下一段的画面依据"

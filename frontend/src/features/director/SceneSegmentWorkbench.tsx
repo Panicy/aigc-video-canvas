@@ -7,6 +7,7 @@ import type { Asset, Scene, SceneVideoPlan, SeamReport } from '@/api/types'
 import { generationStatusLabel, isActive } from '@/features/generation/useGeneration'
 import type { useGeneration } from '@/features/generation/useGeneration'
 import { subjectId } from '@/features/director/subjectImages'
+import SeamPanel from '@/features/director/SeamPanel'
 
 const DURATIONS = Array.from({ length: 12 }, (_, index) => index + 4)
 
@@ -586,6 +587,15 @@ export default function SceneSegmentWorkbench({
         <span className="ml-auto text-[9px] text-ink-faint">剧本节拍 {seg.beat_start}–{seg.beat_end}</span>
       </div>
 
+      {seg.segment_no > 1 && (
+        <SeamPanel
+          sceneId={sceneId}
+          nextSegmentNo={seg.segment_no}
+          embedded
+          onChanged={() => void loadContinuityReference()}
+        />
+      )}
+
       <div className="grid min-w-0 max-w-full items-start gap-2 overflow-hidden p-2 lg:grid-cols-2 xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)_minmax(0,0.95fr)]">
         <section className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border-soft bg-surface/35 p-2.5">
           <div className="mb-2 flex flex-wrap items-center gap-1.5">
@@ -856,7 +866,7 @@ export default function SceneSegmentWorkbench({
                   </p>
                 ) : (
                   <p className="rounded border border-warn/35 bg-warn/5 px-1.5 py-1 text-warn">
-                    尚无上一段真实尾帧；系统会继承出口状态文字，但精确站位仍可能漂移。请在下方“段缝衔接”抽取尾帧后再生成本段。
+                    尚无上一段真实尾帧；系统会继承出口状态文字，但精确站位仍可能漂移。请在本段顶部“承接上一段”抽取尾帧后再生成本段。
                   </p>
                 )}
                 {referenceVideoAssetId && (

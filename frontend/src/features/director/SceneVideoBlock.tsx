@@ -3,7 +3,6 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError } from '@/api/client'
 import type { Asset, Scene, SceneVideoPlan } from '@/api/types'
 import SceneSegmentWorkbench from '@/features/director/SceneSegmentWorkbench'
-import SeamPanel from '@/features/director/SeamPanel'
 import type { useGeneration } from '@/features/generation/useGeneration'
 
 function errorText(error: unknown, fallback: string): string {
@@ -124,15 +123,6 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
               voiceAssets={voiceAssets}
             />
           ))}
-          {plan.segments.length > 1 && (
-            <SeamPanel
-              sceneId={sceneId}
-              onChanged={() => {
-                void load()
-                onPlanChanged?.()
-              }}
-            />
-          )}
           {gen.error && <p className="rounded border border-bad/40 bg-bad/10 px-2 py-1 text-[10px] text-bad">{gen.error}</p>}
         </div>
       )}
