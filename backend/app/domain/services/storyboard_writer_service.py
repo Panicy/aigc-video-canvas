@@ -526,7 +526,7 @@ def _user_prompt(
 硬性数据合同：
 1. 所有 beat_no 必须按原顺序被且仅被一个镜头认领，允许一个镜头覆盖连续多个节拍；禁止一拍一镜式机械拆分。
 2. 所有原台词逐字进入某个镜头的 dialogue，不得概括、删减或改写。
-3. 每镜 duration_s 为 1~15 秒整数；每个生成段镜头时长合计必须取 4/5/6/8/10/12/15 秒之一，绝不超过 15 秒；全场合计应贴合源节拍 est_seconds。
+3. 每镜 duration_s 为 1~15 秒整数；每个生成段镜头时长合计必须为 4~15 秒整数，绝不超过 15 秒；全场合计应贴合源节拍 est_seconds。
 4. 枚举只能取：shot_size={json.dumps(camera_rules.SHOT_SIZE, ensure_ascii=False)}；camera_view={json.dumps(camera_rules.CAMERA_VIEW, ensure_ascii=False)}；camera_move={json.dumps(camera_rules.CAMERA_MOVE, ensure_ascii=False)}。
 5. 每镜必须写 narrative_function、action、expression、anchor_character、状态前后、光影、色调、声音；有台词必须写 emphasis 重音。
 6. 每段 storyboard 至少 4 格，起始→过程→反应→出口；复杂动作按七态增加。出口帧写全人物、手位、道具状态、光影、轴线、未完成动作。

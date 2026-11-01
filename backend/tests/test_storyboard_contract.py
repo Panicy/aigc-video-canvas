@@ -9,6 +9,7 @@ from app.domain.services.storyboard_writer_service import (
 
 
 def test_duration_plan_uses_only_h3_durations_and_stays_close() -> None:
+    assert H3_DURATIONS == tuple(range(4, 16))
     for source in (5, 11, 24, 30, 90):
         plan = _duration_plan(source)
         assert plan

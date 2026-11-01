@@ -10,7 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
-import { api } from '@/api/client'
+import { api, ApiError } from '@/api/client'
 import type { Asset, Scene, SceneVideoPlan, SeamReport } from '@/api/types'
 
 import { isActive } from '@/features/generation/useGeneration'
@@ -46,6 +46,13 @@ type H3PromptResult = {
   duration: number
   issues: { rule: string; severity: string; message: string }[]
   cached: boolean
+}
+
+function errorText(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) {
+    return `${error.message}${error.hint ? `\n${error.hint}` : ''}`
+  }
+  return error instanceof Error ? error.message : fallback
 }
 
 /** 锚点 + 缩略图：有关联设定图就显示图，没有就显示锚点码 */
@@ -148,7 +155,7 @@ export default function SceneVideoBlock({
       setPlan(d)
       setSegIdx((i) => Math.min(i, Math.max(0, d.segments.length - 1)))
     } catch (e) {
-      setError(e instanceof Error ? e.message : '方案加载失败')
+      setError(errorText(e, '方案加载失败'))
     } finally {
       setLoading(false)
     }
@@ -273,7 +280,7 @@ export default function SceneVideoBlock({
       setFirstFrameAssetId(firstFrameTask?.asset_id ?? previousSeam?.seam_asset_id ?? '')
       setLastFrameAssetId(lastFrameTask?.asset_id ?? '')
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : '首尾帧素材加载失败')
+      setError(errorText(loadError, '首尾帧素材加载失败'))
     } finally {
       setFramesLoading(false)
     }
@@ -331,7 +338,7 @@ export default function SceneVideoBlock({
       setH3Prompt(result)
       return result
     } catch (compileError) {
-      setError(compileError instanceof Error ? compileError.message : 'H3 原生提示词编译失败')
+      setError(errorText(compileError, 'H3 原生提示词编译失败'))
       return null
     } finally {
       setH3Compiling(false)
@@ -391,7 +398,7 @@ export default function SceneVideoBlock({
       await load()
       onPlanChanged?.()
     } catch (e) {
-      setError(e instanceof Error ? e.message : '生成分镜失败')
+      setError(errorText(e, '生成分镜失败'))
     } finally {
       setLoading(false)
     }
@@ -437,7 +444,39 @@ export default function SceneVideoBlock({
         </div>
       </div>
 
-      {error && <div className="border-b border-border-soft px-2.5 py-1.5 text-[11px] text-bad">{error}</div>}
+      {error && (
+        <div
+          className="fixed inset-0 z-[120] flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+          onClick={() => setError(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={`scene-video-error-${sceneId}`}
+            className="w-full max-w-md rounded-xl border border-bad/45 bg-surface p-4 shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-bad/15 text-lg text-bad">
+                !
+              </span>
+              <div className="min-w-0 flex-1">
+                <h3 id={`scene-video-error-${sceneId}`} className="text-sm font-semibold text-ink">
+                  操作未完成
+                </h3>
+                <p className="mt-2 whitespace-pre-line text-[12px] leading-relaxed text-ink-dim">
+                  {error}
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex justify-end">
+              <button className="btn-primary px-4 py-1.5 text-[12px]" onClick={() => setError(null)}>
+                知道了
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {!open ? null : !plan ? (
         <div className="p-2.5 text-[11px] text-ink-faint">{loading ? '成片方案加载中…' : ''}</div>

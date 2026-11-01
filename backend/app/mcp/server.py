@@ -747,7 +747,7 @@ async def run_video(
     resolution: Annotated[
         str, Field(description="480P / 768P / 1080P / 2K / 4K（区分大小写）")
     ] = "768P",
-    duration: Annotated[int, Field(description="H3 时长秒数：4/5/6/8/10/12/15", ge=4, le=15)] = 5,
+    duration: Annotated[int, Field(description="H3 时长秒数：4–15 秒整数", ge=4, le=15)] = 5,
     ratio: Annotated[str, Field(description="画幅，默认 9:16 竖屏")] = "9:16",
     model: Annotated[str | None, Field(description="MiniMax-H3 或 minimax-h3-lite")] = None,
     first_frame_asset_id: Annotated[

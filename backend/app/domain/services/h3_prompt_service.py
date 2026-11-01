@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
+from app.domain import catalog
 from app.domain.models.asset import Asset
 from app.domain.models.script import ScriptScene
 from app.domain.models.storyboard import StoryboardSegment
@@ -251,11 +252,11 @@ async def compile_h3_prompt(
         raise NotFound("分镜段不存在", detail={"segment_id": segment_id})
     project = await project_service.get_project(session, owner_id, segment.project_id)
     duration = int(segment.target_duration_s or 0)
-    if duration not in (4, 5, 6, 8, 10, 12, 15):
+    if duration not in catalog.VIDEO_DURATIONS:
         raise ValidationError(
             f"段{segment.segment_no} 时长 {duration}s 不是 H3 合法档位",
             code="h3_duration_invalid",
-            hint="重新执行智能体拆镜，生成 4/5/6/8/10/12/15 秒段",
+            hint="H3 生成段需为 4–15 秒整数；超出范围时请重新执行智能体拆镜",
         )
     refs = [value for value in (reference_asset_ids or []) if value]
     mode = mode_from_inputs(

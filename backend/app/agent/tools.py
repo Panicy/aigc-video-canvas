@@ -231,7 +231,7 @@ _CANVAS_OPS_SCHEMA = {
                     "节点参数。text: {title, content}；"
                     "image: {prompt, model(默认 gpt-image-2.5), aspect_ratio}；"
                     "video: {prompt, model(MiniMax-H3), resolution(480P/768P/1080P/2K/4K), "
-                    "ratio(9:16/16:9/21:9/1:1/3:4/4:3), duration(4/5/6/8/10/12/15), segment_id}"
+                    "ratio(9:16/16:9/21:9/1:1/3:4/4:3), duration(4~15秒整数), segment_id}"
                 ),
             },
             "after": {
@@ -556,7 +556,7 @@ def tool_specs() -> list[dict[str, Any]]:
                 "prompt": {"type": "string", "description": "视频提示词，350~500 词写满一段"},
                 "segment_id": {"type": "string", "description": "绑定分镜段，完成后回写成片"},
                 "resolution": {"type": "string", "description": "480P/768P/1080P/2K/4K"},
-                "duration": {"type": "integer", "description": "H3 单段时长：4/5/6/8/10/12/15 秒"},
+                "duration": {"type": "integer", "description": "H3 单段时长：4–15 秒整数"},
                 "ratio": {"type": "string", "description": "默认 9:16"},
                 "first_frame_asset_id": {"type": "string"},
                 "last_frame_asset_id": {"type": "string"},

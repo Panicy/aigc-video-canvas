@@ -171,7 +171,7 @@ async def upsert_segment(
             f"H3 生成段不支持 {target_duration_s}s",
             code="h3_duration_invalid",
             detail={"field": "target_duration_s", "valid": list(H3_DURATIONS)},
-            hint="只能使用 4/5/6/8/10/12/15 秒，不允许前端静默取整",
+            hint="只能使用 4–15 秒整数，不允许前端静默取整",
         )
     seg.target_duration_s = target_duration_s
     seg.splice_mode = str(payload.get("splice_mode") or locks.get("splice_mode") or "")[:32]
@@ -617,7 +617,7 @@ async def auto_storyboard_scene(
     invalid_durations = [
         item.segment_no
         for item in rows
-        if int(item.target_duration_s or 0) not in (4, 5, 6, 8, 10, 12, 15)
+        if int(item.target_duration_s or 0) not in H3_DURATIONS
     ]
     qc_failures: list[dict[str, Any]] = []
     for item in rows:
