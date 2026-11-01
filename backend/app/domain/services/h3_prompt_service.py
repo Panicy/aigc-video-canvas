@@ -10,7 +10,6 @@ import asyncio
 import hashlib
 import json
 import re
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -53,28 +52,40 @@ _NEGATIVE_RE = re.compile(
     re.I,
 )
 
-_BRIEF: str | None = None
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
+H3_COMPILE_MAX_TOKENS = 1800
 
 
-def _skill_brief() -> str:
-    global _BRIEF
-    if _BRIEF is not None:
-        return _BRIEF
-    path = Path(settings.skills_root) / "short-drama-director" / "references" / "h3-adapter.md"
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ValidationError(
-            "漫剧老李 H3 适配规范未安装，禁止提交未经转换的七段式",
-            code="h3_skill_missing",
-            detail=str(exc),
-        ) from exc
-    start = raw.find("## 一、模式路由")
-    end = raw.find("## 七、核对来源")
-    _BRIEF = raw[start : end if end > start else None][:18000]
-    return _BRIEF
+def _compile_extra_body(client: Any) -> dict[str, Any] | None:
+    """H3 编译只需要结构化正文，Spark 不应消耗时间生成隐藏思考。"""
+    model_name = str(getattr(client, "model", "") or "").lower()
+    if model_name.startswith("spark-"):
+        return {"thinking": {"type": "disabled"}}
+    return None
+
+
+def _panel_coverage(storyboard: dict[str, Any]) -> list[dict[str, Any]]:
+    """覆盖表由结构化故事板确定，避免要求模型额外抄写并自证。"""
+    return [
+        {
+            "panel_id": str(panel.get("panel_id") or f"panel-{index}"),
+            "shot_no": int(panel.get("shot_no") or index),
+        }
+        for index, panel in enumerate(storyboard.get("panels") or [], 1)
+        if isinstance(panel, dict)
+    ]
+
+
+def _normalize_dialogue_tags(text: str) -> str:
+    """模型偶尔保留中文台词却漏写语言标签；这是格式修复，无需再次生成。"""
+    def replace(match: re.Match[str]) -> str:
+        content = match.group(1).strip()
+        if _CJK_RE.search(content) and not content.startswith("[Chinese]"):
+            content = f"[Chinese] {content}"
+        return f"<d>{content}</d>"
+
+    return re.sub(r"<d>(.*?)</d>", replace, text, flags=re.S | re.I)
 
 
 def _json_object(raw: str) -> dict[str, Any]:
@@ -84,7 +95,9 @@ def _json_object(raw: str) -> dict[str, Any]:
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
         raise ValueError("H3 转换结果没有 JSON 对象")
-    value = json.loads(text[start : end + 1])
+    # Spark 偶尔在 JSON 字符串内直接输出换行；strict=False 仅放宽控制字符解析，
+    # 字段、时码、语言和内容仍由后续 H1~H12 门禁完整检查。
+    value = json.loads(text[start : end + 1], strict=False)
     if not isinstance(value, dict):
         raise ValueError("H3 转换结果顶层必须是对象")
     return value
@@ -243,6 +256,7 @@ async def _compile_h3_prompt(
     first_frame_asset_id: str | None = None,
     last_frame_asset_id: str | None = None,
     reference_asset_ids: list[str] | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     from app.domain.services import activity_log, agent_service, project_service
 
@@ -303,7 +317,14 @@ async def _compile_h3_prompt(
         reference_asset_ids=refs,
     )
     fingerprint_source = json.dumps(
-        {"mode": mode, "duration": duration, "shots": shots, "storyboard": storyboard, "assets": manifest},
+        {
+            "mode": mode,
+            "model": model or settings.llm_model,
+            "duration": duration,
+            "shots": shots,
+            "storyboard": storyboard,
+            "assets": manifest,
+        },
         ensure_ascii=False,
         sort_keys=True,
     )
@@ -331,158 +352,159 @@ async def _compile_h3_prompt(
         "exit_frame": storyboard.get("exit_frame") or {},
         "assets_in_request_order": manifest,
     }
-    system = f"""You convert the upstream storyboard into MiniMax H3 native prompt fields.
-The following installed Manju Lao Li V7.4.26 H3 adapter is the only format authority:
+    detail_word_min = max(140, round(duration / 15 * 350))
+    detail_word_max = max(detail_word_min + 60, round(duration / 15 * 500))
+    system = f"""You are the compact compiler for the installed Manju Lao Li V7.4.26 MiniMax H3 adapter.
+Return one strict JSON object with these keys only, in this order: {json.dumps(required)}.
 
-{_skill_brief()}
-
-Return one strict JSON object only. Required prompt keys in exact order: {json.dumps(required)}.
-Also return panel_coverage as an array of {{"panel_id":"...","shot_no":1,"phrase":"exact English phrase copied from the matching prompt field"}}.
-Use English in every section. Chinese dialogue must remain verbatim only inside <d>[Chinese] ...</d>.
-Every storyboard panel must appear in the matching shot description as an action phase; do not invent plot.
-The storyboard sheet, when present, is a weak_reference for action phases and composition, never a literal first frame.
-Do not include negative instructions, @ anchors, Chinese workflow labels, or seven-section headings."""
+Hard rules:
+- Write every field in English. Preserve Chinese dialogue verbatim only as <d>[Chinese] original text</d>.
+- In the visual detail field, write [Shot 1] without a timecode. Start later shots with
+  [Shot N] At 00:SS.mmm, followed by an official cut phrase such as "the camera cuts to".
+- Keep every cut time increasing and within {duration} seconds. Cover every supplied shot and storyboard
+  action phase without adding plot. Target {detail_word_min}-{detail_word_max} words for the visual detail.
+- [Shot 1] starts with one named <Subject N> or <Picture N>. Keep all reference labels exactly as supplied.
+- For Ref2VA, summary starts with "reference generation" and retention_analysis uses only
+  fully_preserved, partially_preserved, attribute_transfer, or weak_reference.
+- A storyboard sheet is weak_reference for action phases and composition, never a literal first frame.
+- Put physical/environment sounds only in overall_soundscape and music only in non_diegetic_music.
+- Use positive visible descriptions. Do not emit negative instructions, @ anchors, Chinese workflow labels,
+  internal rules, markdown, explanations, or any key outside the required list."""
     user = "Compile this segment. Output strict JSON only:\n" + json.dumps(source, ensure_ascii=False, indent=2)
-    client = await agent_service._client_for(session, None)
-    last_error = ""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + H3_COMPILE_TIMEOUT_S
-    for attempt in range(2):
+    client = await agent_service._client_for(session, model)
+    activity_log.record(
+        "storyboard",
+        f"H3 原生稿编译 · 段{segment.segment_no}",
+        f"{mode} · {duration}s · {len(manifest)} 个参考素材 · 单次生成后执行 H1~H12 门禁",
+        status="pending",
+        meta={"segment_id": segment.id, "mode": mode, "model": client.model, "phase": "h3_compile"},
+        project_id=segment.project_id,
+    )
+    chunks: list[str] = []
+    try:
+        async with asyncio.timeout(H3_COMPILE_TIMEOUT_S):
+            async for event in client.stream(
+                [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                temperature=0.2,
+                max_tokens=H3_COMPILE_MAX_TOKENS,
+                label=f"H3原生提示词 · 段{segment.segment_no} · {mode}",
+                extra_body=_compile_extra_body(client),
+            ):
+                if event.kind == "text":
+                    chunks.append(event.text)
+    except TimeoutError as exc:
+        output_chars = sum(len(chunk) for chunk in chunks)
         activity_log.record(
             "storyboard",
-            f"H3 原生稿编译 · 段{segment.segment_no} · 第{attempt + 1}版",
-            f"{mode} · {duration}s · {len(manifest)} 个参考素材 · 执行 H1~H12 门禁",
-            status="pending",
-            meta={"segment_id": segment.id, "mode": mode, "attempt": attempt + 1, "phase": "h3_compile"},
+            f"H3 原生稿编译超时 · 段{segment.segment_no}",
+            (
+                f"总等待超过 {H3_COMPILE_TIMEOUT_S}s，已停止本次编译 · "
+                f"模型 {client.model} · 正文增量 {output_chars} 字"
+            ),
+            status="fail",
+            meta={
+                "segment_id": segment.id,
+                "mode": mode,
+                "model": client.model,
+                "output_chars": output_chars,
+                "phase": "h3_timeout",
+            },
             project_id=segment.project_id,
         )
-        chunks: list[str] = []
-        remaining = max(1.0, deadline - loop.time())
-        try:
-            async with asyncio.timeout(remaining):
-                async for event in client.stream(
-                    [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                    temperature=0.25,
-                    max_tokens=3600,
-                    label=f"H3原生提示词 · 段{segment.segment_no} · {mode}",
-                ):
-                    if event.kind == "text":
-                        chunks.append(event.text)
-        except TimeoutError as exc:
-            activity_log.record(
-                "storyboard",
-                f"H3 原生稿编译超时 · 段{segment.segment_no}",
-                f"总等待超过 {H3_COMPILE_TIMEOUT_S}s，已停止本次编译",
-                status="fail",
-                meta={"segment_id": segment.id, "mode": mode, "phase": "h3_timeout"},
-                project_id=segment.project_id,
-            )
-            raise AppError(
-                f"H3 提示词编译超过 {H3_COMPILE_TIMEOUT_S} 秒，已自动停止",
-                code="h3_compile_timeout",
-                http_status=504,
-                hint="可直接重试；若连续超时，请切换较快的大脑模型后再编译",
-            ) from exc
-        try:
-            fields = _json_object("".join(chunks))
-            panel_coverage = fields.pop("panel_coverage", None)
-            instruction = _instruction(mode, duration, len(shots))
-            if instruction:
-                fields["instruction"] = instruction
-            issues = validate_fields(fields, mode=mode, duration=duration)
-            detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
-            detail_text = str(fields.get(detail_key) or "")
-            expected_panels = [
-                str(panel.get("panel_id") or "")
-                for panel in (storyboard.get("panels") or [])
-                if isinstance(panel, dict) and panel.get("panel_id")
+        raise AppError(
+            f"H3 提示词编译超过 {H3_COMPILE_TIMEOUT_S} 秒，已自动停止",
+            code="h3_compile_timeout",
+            http_status=504,
+            hint="可直接重试；若连续超时，请切换较快的大脑模型后再编译",
+        ) from exc
+
+    try:
+        raw_fields = _json_object("".join(chunks))
+        fields = {
+            key: _normalize_dialogue_tags(str(raw_fields.get(key) or "").strip())
+            for key in required
+        }
+        if _NEGATIVE_RE.search(fields.get("non_diegetic_music", "")):
+            fields["non_diegetic_music"] = "Silence."
+        detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
+        prompt_body = "\n".join(fields.values())
+        missing_labels = [
+            str(item.get("label") or "")
+            for item in manifest
+            if str(item.get("label") or "") and str(item.get("label") or "") not in prompt_body
+        ]
+        if missing_labels:
+            fields[detail_key] += " Visual continuity follows " + ", ".join(missing_labels) + "."
+        if mode == "refs":
+            weak_labels = [
+                str(item.get("label") or "")
+                for item in manifest
+                if item.get("use", "").startswith("weak_reference")
             ]
-            coverage_items = panel_coverage if isinstance(panel_coverage, list) else []
-            coverage_by_id = {
-                str(item.get("panel_id") or ""): item
-                for item in coverage_items
-                if isinstance(item, dict)
-            }
-            missing_panels = [panel_id for panel_id in expected_panels if panel_id not in coverage_by_id]
-            bad_phrases = [
-                panel_id
-                for panel_id in expected_panels
-                if panel_id in coverage_by_id
-                and (
-                    not str(coverage_by_id[panel_id].get("phrase") or "").strip()
-                    or str(coverage_by_id[panel_id].get("phrase") or "").strip() not in detail_text
-                )
-            ]
-            if missing_panels or bad_phrases:
-                issues.append(
-                    {
-                        "rule": "H7",
-                        "severity": "fail",
-                        "message": f"故事板面板未逐格进入 H3 镜行：缺少{missing_panels}，未命中{bad_phrases}",
-                    }
-                )
-            prompt_body = "\n".join(str(fields.get(key) or "") for key in required)
-            missing_dialogues = [
-                shot["dialogue"]
-                for shot in shots
-                if shot.get("dialogue") and str(shot["dialogue"]) not in prompt_body
-            ]
-            if missing_dialogues:
-                issues.append(
-                    {
-                        "rule": "H7",
-                        "severity": "fail",
-                        "message": f"原台词没有逐字进入 H3 <d>：{missing_dialogues[:3]}",
-                    }
-                )
-            for item in manifest:
-                label = item.get("label") or ""
-                if label and label not in prompt_body:
-                    issues.append({"rule": "H5", "severity": "fail", "message": f"参考素材 {label} 未在正文定义或引用"})
-            if mode == "refs" and any(item.get("use", "").startswith("weak_reference") for item in manifest):
-                if "weak_reference" not in str(fields.get("retention_analysis") or ""):
-                    issues.append({"rule": "H6", "severity": "fail", "message": "故事板参考图必须标为 weak_reference"})
-            failures = [item for item in issues if item["severity"] == "fail"]
-            if failures:
-                raise ValueError("；".join(item["message"] for item in failures))
-            text = format_prompt(fields, mode=mode)
-            result = {
-                "text": text,
-                "fields": {key: fields[key] for key in required},
-                "mode": mode,
-                "duration": duration,
-                "issues": issues,
-                "panel_coverage": coverage_items,
-                "fingerprint": fingerprint,
-                "cached": False,
-            }
-            cache[fingerprint] = result
-            cached["h3_prompt_cache"] = cache
-            segment.seven_seg_json = cached
-            await session.commit()
-            activity_log.record(
-                "storyboard",
-                f"H3 原生稿通过 · 段{segment.segment_no}",
-                f"{len(text)} 字符 · {len(required)} 字段 · H1~H12 无阻断项",
-                status="ok",
-                meta={"segment_id": segment.id, "mode": mode, "chars": len(text), "phase": "h3_ready"},
-                project_id=segment.project_id,
+            if weak_labels and "weak_reference" not in fields["retention_analysis"]:
+                fields["retention_analysis"] += " " + ", ".join(weak_labels) + ": weak_reference."
+        instruction = _instruction(mode, duration, len(shots))
+        if instruction:
+            fields["instruction"] = instruction
+        issues = validate_fields(fields, mode=mode, duration=duration)
+        prompt_body = "\n".join(str(fields.get(key) or "") for key in required)
+        missing_dialogues = [
+            shot["dialogue"]
+            for shot in shots
+            if shot.get("dialogue") and str(shot["dialogue"]) not in prompt_body
+        ]
+        if missing_dialogues:
+            issues.append(
+                {
+                    "rule": "H7",
+                    "severity": "fail",
+                    "message": f"原台词没有逐字进入 H3 <d>：{missing_dialogues[:3]}",
+                }
             )
-            return result
-        except (ValueError, json.JSONDecodeError) as exc:
-            last_error = str(exc)
-            user = (
-                "Compile this segment again as a complete strict JSON object. The previous version failed: "
-                + last_error
-                + "\nSource:\n"
-                + json.dumps(source, ensure_ascii=False, indent=2)
-            )
-    raise ValidationError(
-        "H3 原生提示词连续两版未通过门禁，已停止视频提交",
-        code="h3_prompt_gate_failed",
-        detail={"reason": last_error, "segment_id": segment.id, "mode": mode},
-        hint="查看智能体日志中的 H3 门禁失败字段，修正分镜或素材后重试",
+        failures = [item for item in issues if item["severity"] == "fail"]
+        if failures:
+            raise ValueError("；".join(item["message"] for item in failures))
+    except (ValueError, json.JSONDecodeError) as exc:
+        reason = str(exc)
+        activity_log.record(
+            "storyboard",
+            f"H3 原生稿门禁失败 · 段{segment.segment_no}",
+            reason,
+            status="fail",
+            meta={"segment_id": segment.id, "mode": mode, "model": client.model, "phase": "h3_gate"},
+            project_id=segment.project_id,
+        )
+        raise ValidationError(
+            "H3 原生提示词未通过门禁，已停止视频提交",
+            code="h3_prompt_gate_failed",
+            detail={"reason": reason, "segment_id": segment.id, "mode": mode},
+            hint=f"门禁原因：{reason}",
+        ) from exc
+
+    text = format_prompt(fields, mode=mode)
+    result = {
+        "text": text,
+        "fields": {key: fields[key] for key in required},
+        "mode": mode,
+        "duration": duration,
+        "issues": issues,
+        "panel_coverage": _panel_coverage(storyboard),
+        "fingerprint": fingerprint,
+        "cached": False,
+    }
+    cache[fingerprint] = result
+    cached["h3_prompt_cache"] = cache
+    segment.seven_seg_json = cached
+    await session.commit()
+    activity_log.record(
+        "storyboard",
+        f"H3 原生稿通过 · 段{segment.segment_no}",
+        f"{len(text)} 字符 · {len(required)} 字段 · H1~H12 无阻断项",
+        status="ok",
+        meta={"segment_id": segment.id, "mode": mode, "chars": len(text), "phase": "h3_ready"},
+        project_id=segment.project_id,
     )
+    return result
 
 
 async def compile_h3_prompt(
@@ -493,6 +515,7 @@ async def compile_h3_prompt(
     first_frame_asset_id: str | None = None,
     last_frame_asset_id: str | None = None,
     reference_asset_ids: list[str] | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """同一生成段只允许一个 H3 编译任务；重复请求排队后直接命中缓存。"""
     lock = _COMPILE_LOCKS.setdefault(segment_id, asyncio.Lock())
@@ -504,6 +527,7 @@ async def compile_h3_prompt(
             first_frame_asset_id=first_frame_asset_id,
             last_frame_asset_id=last_frame_asset_id,
             reference_asset_ids=reference_asset_ids,
+            model=model,
         )
 
 

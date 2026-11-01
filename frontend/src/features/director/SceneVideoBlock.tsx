@@ -257,7 +257,7 @@ export default function SceneVideoBlock({
 
   useEffect(() => {
     setH3Prompt(null)
-  }, [seg?.id, feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds])
+  }, [seg?.id, feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, gen.llmModel])
 
   useEffect(() => {
     if (!h3Compiling) {
@@ -349,6 +349,7 @@ export default function SceneVideoBlock({
         first_frame_asset_id: feedArgs.firstFrameAssetId,
         last_frame_asset_id: feedArgs.lastFrameAssetId,
         reference_asset_ids: feedArgs.referenceAssetIds,
+        model: gen.llmModel,
       })
       setH3Prompt(result)
       return result

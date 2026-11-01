@@ -173,6 +173,7 @@ async def compile_h3_prompt(
         first_frame_asset_id=payload.get("first_frame_asset_id"),
         last_frame_asset_id=payload.get("last_frame_asset_id"),
         reference_asset_ids=payload.get("reference_asset_ids") or [],
+        model=payload.get("model"),
     )
 
 
