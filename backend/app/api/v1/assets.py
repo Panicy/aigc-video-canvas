@@ -12,11 +12,49 @@ from fastapi import APIRouter, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse
 
 from app.deps import CurrentUser, SessionDep
-from app.domain.services import asset_service
-from app.errors import NotFound
+from app.domain.services import asset_service, voice_service
+from app.errors import NotFound, ValidationError
 from app.storage import object_store
 
 router = APIRouter(tags=["assets"])
+
+
+@router.post("/projects/{project_id}/voices/clone", status_code=201)
+async def clone_character_voice(
+    project_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+    file: UploadFile = File(...),
+    name: str = Form(""),
+    character_name: str = Form(...),
+    anchor_code: str = Form(""),
+    target_id: str = Form(...),
+) -> dict[str, Any]:
+    """Turn a clean audition WAV into a persistent IndexTTS character voice."""
+    if (file.content_type or "").split(";")[0].strip().lower() not in {
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/vnd.wave",
+    }:
+        raise ValidationError(
+            "创建人物音色前需要先转成 WAV",
+            code="voice_wav_required",
+        )
+    audio = await file.read(15 * 1024 * 1024 + 1)
+    if len(audio) > 15 * 1024 * 1024:
+        raise ValidationError("音色样本不能超过 15 MiB", code="voice_file_too_large")
+    asset = await voice_service.clone_character_voice(
+        session,
+        user,
+        project_id,
+        audio=audio,
+        name=name,
+        character_name=character_name,
+        anchor_code=anchor_code,
+        target_id=target_id,
+    )
+    return asset_service.asset_out(asset)
 
 
 @router.post("/projects/{project_id}/assets/upload", status_code=201)

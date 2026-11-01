@@ -179,6 +179,26 @@ async def compile_h3_prompt(
     )
 
 
+@router.post("/segments/{segment_id}/dialogue-audios")
+async def prepare_segment_dialogue_audios(
+    segment_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+    payload: dict[str, Any] = Body(default={}),
+) -> dict[str, Any]:
+    """Synthesize this segment's exact lines with each character's cloned voice."""
+    from app.domain.services import storyboard_service, voice_service
+
+    segment = await storyboard_service.get_segment(session, segment_id)
+    voices = payload.get("voices") or []
+    if not isinstance(voices, list):
+        raise ValidationError("voices 必须是数组")
+    items = await voice_service.prepare_segment_dialogue_audio(
+        session, user, segment, [item for item in voices if isinstance(item, dict)]
+    )
+    return {"items": items, "total": len(items)}
+
+
 @router.post("/segments/{segment_id}/qc")
 async def qc_segment(
     segment_id: str, user: CurrentUser, session: SessionDep

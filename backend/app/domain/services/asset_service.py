@@ -48,6 +48,8 @@ ROLES = {
     "bgm",
     # 角色音色样本：target_kind=character_voice，target_id=稳定角色 subject id
     "voice",
+    # 按生成段和人物音色合成的准确对白参考音轨
+    "dialogue",
     # 段缝尾帧截帧（尾帧锚定法）—— 上一段真实末帧，作下一段的画面依据
     "seam",
     "other",

@@ -144,15 +144,37 @@ non_diegetic_music:
 none`
 }
 
-async function extractVoiceWav(videoUrl: string, name: string): Promise<File> {
-  const response = await fetch(videoUrl)
-  if (!response.ok) throw new Error(`样片读取失败（${response.status}）`)
+async function audioBufferToVoiceWav(source: ArrayBuffer, name: string): Promise<File> {
   const context = new AudioContext()
   try {
-    const decoded = await context.decodeAudioData((await response.arrayBuffer()).slice(0))
+    const decoded = await context.decodeAudioData(source.slice(0))
     const sampleRate = decoded.sampleRate
-    const frameCount = Math.min(decoded.length, Math.floor(sampleRate * 15))
-    if (frameCount < sampleRate * 2) throw new Error('样片对白不足 2 秒，不能作为 H3 音色参考')
+    const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) => decoded.getChannelData(index))
+    const mono = new Float32Array(decoded.length)
+    for (let frame = 0; frame < decoded.length; frame += 1) {
+      mono[frame] = channels.reduce((sum, channel) => sum + (channel[frame] ?? 0), 0) / channels.length
+    }
+    const windowSize = Math.max(1, Math.floor(sampleRate * 0.02))
+    const threshold = 0.008
+    const active = (start: number) => {
+      let energy = 0
+      const end = Math.min(mono.length, start + windowSize)
+      for (let index = start; index < end; index += 1) energy += mono[index] * mono[index]
+      return Math.sqrt(energy / Math.max(1, end - start)) >= threshold
+    }
+    let activeStart = 0
+    let activeEnd = mono.length
+    for (let start = 0; start < mono.length; start += windowSize) {
+      if (active(start)) { activeStart = start; break }
+    }
+    for (let start = Math.max(0, mono.length - windowSize); start > 0; start -= windowSize) {
+      if (active(start)) { activeEnd = Math.min(mono.length, start + windowSize); break }
+    }
+    const padding = Math.floor(sampleRate * 0.15)
+    activeStart = Math.max(0, activeStart - padding)
+    activeEnd = Math.min(mono.length, activeEnd + padding)
+    const frameCount = Math.min(activeEnd - activeStart, Math.floor(sampleRate * 15))
+    if (frameCount < sampleRate * 0.5) throw new Error('有效单人对白不足 0.5 秒，不能创建人物音色')
     const wav = new ArrayBuffer(44 + frameCount * 2)
     const view = new DataView(wav)
     const text = (offset: number, value: string) => {
@@ -163,9 +185,11 @@ async function extractVoiceWav(videoUrl: string, name: string): Promise<File> {
     view.setUint16(22, 1, true); view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true)
     view.setUint16(32, 2, true); view.setUint16(34, 16, true); text(36, 'data')
     view.setUint32(40, frameCount * 2, true)
-    const channels = Array.from({ length: decoded.numberOfChannels }, (_, index) => decoded.getChannelData(index))
+    let peak = 0
+    for (let frame = 0; frame < frameCount; frame += 1) peak = Math.max(peak, Math.abs(mono[activeStart + frame] ?? 0))
+    const gain = peak > 0.01 ? Math.min(3, 0.92 / peak) : 1
     for (let frame = 0; frame < frameCount; frame += 1) {
-      let sample = channels.reduce((sum, channel) => sum + (channel[frame] ?? 0), 0) / channels.length
+      let sample = (mono[activeStart + frame] ?? 0) * gain
       sample = Math.max(-1, Math.min(1, sample))
       view.setInt16(44 + frame * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
     }
@@ -173,6 +197,12 @@ async function extractVoiceWav(videoUrl: string, name: string): Promise<File> {
   } finally {
     await context.close()
   }
+}
+
+async function extractVoiceWav(videoUrl: string, name: string): Promise<File> {
+  const response = await fetch(videoUrl)
+  if (!response.ok) throw new Error(`样片读取失败（${response.status}）`)
+  return audioBufferToVoiceWav(await response.arrayBuffer(), name)
 }
 
 export default function CharacterVoiceControl({
@@ -246,6 +276,7 @@ export default function CharacterVoiceControl({
   const currentVoicePrompt = task?.prompt.includes('Stable character voice fingerprint') === true
   const staleAudition = task?.status === 'succeeded' && !currentVoicePrompt
   const auditionUrl = task?.status === 'succeeded' && currentVoicePrompt ? task.asset_url : null
+  const cloned = Boolean(assigned?.meta?.custom_voice_id)
 
   const clearBindings = async (keep = '') => {
     for (const asset of voiceAssets.filter((item) => item.id !== keep && item.role === 'voice' && (item.target_id === sid || item.anchor_code === anchor))) {
@@ -262,17 +293,26 @@ export default function CharacterVoiceControl({
     } catch (cause) { setError(errorText(cause, `${name}音色绑定失败`)) } finally { setBusy(false) }
   }
 
+  const cloneVoice = async (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    form.append('name', `${name} · 人物音色`)
+    form.append('character_name', name)
+    form.append('anchor_code', anchor)
+    form.append('target_id', sid)
+    const asset = await api.upload<Asset>(`/projects/${projectId}/voices/clone`, form)
+    await clearBindings(asset.id)
+    return asset
+  }
+
   const upload = async (file?: File) => {
     if (!file) return
     setBusy(true); setError(null)
     try {
-      await clearBindings()
-      const form = new FormData()
-      form.append('file', file); form.append('role', 'voice'); form.append('name', `${name}音色 · ${file.name}`)
-      form.append('anchor_code', anchor); form.append('target_kind', 'character_voice'); form.append('target_id', sid)
-      await api.upload<Asset>(`/projects/${projectId}/assets/upload`, form)
+      const wav = await audioBufferToVoiceWav(await file.arrayBuffer(), name)
+      await cloneVoice(wav)
       await onChanged()
-    } catch (cause) { setError(errorText(cause, `${name}音色上传失败`)) } finally { setBusy(false) }
+    } catch (cause) { setError(errorText(cause, `${name}自定义音色创建失败`)) } finally { setBusy(false) }
   }
 
   const generate = async () => {
@@ -293,26 +333,22 @@ export default function CharacterVoiceControl({
     setBusy(true); setError(null)
     try {
       const file = await extractVoiceWav(auditionUrl, name)
-      await clearBindings()
-      const form = new FormData()
-      form.append('file', file); form.append('role', 'voice'); form.append('name', `${name}音色 · 人物样片`)
-      form.append('anchor_code', anchor); form.append('target_kind', 'character_voice'); form.append('target_id', sid)
-      await api.upload<Asset>(`/projects/${projectId}/assets/upload`, form)
+      await cloneVoice(file)
       await onChanged()
-    } catch (cause) { setError(errorText(cause, `${name}样片音轨提取失败`)) } finally { setBusy(false) }
+    } catch (cause) { setError(errorText(cause, `${name}样片音色创建失败`)) } finally { setBusy(false) }
   }
 
   return (
     <div className="mt-2 rounded-lg border border-border-soft bg-canvas/55 p-2.5">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-[11px] font-medium text-ink">人物音色</span>
-        <span className={`tag ${assigned ? 'text-ok' : 'text-warn'}`}>{assigned ? '已锁定' : '待配置'}</span>
+        <span className={`tag ${assigned ? 'text-ok' : 'text-warn'}`}>{cloned ? '已克隆 · 可复用' : assigned ? '已绑定参考' : '待配置'}</span>
         <select className="field-sm min-w-[130px] flex-1 text-[10px]" value={assigned?.id || ''} disabled={busy} onChange={(event) => void bind(event.target.value)}>
           <option value="">未绑定音色</option>
           {voiceAssets.filter((asset) => asset.role === 'voice').map((asset) => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
         </select>
         <label className="cursor-pointer rounded border border-border px-2 py-1 text-[10px] text-ink-dim hover:text-accent">
-          {busy ? '处理中…' : '上传音频'}
+          {busy ? '创建音色中…' : '上传并克隆'}
           <input type="file" accept="audio/mpeg,audio/wav,audio/mp4,.mp3,.wav,.m4a" className="hidden" disabled={busy} onChange={(event) => { void upload(event.target.files?.[0]); event.currentTarget.value = '' }} />
         </label>
       </div>
@@ -336,10 +372,10 @@ export default function CharacterVoiceControl({
           <button type="button" className="rounded border border-border px-2 py-1 text-[10px] text-ink-dim hover:text-accent disabled:opacity-50" disabled={!visualAsset?.id || running || submitting} onClick={() => void generate()}>
             {submitting ? '样片提交中…' : running ? `${generationStatusLabel(task)} ${task?.progress ?? 0}%` : staleAudition ? '按新画像重新生成' : auditionUrl ? '重新生成试音视频' : '生成 8 秒试音视频'}
           </button>
-          {auditionUrl && <button type="button" className="rounded bg-accent/15 px-2 py-1 text-[10px] font-medium text-accent hover:bg-accent/25 disabled:opacity-50" disabled={busy} onClick={() => void adopt()}>{busy ? '提取音轨中…' : '采用此音色'}</button>}
+          {auditionUrl && <button type="button" className="rounded bg-accent/15 px-2 py-1 text-[10px] font-medium text-accent hover:bg-accent/25 disabled:opacity-50" disabled={busy} onClick={() => void adopt()}>{busy ? '提取并创建永久音色…' : '采用并克隆此音色'}</button>}
           {!visualAsset?.id && <span className="text-[9px] text-warn">先生成角色设定图</span>}
         </div>
-        <p className="mt-1.5 text-[9px] leading-relaxed text-ink-faint">用角色设定图生成带表演短视频，试听满意后提取音轨；后续所有台词镜头自动复用。</p>
+        <p className="mt-1.5 text-[9px] leading-relaxed text-ink-faint">试听满意后提取干净 WAV，并创建 IndexTTS 2.5 永久人物音色；每个生成段会先用它合成当前台词，再交给 H3 参考。</p>
       </div>
       {error && <p className="mt-2 whitespace-pre-line text-[10px] text-bad">{error}</p>}
     </div>

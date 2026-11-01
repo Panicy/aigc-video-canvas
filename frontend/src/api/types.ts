@@ -532,6 +532,7 @@ export type AssetRole =
   | 'voice_audition'
   | 'bgm'
   | 'voice'
+  | 'dialogue'
   | 'other'
 
 export type Asset = {

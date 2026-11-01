@@ -16,6 +16,7 @@ const ROLE_LABEL: Record<AssetRole, string> = {
   voice_audition: '音色样片',
   bgm: '配乐',
   voice: '角色音色',
+  dialogue: '分段对白',
   other: '其他',
 }
 

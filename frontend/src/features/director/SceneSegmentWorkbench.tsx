@@ -51,6 +51,17 @@ type ContinuityReference = {
   previousSegmentNo: number
 }
 
+type DialogueAudioResult = {
+  items: {
+    asset_id: string
+    character_name: string
+    mode: 'synthesized' | 'reference'
+    cached: boolean
+    duration_ms?: number
+  }[]
+  total: number
+}
+
 function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     return `${error.message}${error.hint ? `\n${error.hint}` : ''}`
@@ -116,6 +127,9 @@ export default function SceneSegmentWorkbench({
   const [h3Compiling, setH3Compiling] = useState(false)
   const [h3CompileElapsed, setH3CompileElapsed] = useState(0)
   const h3CompilingRef = useRef(false)
+  const compiledAudioIdsRef = useRef<string[]>([])
+  const [speechPreparing, setSpeechPreparing] = useState(false)
+  const [dialogueAudioAssetIds, setDialogueAudioAssetIds] = useState<string[]>([])
   const [feedMode, setFeedMode] = useState<'refs' | 'frames'>('refs')
 
   const firstFrameTask = seg
@@ -276,6 +290,15 @@ export default function SceneSegmentWorkbench({
     [speakingCharacters, voiceAssignments],
   )
 
+  const effectiveAudioAssetIds = dialogueAudioAssetIds.length > 0
+    ? dialogueAudioAssetIds
+    : referenceAudioAssetIds
+
+  useEffect(() => {
+    setDialogueAudioAssetIds([])
+    compiledAudioIdsRef.current = []
+  }, [seg.id, referenceAudioAssetIds.join('|')])
+
   /** 视频参考图：上一段真实尾帧优先，再补故事板和设定图；H3 总计最多 9 张图。 */
   const referenceAssetIds = useMemo(
     () =>
@@ -414,16 +437,36 @@ export default function SceneSegmentWorkbench({
     const referenceVideoAssetIds = referenceVideoAssetId ? [referenceVideoAssetId] : []
     const maxReferenceImages = Math.max(
       0,
-      Math.min(9, 12 - referenceVideoAssetIds.length - referenceAudioAssetIds.length),
+      Math.min(9, 12 - referenceVideoAssetIds.length - effectiveAudioAssetIds.length),
     )
     return {
       firstFrameAssetId: undefined,
       lastFrameAssetId: undefined,
       referenceAssetIds: referenceAssetIds.slice(0, maxReferenceImages),
       referenceVideoAssetIds,
-      referenceAudioAssetIds,
+      referenceAudioAssetIds: effectiveAudioAssetIds,
     }
-  }, [feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, referenceVideoAssetId, referenceAudioAssetIds])
+  }, [feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, referenceVideoAssetId, effectiveAudioAssetIds])
+
+  const prepareDialogueAudios = async (): Promise<string[]> => {
+    if (feedMode !== 'refs' || speakingCharacters.length === 0) return feedArgs.referenceAudioAssetIds
+    const voices = speakingCharacters.flatMap((character) => {
+      const assetId = voiceAssignments[character.anchor]
+      return assetId
+        ? [{ asset_id: assetId, character_name: character.name, character_anchor: character.anchor }]
+        : []
+    })
+    if (voices.length === 0) return []
+    setSpeechPreparing(true)
+    try {
+      const result = await api.post<DialogueAudioResult>(`/segments/${seg.id}/dialogue-audios`, { voices })
+      const audioIds = [...new Set(result.items.map((item) => item.asset_id).filter(Boolean))]
+      setDialogueAudioAssetIds(audioIds)
+      return audioIds
+    } finally {
+      setSpeechPreparing(false)
+    }
+  }
 
   const compileH3 = async (): Promise<H3PromptResult | null> => {
     if (!seg || duration === 0 || h3CompilingRef.current) return null
@@ -444,15 +487,31 @@ export default function SceneSegmentWorkbench({
       }
     }
     h3CompilingRef.current = true
-    setH3Compiling(true)
     setError(null)
     try {
+      const preparedAudioIds = await prepareDialogueAudios()
+      if (preparedAudioIds.length > 3) {
+        setError('H3 单段最多绑定 3 个人物音色；请重新拆分这个生成段')
+        return null
+      }
+      const referenceVideoAssetIds = feedArgs.referenceVideoAssetIds
+      const maxReferenceImages = Math.max(
+        0,
+        Math.min(9, 12 - referenceVideoAssetIds.length - preparedAudioIds.length),
+      )
+      const currentFeedArgs = {
+        ...feedArgs,
+        referenceAssetIds: feedArgs.referenceAssetIds.slice(0, maxReferenceImages),
+        referenceAudioAssetIds: preparedAudioIds,
+      }
+      compiledAudioIdsRef.current = preparedAudioIds
+      setH3Compiling(true)
       const result = await api.post<H3PromptResult>(`/segments/${seg.id}/h3-prompt`, {
-        first_frame_asset_id: feedArgs.firstFrameAssetId,
-        last_frame_asset_id: feedArgs.lastFrameAssetId,
-        reference_asset_ids: feedArgs.referenceAssetIds,
-        reference_video_asset_ids: feedArgs.referenceVideoAssetIds,
-        reference_audio_asset_ids: feedArgs.referenceAudioAssetIds,
+        first_frame_asset_id: currentFeedArgs.firstFrameAssetId,
+        last_frame_asset_id: currentFeedArgs.lastFrameAssetId,
+        reference_asset_ids: currentFeedArgs.referenceAssetIds,
+        reference_video_asset_ids: currentFeedArgs.referenceVideoAssetIds,
+        reference_audio_asset_ids: currentFeedArgs.referenceAudioAssetIds,
         model: gen.llmModel,
       })
       setH3Prompt(result)
@@ -463,6 +522,7 @@ export default function SceneSegmentWorkbench({
     } finally {
       h3CompilingRef.current = false
       setH3Compiling(false)
+      setSpeechPreparing(false)
     }
   }
 
@@ -470,6 +530,9 @@ export default function SceneSegmentWorkbench({
     if (!plan || !seg || duration === 0) return
     const compiled = h3Prompt ?? (await compileH3())
     if (!compiled) return
+    const audioIds = compiledAudioIdsRef.current.length > 0
+      ? compiledAudioIdsRef.current
+      : feedArgs.referenceAudioAssetIds
     await gen.submitVideo(
       {
         prompt: compiled.text,
@@ -481,7 +544,7 @@ export default function SceneSegmentWorkbench({
         lastFrameAssetId: feedArgs.lastFrameAssetId,
         referenceAssetIds: feedArgs.referenceAssetIds,
         referenceVideoAssetIds: feedArgs.referenceVideoAssetIds,
-        referenceAudioAssetIds: feedArgs.referenceAudioAssetIds,
+        referenceAudioAssetIds: audioIds,
         force,
       },
       `vid-${seg.id}`,
@@ -623,7 +686,7 @@ export default function SceneSegmentWorkbench({
             </button>
             {showPrompt && (
               <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words border-t border-border-soft p-2 font-mono text-[9px] leading-relaxed text-ink-dim">
-                {h3Compiling ? `智能体正在按漫剧老李 H3 规范编译并执行 H1~H12 门禁… ${h3CompileElapsed}s / 90s` : h3Prompt?.text ?? '尚未生成 H3 原生稿。'}
+              {speechPreparing ? '正在用人物克隆音色合成本段准确对白；完成后自动继续编译 H3 提示词…' : h3Compiling ? `智能体正在按漫剧老李 H3 规范编译并执行 H1~H12 门禁… ${h3CompileElapsed}s / 90s` : h3Prompt?.text ?? '尚未生成 H3 原生稿。'}
               </pre>
             )}
             <details className="border-t border-border-soft px-2 py-1 text-[9px] text-ink-faint">
@@ -669,7 +732,7 @@ export default function SceneSegmentWorkbench({
             <div className="mt-3 min-w-0 overflow-hidden rounded-md border border-border-soft bg-canvas/70 p-2">
               <div className="mb-1.5 flex items-center gap-2">
                 <span className="text-[10px] font-medium text-ink">人物音色 · 自动引用</span>
-                <span className="text-[8px] text-ink-faint">来自设定总览的人物资产</span>
+                <span className="text-[8px] text-ink-faint">先合成本段准确台词，再交给 H3</span>
                 <span className={`ml-auto text-[8px] ${referenceAudioAssetIds.length === speakingCharacters.length ? 'text-ok' : 'text-warn'}`}>
                   已绑定 {referenceAudioAssetIds.length}/{speakingCharacters.length}
                 </span>
@@ -678,13 +741,23 @@ export default function SceneSegmentWorkbench({
                 {speakingCharacters.map((character) => {
                   const assignedId = voiceAssignments[character.anchor] || ''
                   const assignedAsset = voiceAssets.find((asset) => asset.id === assignedId)
+                  const hasClone = Boolean(assignedAsset?.meta?.custom_voice_id)
                   return (
                     <span key={character.anchor} className={`rounded border px-2 py-1 text-[9px] ${assignedAsset ? 'border-ok/30 bg-ok/5 text-ok' : 'border-warn/35 bg-warn/5 text-warn'}`} title={assignedAsset?.name}>
-                      {character.name} · {assignedAsset ? '已锁定' : '未配置'}
+                      {character.name} · {hasClone ? '克隆音色' : assignedAsset ? '参考音频' : '未配置'}
                     </span>
                   )
                 })}
               </div>
+              {speechPreparing && (
+                <p className="mt-1.5 flex items-center gap-1.5 text-[8px] text-accent">
+                  <span className="h-2.5 w-2.5 animate-spin rounded-full border border-accent border-t-transparent" />
+                  正在用人物克隆音色合成本段准确对白…
+                </p>
+              )}
+              {!speechPreparing && dialogueAudioAssetIds.length > 0 && (
+                <p className="mt-1.5 text-[8px] text-ok">本段 {dialogueAudioAssetIds.length} 条人物对白音轨已就绪；重复生成会复用缓存。</p>
+              )}
               {referenceAudioAssetIds.length < speakingCharacters.length && (
                 <p className="mt-1.5 text-[8px] leading-relaxed text-warn">缺失音色请到“4 资产 → 设定总览 → 人物”配置；这里会自动带入，无需逐段选择。</p>
               )}
@@ -821,6 +894,7 @@ export default function SceneSegmentWorkbench({
               </div>
               <div className="flex items-center gap-2">
                 {duration > 0 && <span>预计 {(gen.currentVideoModel?.points_per_second?.[resolution] ?? 0) * duration} 点</span>}
+                {speechPreparing && <span className="text-accent">合成人物对白音轨…</span>}
                 {h3Compiling && <span className="text-accent">编译提示词 {h3CompileElapsed}s / 90s</span>}
                 {task?.status === 'failed' && <span className="truncate text-bad" title={task.error_message ?? ''}>失败：{task.error_message ?? '未知原因'}</span>}
               </div>
@@ -829,6 +903,7 @@ export default function SceneSegmentWorkbench({
                 disabled={
                   busy ||
                   running ||
+                  speechPreparing ||
                   h3Compiling ||
                   duration === 0 ||
                   feedArgs.referenceAudioAssetIds.length > 3 ||
@@ -840,7 +915,7 @@ export default function SceneSegmentWorkbench({
                 }
                 className="btn-primary w-full py-1.5 text-[10px] disabled:opacity-50"
               >
-                {h3Compiling ? `编译中 ${h3CompileElapsed}s…` : busy ? '提交中…' : running ? '生成中…' : videoUrl ? '重新生成本段视频' : '生成本段视频'}
+                {speechPreparing ? '正在合成人物对白…' : h3Compiling ? `编译中 ${h3CompileElapsed}s…` : busy ? '提交中…' : running ? '生成中…' : videoUrl ? '重新生成本段视频' : '生成本段视频'}
               </button>
             </div>
           </div>
