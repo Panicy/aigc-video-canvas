@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -390,6 +391,8 @@ def _retry_prompt(
     """
     lo, hi = duration_bounds(target_duration_s)
     target_chars = target_chars_for(target_duration_s)
+    report = evaluate_script(previous_text, target_duration_s)
+    previous_beats = int(report.get("beat_count") or 0)
     dialogue_chars = count_dialogue_chars(previous_text)
     # 修订稿不直接瞄准宽门禁的下沿，否则模型稍一多删就会
     # 从“过长”摆到“过短”。要求它落在中心窄带，再由平台用 lo~hi 验收。
@@ -397,10 +400,12 @@ def _retry_prompt(
     aim_hi = min(hi, max(aim_lo, round(target_duration_s * 1.05)))
     min_beats = max(8, round(aim_lo / 4.5))
     max_beats = max(min_beats + 4, round(aim_hi / 3))
+    min_output_chars, max_output_chars = _output_char_bounds(target_duration_s)
     revision_head = (
         f"把下面这版正文剪辑为 {aim_lo}~{aim_hi} 秒的完整单集，"
         f"平台最终验收范围是 {lo}~{hi} 秒，不得贴着下限写。"
         f"成稿限 2~3 场、{min_beats}~{max_beats} 个总节拍、台词约 {target_chars} 字。"
+        f"整份输出控制在 {min_output_chars}~{max_output_chars} 个字符，超过就继续删。"
         "每个节拍只保留一个动作或一句台词；动作句不超过 30 字。"
         "保留开场、核心因果、人物关系、关键证据和结尾钩子，合并重复问答与重复反应。"
         "只输出修订后的完整剧本，不要解释、总结或审核报告。\n\n"
@@ -410,11 +415,14 @@ def _retry_prompt(
     )
     if est > hi:
         keep_ratio = max(25, min(95, round(target_duration_s / est * 100)))
+        remove_beats = max(0, previous_beats - max_beats)
         return (
             revision_head
-            + f"上一版预估 {est} 秒、台词 {dialogue_chars} 字，超出 {lo}~{hi} 秒范围。"
+            + f"上一版预估 {est} 秒、{previous_beats} 个节拍、台词 {dialogue_chars} 字，"
+            f"超出 {lo}~{hi} 秒范围。"
             f"保留约 {keep_ratio}% 的有效内容，必须删减重复信息，"
-            f"但成稿预估不得低于 {aim_lo} 秒。"
+            + (f"至少删除 {remove_beats} 个节拍，" if remove_beats else "")
+            + f"但成稿预估不得低于 {aim_lo} 秒。"
         )
     return (
         revision_head
@@ -423,14 +431,27 @@ def _retry_prompt(
     )
 
 
+def _output_char_bounds(target_duration_s: int) -> tuple[int, int]:
+    """给模型一个比 token 更直观的整稿字符预算。
+
+    已落库的 81~99 秒合格稿通常只有 570~770 个字符；旧预算允许接近
+    5000 token，Spark 很容易一路写到 160~270 秒。这里给场头和格式留余量，
+    但明确封住继续发散的空间。
+    """
+    return (
+        max(300, int(target_duration_s * 6.5)),
+        max(480, int(target_duration_s * 11)),
+    )
+
+
 def _script_max_tokens(target_duration_s: int) -> int:
-    """给不同集长留足正文空间，同时阻止模型无上限发散。"""
-    return max(3200, min(7000, int(target_duration_s * 55)))
+    """首版只留一集正文所需输出量，避免模型把 90 秒写成数分钟。"""
+    return max(1400, min(5200, int(target_duration_s * 28)))
 
 
 def _revision_max_tokens(target_duration_s: int) -> int:
-    """推理模型会把 reasoning_content 也计入 max_tokens，压缩稿需单独留额度。"""
-    return max(8000, min(12000, _script_max_tokens(target_duration_s) * 2))
+    """修订稿应比首版更短；当前可选模型均使用无思考正文通道。"""
+    return max(1200, min(4800, int(target_duration_s * 24)))
 
 
 def _revision_system_prompt() -> str:
@@ -468,6 +489,7 @@ async def write_episode(
     system_prompt: str | None = None,
     existing_text: str = "",
     operation: str = "generate",
+    max_versions: int = 3,
 ) -> tuple[str, str]:
     """写一集正文。返回 (正文, 错误信息)。
 
@@ -486,9 +508,11 @@ async def write_episode(
     target_chars = target_chars_for(target_duration_s)
     min_beats = max(8, round(lo / 4.5))
     max_beats = max(min_beats + 4, round(hi / 3))
+    min_output_chars, max_output_chars = _output_char_bounds(target_duration_s)
     duration_line = (
         f"这一集目标约 {target_duration_s} 秒，生成后必须落在 {lo}~{hi} 秒验收范围。"
         f"成稿限 2~3 场、总计 {min_beats}~{max_beats} 个节拍、台词约 {target_chars} 字；"
+        f"整份输出控制在 {min_output_chars}~{max_output_chars} 个字符；"
         "每个节拍只写一个动作或一句台词，动作句不超过 30 字。"
         "不要用长篇解释、重复问答或重复动作填时长。\n"
     )
@@ -523,8 +547,10 @@ async def write_episode(
     # 一集最坏会卡数分钟；现在改为流式，持续有增量就继续，只有长时间无数据才超时。
     # 首轮负责创作，后两轮只做轻量时长剪辑。Spark 关闭深度思考后
     # 修订轮通常十几秒，第三轮只在前两版仍未过门禁时发生。
-    for attempt in range(3):
+    version_limit = max(1, min(int(max_versions), 3))
+    for attempt in range(version_limit):
         chunks: list[str] = []
+        attempt_started_at = time.monotonic()
         try:
             active_system_prompt = system_prompt if attempt == 0 else _revision_system_prompt()
             async for event in client.stream(
@@ -550,10 +576,20 @@ async def write_episode(
                 best_score = score
                 best_text = text
             if report["ok"]:
+                log.info(
+                    "写剧本：第 %s 集第 %s/%s 版验收通过（%ss），本版耗时 %.1fs",
+                    episode_no,
+                    attempt + 1,
+                    version_limit,
+                    est,
+                    time.monotonic() - attempt_started_at,
+                )
                 return text, ""
             log.info(
-                "写剧本：第 %s 集第 %s 次验收不通过（%ss，合格 %s~%ss），重写",
-                episode_no, attempt + 1, est, lo, hi,
+                "写剧本：第 %s 集第 %s/%s 版验收不通过（%ss，合格 %s~%ss），本版耗时 %.1fs，%s",
+                episode_no, attempt + 1, version_limit, est, lo, hi,
+                time.monotonic() - attempt_started_at,
+                "重写" if attempt + 1 < version_limit else "停止本轮",
             )
             prompt = _retry_prompt(
                 previous_text=text,
@@ -576,8 +612,13 @@ async def write_episode(
                     best_text = partial
                 if report["ok"]:
                     return partial, ""
-            log.warning("写剧本：第 %s 集生成失败 %s", episode_no, exc)
-    # 项目时长是生产门禁。三版都没过时保留大纲状态，避免过长正文
+            log.warning(
+                "写剧本：第 %s 集生成失败（本版耗时 %.1fs）%s",
+                episode_no,
+                time.monotonic() - attempt_started_at,
+                exc,
+            )
+    # 项目时长是生产门禁。全部版本都没过时保留大纲状态，避免过长正文
     # 被当成已有产物继续流入资产和分镜。返回实测问题供日志与重试使用。
     if best_text:
         report = evaluate_script(best_text, target_duration_s)
@@ -585,7 +626,10 @@ async def write_episode(
         return "", "；".join(
             filter(
                 None,
-                [reason, "三版均未通过时长门禁，已拒绝落库；请重试本集或切换模型"],
+                [
+                    reason,
+                    f"{version_limit} 版均未通过时长门禁，已拒绝落库；请重试本集或切换模型",
+                ],
             )
         )
     return last_text, last

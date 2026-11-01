@@ -1028,6 +1028,8 @@ export default function ScriptReaderPage({
   const failedNos = status?.failed ?? []
   const failedSet = new Set(failedNos)
   const retryingNow = status?.retrying === true
+  const estimatedMinutesLow = Math.max(2, Math.ceil(missingCount * 0.6))
+  const estimatedMinutesHigh = Math.max(4, Math.ceil(missingCount * 1.2))
 
   /** 续写：把缺的集交给后端后台写，前端靠轮询接 */
   const continueWriting = async () => {
@@ -1862,10 +1864,7 @@ export default function ScriptReaderPage({
                     ? `${currentWritingEpisode ? `正在生成第 ${currentWritingEpisode} 集` : '正在准备下一集'}${
                         queueTotal ? ` · 队列 ${queueIndex}/${queueTotal}` : ''
                       }${failedNos.length ? ` · ${failedNos.length} 集待补跑` : ''} · 已落库 ${writtenCount}/${plannedCount} 集`
-                    : `补写还没正文的 ${missingCount} 集，已有正文自动跳过；每集独立发送，约 ${Math.max(
-                        3,
-                        Math.ceil(missingCount * 2.5),
-                      )} 分钟`}
+                    : `补写还没正文的 ${missingCount} 集，已有正文自动跳过；每集独立发送，预计约 ${estimatedMinutesLow}~${estimatedMinutesHigh} 分钟`}
                 </span>
               </div>
               {!writingNow && (

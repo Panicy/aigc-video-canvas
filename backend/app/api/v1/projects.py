@@ -556,6 +556,9 @@ async def _auto_produce_script(
                     system_prompt=system_prompt,
                     existing_text=existing_texts.get(ep_no, ""),
                     operation=operation,
+                    # 队尾补跑是一次新的创作机会，最多再做一轮定向修订；
+                    # 不重复完整三版，避免单个顽固集拖住整批数分钟。
+                    max_versions=2 if attempt_no > 1 else 3,
                 )
                 if not text:
                     failed.add(ep_no)

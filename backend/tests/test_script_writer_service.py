@@ -51,11 +51,14 @@ async def test_write_episode_streams_and_revises_the_previous_draft() -> None:
     assert client.calls[0]["timeout_s"] >= 120
     assert client.calls[0]["max_tokens"] == writer._script_max_tokens(90)
     assert client.calls[1]["max_tokens"] == writer._revision_max_tokens(90)
+    assert client.calls[0]["max_tokens"] < 3000
+    assert client.calls[1]["max_tokens"] < client.calls[0]["max_tokens"]
     assert client.calls[1]["temperature"] == 0.2
     retry_prompt = client.calls[1]["messages"][-1]["content"]
     assert "待剪辑正文" in retry_prompt
     assert "2~3 场" in retry_prompt
     assert "90~94 秒" in retry_prompt
+    assert "整份输出控制在" in retry_prompt
     assert "不得贴着下限" in retry_prompt
     assert _script(30) in retry_prompt
     assert client.calls[1]["messages"][0]["content"] == writer._revision_system_prompt()
@@ -83,6 +86,29 @@ async def test_write_episode_rejects_draft_outside_duration_gate() -> None:
     assert "预估 146 秒" in warning
     assert "拒绝落库" in warning
     assert len(client.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_write_episode_can_limit_queue_retry_to_two_versions() -> None:
+    client = FakeStreamClient([_script(30), _script(650)])
+    with patch(
+        "app.domain.services.agent_service._client_for",
+        new=AsyncMock(return_value=client),
+    ):
+        text, warning = await writer.write_episode(
+            object(),
+            model="deepseek-chat",
+            episode_no=1,
+            total_episodes=40,
+            target_duration_s=90,
+            brief="项目故事约束",
+            system_prompt="技能规范",
+            max_versions=2,
+        )
+
+    assert text == ""
+    assert "2 版均未通过" in warning
+    assert len(client.calls) == 2
 
 
 @pytest.mark.asyncio
