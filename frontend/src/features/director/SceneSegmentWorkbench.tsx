@@ -625,8 +625,21 @@ export default function SceneSegmentWorkbench({
               </div>
               <p className="mt-1.5 text-[9px] leading-relaxed text-ink-faint">一张图预演整段动作相位，不等于逐镜出图，也不会直接当首帧。</p>
               <div className="mt-2 flex min-w-0 flex-wrap gap-1.5">
-                <button className="btn-primary py-1 text-[10px] disabled:opacity-50" disabled={storyboardBusy || storyboardRunning} onClick={() => submitStoryboard(Boolean(storyboardUrl))}>
-                  {storyboardUrl ? '重新生成故事板' : '生成故事板图'}
+                <button
+                  className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md border px-3 text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:border-border-soft disabled:bg-white/[0.02] disabled:text-ink-faint ${
+                    storyboardUrl
+                      ? 'border-border bg-white/[0.035] text-ink-dim hover:border-accent/40 hover:bg-accent/[0.06] hover:text-accent'
+                      : 'border-accent/35 bg-accent/[0.12] text-accent hover:border-accent/55 hover:bg-accent/[0.18]'
+                  }`}
+                  disabled={storyboardBusy || storyboardRunning}
+                  onClick={() => submitStoryboard(Boolean(storyboardUrl))}
+                >
+                  {(storyboardBusy || storyboardRunning) ? (
+                    <span className="h-3 w-3 animate-spin rounded-full border border-current border-t-transparent" />
+                  ) : (
+                    <span className="text-[11px] leading-none" aria-hidden="true">{storyboardUrl ? '↻' : '▶'}</span>
+                  )}
+                  {storyboardBusy || storyboardRunning ? '生成中…' : storyboardUrl ? '重新生成故事板' : '生成故事板图'}
                 </button>
                 <button className="rounded border border-border px-1.5 py-0.5 text-[10px] text-ink-dim hover:border-accent/50 hover:text-accent" onClick={() => setShowStoryboardPrompt((value) => !value)}>
                   {showStoryboardPrompt ? '收起出图提示词' : '查看出图提示词'}
@@ -913,8 +926,17 @@ export default function SceneSegmentWorkbench({
                     ((continuityLoading && !referenceVideoAssetId) ||
                       (!continuityReference && !referenceVideoAssetId)))
                 }
-                className="btn-primary w-full py-1.5 text-[10px] disabled:opacity-50"
+                className={`group inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border px-3 text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:border-border-soft disabled:bg-white/[0.02] disabled:text-ink-faint ${
+                  videoUrl
+                    ? 'border-border bg-white/[0.035] text-ink-dim hover:border-accent/40 hover:bg-accent/[0.06] hover:text-accent'
+                    : 'border-accent/35 bg-accent/[0.12] text-accent hover:border-accent/55 hover:bg-accent/[0.18]'
+                }`}
               >
+                {(speechPreparing || h3Compiling || busy || running) ? (
+                  <span className="h-3 w-3 animate-spin rounded-full border border-current border-t-transparent" />
+                ) : (
+                  <span className="text-[11px] leading-none" aria-hidden="true">{videoUrl ? '↻' : '▶'}</span>
+                )}
                 {speechPreparing ? '正在合成人物对白…' : h3Compiling ? `编译中 ${h3CompileElapsed}s…` : busy ? '提交中…' : running ? '生成中…' : videoUrl ? '重新生成本段视频' : '生成本段视频'}
               </button>
             </div>
