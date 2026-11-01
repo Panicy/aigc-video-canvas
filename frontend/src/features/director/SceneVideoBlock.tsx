@@ -8,7 +8,7 @@
  * 切换为单幅段首帧 / 段尾帧。两种模式由后端约束为互斥。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { api, ApiError } from '@/api/client'
 import type { Asset, Scene, SceneVideoPlan, SeamReport } from '@/api/types'
@@ -140,6 +140,8 @@ export default function SceneVideoBlock({
   const [lastFrameAssetId, setLastFrameAssetId] = useState('')
   const [h3Prompt, setH3Prompt] = useState<H3PromptResult | null>(null)
   const [h3Compiling, setH3Compiling] = useState(false)
+  const [h3CompileElapsed, setH3CompileElapsed] = useState(0)
+  const h3CompilingRef = useRef(false)
   /**
    * 喂图模式 —— 后端硬约束：首尾帧与参考素材不能混用，必须二选一。
    * refs   = 人物/场景/道具 + 故事板，锁定角色和空间一致性（默认）
@@ -257,6 +259,18 @@ export default function SceneVideoBlock({
     setH3Prompt(null)
   }, [seg?.id, feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds])
 
+  useEffect(() => {
+    if (!h3Compiling) {
+      setH3CompileElapsed(0)
+      return
+    }
+    const startedAt = Date.now()
+    const tick = () => setH3CompileElapsed(Math.floor((Date.now() - startedAt) / 1000))
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    return () => window.clearInterval(timer)
+  }, [h3Compiling])
+
   const loadFrameAssets = useCallback(async () => {
     if (!seg || feedMode !== 'frames') return
     setFramesLoading(true)
@@ -326,7 +340,8 @@ export default function SceneVideoBlock({
   }, [feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds])
 
   const compileH3 = async (): Promise<H3PromptResult | null> => {
-    if (!seg || duration === 0) return null
+    if (!seg || duration === 0 || h3CompilingRef.current) return null
+    h3CompilingRef.current = true
     setH3Compiling(true)
     setError(null)
     try {
@@ -341,6 +356,7 @@ export default function SceneVideoBlock({
       setError(errorText(compileError, 'H3 原生提示词编译失败'))
       return null
     } finally {
+      h3CompilingRef.current = false
       setH3Compiling(false)
     }
   }
@@ -738,7 +754,7 @@ export default function SceneVideoBlock({
               {showPrompt && (
                 <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words border-t border-border-soft px-2 py-1.5 font-mono text-[10px] leading-relaxed text-ink-dim">
                   {h3Compiling
-                    ? '智能体正在按漫剧老李 H3 适配规范编译，并执行 H1~H12 门禁…'
+                    ? `智能体正在按漫剧老李 H3 适配规范编译，并执行 H1~H12 门禁… 已等待 ${h3CompileElapsed}s（最长 90s）`
                     : h3Prompt?.text ?? '尚未生成 H3 原生稿。'}
                 </pre>
               )}
@@ -889,7 +905,9 @@ export default function SceneVideoBlock({
                   预计 {(gen.currentVideoModel?.points_per_second?.[resolution] ?? 0) * duration} 点
                 </span>
               )}
-              {h3Compiling && <span className="text-accent">编译 H3 原生稿并过门禁…</span>}
+              {h3Compiling && (
+                <span className="text-accent">编译 H3 原生稿并过门禁… {h3CompileElapsed}s / 90s</span>
+              )}
               {running && (
                 <span className="flex items-center gap-1 text-accent">
                   <span className="h-2.5 w-2.5 animate-spin rounded-full border-[1.5px] border-accent border-t-transparent" />
@@ -912,7 +930,7 @@ export default function SceneVideoBlock({
                 className="btn-primary ml-auto py-1 text-[11px] disabled:opacity-50"
               >
                 {h3Compiling
-                  ? '编译提示词…'
+                  ? `编译中 ${h3CompileElapsed}s…`
                   : busy
                     ? '提交中…'
                     : running

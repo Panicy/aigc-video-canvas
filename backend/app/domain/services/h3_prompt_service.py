@@ -6,6 +6,7 @@ Ref2VA 六段式或 I2VA/FL2VA/L2VA 三字段，并执行 H1~H12 的关键门禁
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -21,7 +22,7 @@ from app.domain import catalog
 from app.domain.models.asset import Asset
 from app.domain.models.script import ScriptScene
 from app.domain.models.storyboard import StoryboardSegment
-from app.errors import NotFound, ValidationError
+from app.errors import AppError, NotFound, ValidationError
 
 REF_FIELDS = (
     "subject_definitions",
@@ -53,6 +54,8 @@ _NEGATIVE_RE = re.compile(
 )
 
 _BRIEF: str | None = None
+_COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
+H3_COMPILE_TIMEOUT_S = 90
 
 
 def _skill_brief() -> str:
@@ -232,7 +235,7 @@ def _instruction(mode: str, duration: int, shot_count: int) -> str:
     return ""
 
 
-async def compile_h3_prompt(
+async def _compile_h3_prompt(
     session: AsyncSession,
     owner_id: str,
     segment_id: str,
@@ -342,6 +345,8 @@ Do not include negative instructions, @ anchors, Chinese workflow labels, or sev
     user = "Compile this segment. Output strict JSON only:\n" + json.dumps(source, ensure_ascii=False, indent=2)
     client = await agent_service._client_for(session, None)
     last_error = ""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + H3_COMPILE_TIMEOUT_S
     for attempt in range(2):
         activity_log.record(
             "storyboard",
@@ -352,14 +357,32 @@ Do not include negative instructions, @ anchors, Chinese workflow labels, or sev
             project_id=segment.project_id,
         )
         chunks: list[str] = []
-        async for event in client.stream(
-            [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            temperature=0.25,
-            max_tokens=6500,
-            label=f"H3原生提示词 · 段{segment.segment_no} · {mode}",
-        ):
-            if event.kind == "text":
-                chunks.append(event.text)
+        remaining = max(1.0, deadline - loop.time())
+        try:
+            async with asyncio.timeout(remaining):
+                async for event in client.stream(
+                    [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    temperature=0.25,
+                    max_tokens=3600,
+                    label=f"H3原生提示词 · 段{segment.segment_no} · {mode}",
+                ):
+                    if event.kind == "text":
+                        chunks.append(event.text)
+        except TimeoutError as exc:
+            activity_log.record(
+                "storyboard",
+                f"H3 原生稿编译超时 · 段{segment.segment_no}",
+                f"总等待超过 {H3_COMPILE_TIMEOUT_S}s，已停止本次编译",
+                status="fail",
+                meta={"segment_id": segment.id, "mode": mode, "phase": "h3_timeout"},
+                project_id=segment.project_id,
+            )
+            raise AppError(
+                f"H3 提示词编译超过 {H3_COMPILE_TIMEOUT_S} 秒，已自动停止",
+                code="h3_compile_timeout",
+                http_status=504,
+                hint="可直接重试；若连续超时，请切换较快的大脑模型后再编译",
+            ) from exc
         try:
             fields = _json_object("".join(chunks))
             panel_coverage = fields.pop("panel_coverage", None)
@@ -460,6 +483,28 @@ Do not include negative instructions, @ anchors, Chinese workflow labels, or sev
         detail={"reason": last_error, "segment_id": segment.id, "mode": mode},
         hint="查看智能体日志中的 H3 门禁失败字段，修正分镜或素材后重试",
     )
+
+
+async def compile_h3_prompt(
+    session: AsyncSession,
+    owner_id: str,
+    segment_id: str,
+    *,
+    first_frame_asset_id: str | None = None,
+    last_frame_asset_id: str | None = None,
+    reference_asset_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """同一生成段只允许一个 H3 编译任务；重复请求排队后直接命中缓存。"""
+    lock = _COMPILE_LOCKS.setdefault(segment_id, asyncio.Lock())
+    async with lock:
+        return await _compile_h3_prompt(
+            session,
+            owner_id,
+            segment_id,
+            first_frame_asset_id=first_frame_asset_id,
+            last_frame_asset_id=last_frame_asset_id,
+            reference_asset_ids=reference_asset_ids,
+        )
 
 
 __all__ = [
