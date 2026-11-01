@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { api, ApiError } from '@/api/client'
 import type { Asset, Scene, SceneVideoPlan, SeamReport } from '@/api/types'
-import { isActive } from '@/features/generation/useGeneration'
+import { generationStatusLabel, isActive } from '@/features/generation/useGeneration'
 import type { useGeneration } from '@/features/generation/useGeneration'
 import { subjectId } from '@/features/director/subjectImages'
 
@@ -169,6 +169,12 @@ export default function SceneSegmentWorkbench({
   const storyboardRunning = isActive(storyboardTask)
   const busy = seg ? gen.busy[`vid-${seg.id}`] : false
   const storyboardBusy = seg ? gen.busy[`stb-${seg.id}`] : false
+  const firstFrameBusy = seg
+    ? !!gen.busy[`first-frame-${seg.id}`] || isActive(firstFrameTask)
+    : false
+  const lastFrameBusy = seg
+    ? !!gen.busy[`last-frame-${seg.id}`] || isActive(lastFrameTask)
+    : false
   const videoReady = gen.configured.compshare === true
   const videoUrl = task?.asset_url ?? (seg ? renderUrls[seg.id] : undefined) ?? undefined
 
@@ -616,8 +622,14 @@ export default function SceneSegmentWorkbench({
                   </div>
                 )}
                 {(storyboardBusy || storyboardRunning) && (
-                  <div className="absolute inset-0 flex items-center justify-center bg-black/65 text-[10px] text-white">
-                    {storyboardBusy ? '提交中…' : `故事板生成中 ${storyboardTask?.progress ?? 0}%`}
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 text-[10px] text-white" aria-live="polite">
+                    <span className="h-5 w-5 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+                    <span className="text-accent">
+                      {storyboardBusy && !storyboardRunning
+                        ? '故事板提交中…'
+                        : `故事板${generationStatusLabel(storyboardTask)} ${storyboardTask?.progress ?? 0}%`}
+                    </span>
+                    {storyboardUrl && <span className="text-[8px] text-white/55">旧图会在新图完成后自动替换</span>}
                   </div>
                 )}
               </div>
@@ -868,14 +880,24 @@ export default function SceneSegmentWorkbench({
                     <option value="">选择段首帧</option>
                     {frameAssets.map((asset) => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
                   </select>
-                  <button className="rounded border border-border px-1.5 py-1 text-[9px] text-ink-dim hover:text-accent disabled:opacity-50" disabled={!seg || isActive(firstFrameTask)} onClick={() => generateFrame('first', Boolean(firstFrameTask?.asset_id))}>{firstFrameTask?.asset_id ? '重出首帧' : '生成首帧'}</button>
+                  <button className="flex min-w-[68px] items-center justify-center gap-1 rounded border border-border px-1.5 py-1 text-[9px] text-ink-dim hover:text-accent disabled:opacity-70" disabled={!seg || firstFrameBusy} onClick={() => generateFrame('first', Boolean(firstFrameTask?.asset_id))}>
+                    {firstFrameBusy && <span className="h-2.5 w-2.5 animate-spin rounded-full border border-accent border-t-transparent" />}
+                    {firstFrameBusy
+                      ? `${gen.busy[`first-frame-${seg.id}`] && !isActive(firstFrameTask) ? '提交中' : generationStatusLabel(firstFrameTask)}${isActive(firstFrameTask) ? ` ${firstFrameTask?.progress ?? 0}%` : '…'}`
+                      : firstFrameTask?.asset_id ? '重出首帧' : '生成首帧'}
+                  </button>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <select className="field-sm min-w-0 flex-1 text-[9px]" value={lastFrameAssetId} disabled={framesLoading} onChange={(event) => setLastFrameAssetId(event.target.value)}>
                     <option value="">选择段尾帧</option>
                     {frameAssets.map((asset) => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
                   </select>
-                  <button className="rounded border border-border px-1.5 py-1 text-[9px] text-ink-dim hover:text-accent disabled:opacity-50" disabled={!seg || isActive(lastFrameTask)} onClick={() => generateFrame('last', Boolean(lastFrameTask?.asset_id))}>{lastFrameTask?.asset_id ? '重出尾帧' : '生成尾帧'}</button>
+                  <button className="flex min-w-[68px] items-center justify-center gap-1 rounded border border-border px-1.5 py-1 text-[9px] text-ink-dim hover:text-accent disabled:opacity-70" disabled={!seg || lastFrameBusy} onClick={() => generateFrame('last', Boolean(lastFrameTask?.asset_id))}>
+                    {lastFrameBusy && <span className="h-2.5 w-2.5 animate-spin rounded-full border border-accent border-t-transparent" />}
+                    {lastFrameBusy
+                      ? `${gen.busy[`last-frame-${seg.id}`] && !isActive(lastFrameTask) ? '提交中' : generationStatusLabel(lastFrameTask)}${isActive(lastFrameTask) ? ` ${lastFrameTask?.progress ?? 0}%` : '…'}`
+                      : lastFrameTask?.asset_id ? '重出尾帧' : '生成尾帧'}
+                  </button>
                 </div>
               </div>
             )}

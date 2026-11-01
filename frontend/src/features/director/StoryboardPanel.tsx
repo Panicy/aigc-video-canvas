@@ -12,7 +12,12 @@ import type {
   Shot,
 } from '@/api/types'
 import { ImageLightbox, ShotImageCell } from '@/features/generation/ImageParts'
-import { shotPrompt, useGeneration } from '@/features/generation/useGeneration'
+import {
+  generationStatusLabel,
+  isActive,
+  shotPrompt,
+  useGeneration,
+} from '@/features/generation/useGeneration'
 
 // 与后端 camera_rules 保持一致的本地即时校验（保存后仍以后端为准）
 const WIDE = new Set(['全景', '中景', '中近景'])
@@ -553,7 +558,21 @@ function SegmentCard({
       {preview && (
         <ImageLightbox
           task={preview}
-          busy={gen.busy[`shot-${preview.target_id}`]}
+          busy={
+            !!gen.busy[`shot-${preview.target_id}`] ||
+            isActive(gen.byTarget[preview.target_id ?? ''])
+          }
+          progress={
+            isActive(gen.byTarget[preview.target_id ?? ''])
+              ? gen.byTarget[preview.target_id ?? '']?.progress ?? 0
+              : undefined
+          }
+          statusLabel={
+            gen.busy[`shot-${preview.target_id}`] &&
+            !isActive(gen.byTarget[preview.target_id ?? ''])
+              ? '提交中'
+              : generationStatusLabel(gen.byTarget[preview.target_id ?? ''])
+          }
           onClose={() => setPreview(null)}
           onRegenerate={() => {
             const target = shots.find((s) => s.id === preview.target_id)

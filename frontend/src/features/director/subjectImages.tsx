@@ -144,6 +144,7 @@ export function SubjectImageCell({
   asset,
   busy,
   busyLabel = '出图中',
+  progress,
   error,
   onGenerate,
   onPreview,
@@ -154,6 +155,7 @@ export function SubjectImageCell({
   busy?: boolean
   /** 忙态文案：「写提示词」/「出图中」是两个阶段 */
   busyLabel?: string
+  progress?: number
   /** 该卡片最近的出图失败信息（按 target_id 维护），空则无 */
   error?: string
   onGenerate: () => void
@@ -168,6 +170,7 @@ export function SubjectImageCell({
       <button
         type="button"
         onClick={() => onPreview(asset)}
+        disabled={busy}
         title="点击看大图"
         className={`${box} group relative overflow-hidden rounded border border-border transition hover:border-accent`}
       >
@@ -176,9 +179,18 @@ export function SubjectImageCell({
           alt={`${name} 设定图`}
           className="h-full w-full object-cover"
         />
-        <span className="absolute inset-0 hidden items-center justify-center bg-black/50 text-[10px] text-white group-hover:flex">
-          查看
-        </span>
+        {busy && (
+          <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/70" aria-live="polite">
+            <span className="h-4 w-4 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+            <span className="text-[9px] text-accent">{busyLabel}{typeof progress === 'number' ? ` ${progress}%` : '…'}</span>
+            <span className="text-[8px] text-white/55">完成后自动替换</span>
+          </span>
+        )}
+        {!busy && (
+          <span className="absolute inset-0 hidden items-center justify-center bg-black/50 text-[10px] text-white group-hover:flex">
+            查看
+          </span>
+        )}
       </button>
     )
   }
@@ -192,9 +204,11 @@ export function SubjectImageCell({
             ? '正在按 sd-asset-engine 模板写提示词，首次约 1 分钟（同一角色再次出图会秒过）'
             : '正在出图…'
         }
+        aria-live="polite"
       >
         <span className="h-3 w-3 animate-spin rounded-full border-[1.5px] border-accent border-t-transparent" />
-        <span className="font-mono text-[9px] text-accent">{busyLabel}</span>
+        <span className="text-[9px] text-accent">{busyLabel}</span>
+        {typeof progress === 'number' && <span className="font-mono text-[9px] text-accent">{progress}%</span>}
       </div>
     )
   }

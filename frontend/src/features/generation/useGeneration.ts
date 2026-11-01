@@ -25,6 +25,14 @@ export function isActive(t?: GenerationTask | null): boolean {
   return !!t && ACTIVE.includes(t.status)
 }
 
+export function generationStatusLabel(t?: GenerationTask | null): string {
+  if (!t) return '提交中'
+  if (t.status === 'queued') return '排队中'
+  if (t.status === 'submitted') return '已提交'
+  if (t.status === 'running') return '生成中'
+  return '处理中'
+}
+
 /** 把结构化镜头拼成画面提示词 —— 机位三要素是主体，不是修饰。 */
 export function shotPrompt(shot: Shot, scene?: Scene, seg?: Segment): string {
   const parts: string[] = []
@@ -176,6 +184,11 @@ export function useGeneration(projectId: string) {
           reference_asset_ids: opts.referenceAssetIds ?? [],
           force: opts.force ?? false,
         })
+        // 先把服务端刚返回的任务放进本地列表。否则在下一次列表轮询回来前，
+        // busy 一清空，卡片会短暂恢复成「出图」或旧图，看起来像没有加载状态。
+        if (mounted.current) {
+          setTasks((previous) => [task, ...previous.filter((item) => item.id !== task.id)])
+        }
         setErrors((prev) => {
           if (!(key in prev)) return prev
           const next = { ...prev }
@@ -228,7 +241,7 @@ export function useGeneration(projectId: string) {
       setBusy((b) => ({ ...b, [key]: true }))
       setError(null)
       try {
-        await api.post<GenerationTask>(`/projects/${projectId}/generations/video`, {
+        const task = await api.post<GenerationTask>(`/projects/${projectId}/generations/video`, {
           prompt: opts.prompt,
           model: opts.modelName || videoModel,
           resolution: opts.resolution,
@@ -242,6 +255,9 @@ export function useGeneration(projectId: string) {
           reference_audio_asset_ids: opts.referenceAudioAssetIds ?? [],
           force: opts.force ?? false,
         })
+        if (mounted.current) {
+          setTasks((previous) => [task, ...previous.filter((item) => item.id !== task.id)])
+        }
         await refresh()
         notifyBalanceChanged()
         return true

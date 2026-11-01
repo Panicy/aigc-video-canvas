@@ -25,7 +25,7 @@ import {
 import SceneVideoBlock from '@/features/director/SceneVideoBlock'
 import { ActivityLogPanel } from '@/features/director/ActivityLogPanel'
 import AgentPage from '@/features/agent/AgentPage'
-import { isActive } from '@/features/generation/useGeneration'
+import { generationStatusLabel, isActive } from '@/features/generation/useGeneration'
 import { ImageLightbox } from '@/features/generation/ImageParts'
 import { useGeneration } from '@/features/generation/useGeneration'
 
@@ -302,6 +302,11 @@ function SettingsOverview({
     const task = gen.byTarget[sid]
     const isTaskRunning = task && isActive(task)
     const isBusy = isPreparing || !!gen.busy[`subject-${sid}`] || isTaskRunning
+    const busyLabel = isPreparing
+      ? '写提示词'
+      : gen.busy[`subject-${sid}`] && !isTaskRunning
+        ? '提交中'
+        : generationStatusLabel(task)
     return (
       <div className="flex gap-2">
         <input
@@ -316,7 +321,8 @@ function SettingsOverview({
           name={name}
           asset={assets[sid]}
           busy={isBusy}
-          busyLabel={isPreparing ? '写提示词' : '出图中'}
+          busyLabel={busyLabel}
+          progress={isTaskRunning ? task.progress ?? 0 : undefined}
           error={gen.errors[`subject-${sid}`]}
           onGenerate={() => onGenerate(kind, name, desc)}
           onPreview={(a) => onPreview(a, kind, name, desc)}
@@ -1224,6 +1230,15 @@ export default function ScriptReaderPage({
     />
   )
 
+  const subjectPreviewId = subjectPreview
+    ? subjectId(subjectPreview.kind, subjectPreview.name)
+    : ''
+  const subjectPreviewTask = subjectPreviewId ? gen.byTarget[subjectPreviewId] : undefined
+  const subjectPreviewRunning = isActive(subjectPreviewTask)
+  const subjectPreviewSubmitting = subjectPreviewId
+    ? !!gen.busy[`subject-${subjectPreviewId}`]
+    : false
+
   return (
     <div className="absolute inset-0 flex min-h-0">
       {/* 目录 */}
@@ -1969,7 +1984,13 @@ export default function ScriptReaderPage({
               subjectPreview.desc,
             )
           }}
-          busy={gen.busy[`subject-${subjectId(subjectPreview.kind, subjectPreview.name)}`]}
+          busy={subjectPreviewSubmitting || subjectPreviewRunning}
+          progress={subjectPreviewRunning ? subjectPreviewTask?.progress ?? 0 : undefined}
+          statusLabel={
+            subjectPreviewSubmitting && !subjectPreviewRunning
+              ? '提交中'
+              : generationStatusLabel(subjectPreviewTask)
+          }
         />
       )}
 
@@ -2027,14 +2048,18 @@ export default function ScriptReaderPage({
                   </span>
                   <button
                     className="btn-primary ml-auto"
-                    disabled={gen.busy[`subject-${subjectId(promptView.kind, promptView.name)}`]}
+                    disabled={
+                      !!gen.busy[`subject-${subjectId(promptView.kind, promptView.name)}`] ||
+                      isActive(gen.byTarget[subjectId(promptView.kind, promptView.name)])
+                    }
                     onClick={() => {
                       void generateSubject(promptView.kind, promptView.name, promptView.desc, promptView.text)
                       setPromptView(null)
                     }}
                     title="按当前提示词出设定图（消耗出图额度）"
                   >
-                    {gen.busy[`subject-${subjectId(promptView.kind, promptView.name)}`]
+                    {gen.busy[`subject-${subjectId(promptView.kind, promptView.name)}`] ||
+                    isActive(gen.byTarget[subjectId(promptView.kind, promptView.name)])
                       ? '生成中…'
                       : '生成设定图'}
                   </button>

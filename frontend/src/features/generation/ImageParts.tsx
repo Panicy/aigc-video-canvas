@@ -4,7 +4,7 @@ import { useEffect } from 'react'
 
 import type { GenerationTask } from '@/api/types'
 
-import { isActive } from './useGeneration'
+import { generationStatusLabel, isActive } from './useGeneration'
 
 export function ShotImageCell({
   task,
@@ -41,13 +41,22 @@ export function ShotImageCell({
       <button
         type="button"
         onClick={() => task && onPreview(task)}
+        disabled={busy}
         title="点击看大图"
         className="group relative block h-[70px] w-10 overflow-hidden rounded border border-border transition hover:border-accent"
       >
         <img src={task.thumb_url!} alt="分镜图" className="h-full w-full object-cover" />
-        <span className="absolute inset-0 hidden items-center justify-center bg-black/50 text-[9px] text-white group-hover:flex">
-          查看
-        </span>
+        {busy && (
+          <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/70 text-white" aria-live="polite">
+            <span className="h-3 w-3 animate-spin rounded-full border-[1.5px] border-accent border-t-transparent" />
+            <span className="text-[8px] text-accent">提交中</span>
+          </span>
+        )}
+        {!busy && (
+          <span className="absolute inset-0 hidden items-center justify-center bg-black/50 text-[9px] text-white group-hover:flex">
+            查看
+          </span>
+        )}
       </button>
     )
   }
@@ -57,9 +66,11 @@ export function ShotImageCell({
       <div
         className="flex h-[70px] w-10 flex-col items-center justify-center gap-1 rounded border border-accent/40 bg-accent/5"
         title={running ? `生成中 ${task?.progress ?? 0}%` : '提交中'}
+        aria-live="polite"
       >
         <span className="h-3 w-3 animate-spin rounded-full border-[1.5px] border-accent border-t-transparent" />
-        <span className="font-mono text-[8px] text-accent">{running ? task?.progress ?? 0 : 0}%</span>
+        <span className="text-[8px] text-accent">{running ? generationStatusLabel(task) : '提交中'}</span>
+        {running && <span className="font-mono text-[8px] text-accent">{task?.progress ?? 0}%</span>}
       </div>
     )
   }
@@ -87,11 +98,15 @@ export function ImageLightbox({
   onClose,
   onRegenerate,
   busy,
+  progress,
+  statusLabel,
 }: {
   task: GenerationTask
   onClose: () => void
   onRegenerate: () => void
   busy?: boolean
+  progress?: number
+  statusLabel?: string
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -113,7 +128,7 @@ export function ImageLightbox({
         role="dialog"
         aria-modal="true"
       >
-        <div className="flex min-w-0 flex-1 items-center justify-center bg-black/40 p-3">
+        <div className="relative flex min-w-0 flex-1 items-center justify-center bg-black/40 p-3">
           {task.asset_url ? (
             <img
               src={task.asset_url}
@@ -122,6 +137,15 @@ export function ImageLightbox({
             />
           ) : (
             <span className="p-10 text-xs text-ink-faint">没有可显示的图片</span>
+          )}
+          {busy && (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 text-white" aria-live="polite">
+              <span className="h-6 w-6 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+              <span className="text-xs text-accent">
+                {statusLabel || '生成中'}{typeof progress === 'number' ? ` ${progress}%` : '…'}
+              </span>
+              <span className="text-[10px] text-white/55">旧图会在新图完成后自动替换</span>
+            </div>
           )}
         </div>
 
@@ -172,7 +196,7 @@ export function ImageLightbox({
               disabled={busy}
               className="btn-primary w-full text-xs disabled:opacity-50"
             >
-              {busy ? '生成中…' : '重新生成'}
+              {busy ? `${statusLabel || '生成中'}${typeof progress === 'number' ? ` ${progress}%` : '…'}` : '重新生成'}
             </button>
             <p className="mt-2 text-[10px] leading-relaxed text-ink-faint">
               重新生成会再扣一次积分，旧图仍留在资产库。
