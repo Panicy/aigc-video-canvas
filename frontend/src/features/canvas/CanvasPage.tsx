@@ -88,6 +88,29 @@ const NODE_GROUPS: { type: string; label: string; icon: IconName }[] = [
   { type: 'asset', label: '素材', icon: 'folder' },
 ]
 
+type GraphCategory = 'episode' | 'character' | 'scene' | 'prop' | 'storyboard' | 'asset' | 'other'
+
+const GRAPH_CATEGORIES: { key: Exclude<GraphCategory, 'other'>; label: string }[] = [
+  { key: 'episode', label: '剧集' },
+  { key: 'character', label: '人物' },
+  { key: 'scene', label: '场景' },
+  { key: 'prop', label: '道具' },
+  { key: 'storyboard', label: '分镜' },
+  { key: 'asset', label: '生成资产' },
+]
+
+function graphCategory(node: RFNode): GraphCategory {
+  const data = node.data ?? {}
+  if (node.type === 'text' && data.episode_id) return 'episode'
+  if (node.type === 'video' && data.segment_id) return 'storyboard'
+  if (node.type === 'asset') return 'asset'
+  if (node.type === 'image') {
+    const kind = String(data.subject_kind ?? '')
+    if (kind === 'character' || kind === 'scene' || kind === 'prop') return kind
+  }
+  return 'other'
+}
+
 /** 节点一行摘要：文本用标题、视频用段号、生成类用提示词前 16 字 */
 function nodeBrief(n: RFNode): string {
   const d = n.data ?? {}
@@ -287,16 +310,77 @@ function CanvasInner({ projectId }: { projectId: string }) {
   const { balance } = useBalance()
 
   const doc = useCanvasDoc(activeId)
+  const [episodeFilter, setEpisodeFilter] = useState('all')
+  const [showRelations, setShowRelations] = useState(true)
+  const [visibleCategories, setVisibleCategories] = useState<Record<GraphCategory, boolean>>({
+    episode: true,
+    character: true,
+    scene: true,
+    prop: true,
+    storyboard: true,
+    asset: true,
+    other: true,
+  })
+  const filterCanvasRef = useRef('')
   // 项目剧集、资产或分镜改过之后画布就“过期”了。不自动覆盖（用户可能正在画布上编辑），
   // 只在这里报一下，让他点一下才同步。
   const [staleInfo, setStaleInfo] = useState<CanvasStale | null>(null)
   const [syncingCanvas, setSyncingCanvas] = useState(false)
+
+  const episodeNodeIds = useMemo(
+    () =>
+      new Set(
+        doc.nodes
+          .filter((node) => graphCategory(node) === 'episode')
+          .map((node) => String(node.data.episode_id ?? ''))
+          .filter(Boolean),
+      ),
+    [doc.nodes],
+  )
+  const isProjectGraph = doc.detail?.origin === 'from_project' || episodeNodeIds.size > 1
+  const graphEpisodeOptions = useMemo(() => {
+    const byId = new Map(episodes.map((episode) => [episode.id, episode]))
+    return [...episodeNodeIds]
+      .map((id) => {
+        const known = byId.get(id)
+        const node = doc.nodes.find((item) => String(item.data.episode_id ?? '') === id && item.type === 'text')
+        const title = String(node?.data.title ?? '')
+        const fallbackNo = Number(title.match(/第\s*(\d+)\s*集/)?.[1] ?? 0)
+        return {
+          id,
+          episode_no: known?.episode_no ?? fallbackNo,
+          title: known?.title ?? title.replace(/^第\s*\d+\s*集\s*[·｜|]?\s*/, ''),
+        }
+      })
+      .sort((a, b) => a.episode_no - b.episode_no)
+  }, [doc.nodes, episodeNodeIds, episodes])
+
+  useEffect(() => {
+    if (!activeId || !doc.detail || filterCanvasRef.current === activeId) return
+    filterCanvasRef.current = activeId
+    if (doc.detail.origin === 'from_project' && graphEpisodeOptions.length > 0) {
+      // 大项目先展示第一集的工作链，避免首屏同时挂载上百节点和几百条边。
+      setEpisodeFilter(graphEpisodeOptions[0].id)
+      setShowRelations(true)
+    } else {
+      setEpisodeFilter('all')
+      setShowRelations(true)
+    }
+  }, [activeId, doc.detail, graphEpisodeOptions])
 
   /** 从左面板点某个节点：选中它并把视口居中过去 */
   const focusNode = useCallback(
     (nodeId: string) => {
       const n = doc.nodes.find((x) => x.id === nodeId)
       if (!n) return
+      const nodeEpisode = String(
+        n.data.episode_id ??
+          (Array.isArray(n.data.episode_ids) ? n.data.episode_ids[0] : '') ??
+          '',
+      )
+      if (isProjectGraph && nodeEpisode) setEpisodeFilter(nodeEpisode)
+      const category = graphCategory(n)
+      setVisibleCategories((current) => ({ ...current, [category]: true }))
       doc.onNodesChange([
         ...doc.nodes
           .filter((x) => x.selected && x.id !== nodeId)
@@ -306,12 +390,14 @@ function CanvasInner({ projectId }: { projectId: string }) {
       const box = n.measured
       const w = box?.width ?? 320
       const h = box?.height ?? 240
-      void flow.setCenter(n.position.x + w / 2, n.position.y + h / 2, {
-        zoom: Math.max(flow.getZoom(), 0.8),
-        duration: 400,
-      })
+      window.setTimeout(() => {
+        void flow.setCenter(n.position.x + w / 2, n.position.y + h / 2, {
+          zoom: Math.max(flow.getZoom(), 0.8),
+          duration: 400,
+        })
+      }, 50)
     },
-    [doc, flow],
+    [doc, flow, isProjectGraph],
   )
 
   /**
@@ -350,8 +436,35 @@ function CanvasInner({ projectId }: { projectId: string }) {
 
   /* 给同类节点编号：卡片标题「图片节点 1 / 视频节点 2」这么来的 */
   const flowNodes = useMemo(() => {
+    let candidates = doc.nodes
+    if (isProjectGraph && episodeFilter !== 'all') {
+      const belongsToEpisode = (node: RFNode) => {
+        const direct = String(node.data.episode_id ?? '')
+        const episodeIds = Array.isArray(node.data.episode_ids)
+          ? node.data.episode_ids.map(String)
+          : []
+        return direct === episodeFilter || episodeIds.includes(episodeFilter)
+      }
+      const scoped = new Set(
+        doc.nodes
+          .filter((node) => node.type !== 'asset' && belongsToEpisode(node))
+          .map((node) => node.id),
+      )
+      // 资产本身通常不重复写 episode_id，通过它连接到的设定/分镜归入本集。
+      // 这里只补一层 asset，不能沿共享人物/场景继续扩散，否则一位跨集角色会
+      // 把整部剧的节点重新串回来。
+      const assetIds = new Set(
+        doc.nodes.filter((node) => node.type === 'asset').map((node) => node.id),
+      )
+      for (const edge of doc.edges) {
+        if (scoped.has(edge.source) && assetIds.has(edge.target)) scoped.add(edge.target)
+        if (scoped.has(edge.target) && assetIds.has(edge.source)) scoped.add(edge.source)
+      }
+      candidates = doc.nodes.filter((node) => scoped.has(node.id))
+    }
+    candidates = candidates.filter((node) => visibleCategories[graphCategory(node)])
     const counts: Record<string, number> = {}
-    return doc.nodes.map((n) => {
+    return candidates.map((n) => {
       const t = String(n.type ?? 'unknown')
       counts[t] = (counts[t] ?? 0) + 1
       let data: Record<string, unknown> = { ...n.data, node_no: counts[t] }
@@ -368,19 +481,32 @@ function CanvasInner({ projectId }: { projectId: string }) {
       }
       return { ...n, data }
     })
-  }, [doc.nodes])
+  }, [doc.edges, doc.nodes, episodeFilter, isProjectGraph, visibleCategories])
 
   const flowEdges = useMemo(
-    () =>
-      doc.edges.map((e) => ({
+    () => {
+      if (!showRelations) return []
+      const visibleIds = new Set(flowNodes.map((node) => node.id))
+      return doc.edges
+        .filter((edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target))
+        .map((e) => ({
         ...e,
         // ToonFlow 导入的边带着 "text" 这类源平台 handle 名，v12 找不到对应 Handle 就整条不渲染
         sourceHandle: 'out',
         targetHandle: 'in',
         type: 'liblib' as const,
-      })),
-    [doc.edges],
+        }))
+    },
+    [doc.edges, flowNodes, showRelations],
   )
+
+  useEffect(() => {
+    if (!isProjectGraph || flowNodes.length === 0) return
+    const timer = window.setTimeout(() => {
+      void flow.fitView({ nodes: flowNodes, padding: 0.18, maxZoom: 0.9, duration: 320 })
+    }, 80)
+    return () => window.clearTimeout(timer)
+  }, [episodeFilter, flow, flowNodes, isProjectGraph, visibleCategories])
 
   /** 多选时的虚线分组框（flow 坐标） */
   const groupBounds = useMemo(() => {
@@ -476,7 +602,7 @@ function CanvasInner({ projectId }: { projectId: string }) {
   const handleSyncCanvas = useCallback(async (direction: 'to_canvas' | 'to_project') => {
     if (!activeId || syncingCanvas) return
     const bound = doc.nodes.some((node) => Boolean(node.data.episode_id))
-    if (!bound) {
+    if (!bound && direction === 'to_project') {
       setEpisodeMenuMode('bind')
       setEpisodeMenu(true)
       notify('先选择当前画布对应的剧集', 'warn')
@@ -491,7 +617,10 @@ function CanvasInner({ projectId }: { projectId: string }) {
     }
     setSyncingCanvas(true)
     try {
-      const result = await api.post<{ report?: { warnings?: string[] } }>(`/canvases/${activeId}/sync`, { direction })
+      const result = await api.post<{ report?: { warnings?: string[]; episodes?: number; relations?: number } }>(
+        `/canvases/${activeId}/sync`,
+        { direction, ...(direction === 'to_canvas' ? { scope: 'project' } : {}) },
+      )
       await doc.reload()
       await loadList()
       setStaleInfo(null)
@@ -499,14 +628,15 @@ function CanvasInner({ projectId }: { projectId: string }) {
       if (direction === 'to_project') {
         notify(warningCount ? `已回写项目，另有 ${warningCount} 条未覆盖提示` : '剧集、资产和分镜已回写项目')
       } else {
-        notify('剧集、资产和分镜已拉取到画布')
+        notify(`已同步 ${result.report?.episodes ?? 0} 集和 ${result.report?.relations ?? 0} 条关联`)
+        window.setTimeout(() => void flow.fitView({ padding: 0.1, maxZoom: 0.85, duration: 420 }), 120)
       }
     } catch (e) {
       notify(e instanceof ApiError ? e.message : '同步失败', 'bad')
     } finally {
       setSyncingCanvas(false)
     }
-  }, [activeId, doc, loadList, notify, syncingCanvas])
+  }, [activeId, doc, flow, loadList, notify, syncingCanvas])
 
   // 浮层关掉、回到画布时重查一次 —— 用户刚在导演台改完分镜，回来就能看到提示。
   // 切画布时 checkStale 自己会因为 activeId 变化重跑。
@@ -1858,6 +1988,67 @@ function CanvasInner({ projectId }: { projectId: string }) {
           >
             ✕
           </button>
+        </div>
+      )}
+
+      {isProjectGraph && (
+        <div className="absolute left-1/2 top-[54px] z-20 flex max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto rounded-xl border border-white/[0.08] bg-[#171717]/95 p-1.5 shadow-[0_12px_36px_rgba(0,0,0,0.45)] backdrop-blur">
+          <select
+            value={episodeFilter}
+            onChange={(event) => {
+              const value = event.target.value
+              setEpisodeFilter(value)
+              // 全项目会产生数百条 SVG 边，默认收起；单集查看时自动恢复关系线。
+              setShowRelations(value !== 'all')
+            }}
+            className="h-7 min-w-24 shrink-0 rounded-lg border border-white/[0.09] bg-white/[0.06] px-2 text-[11px] text-ink outline-none"
+            title="按剧集筛选"
+          >
+            <option value="all">全部剧集</option>
+            {graphEpisodeOptions.map((episode) => (
+              <option key={episode.id} value={episode.id}>
+                第 {episode.episode_no} 集 · {episode.title}
+              </option>
+            ))}
+          </select>
+          <span className="mx-0.5 h-4 w-px shrink-0 bg-white/[0.09]" />
+          {GRAPH_CATEGORIES.map((category) => {
+            const active = visibleCategories[category.key]
+            return (
+              <button
+                key={category.key}
+                onClick={() =>
+                  setVisibleCategories((current) => ({
+                    ...current,
+                    [category.key]: !current[category.key],
+                  }))
+                }
+                className={`h-7 shrink-0 rounded-lg px-2 text-[11px] transition-colors ${
+                  active
+                    ? 'bg-accent/15 text-accent'
+                    : 'bg-white/[0.035] text-ink-faint hover:bg-white/[0.07] hover:text-ink-dim'
+                }`}
+              >
+                {category.label}
+              </button>
+            )
+          })}
+          <span className="mx-0.5 h-4 w-px shrink-0 bg-white/[0.09]" />
+          <button
+            onClick={() => setShowRelations((value) => !value)}
+            className={`flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] transition-colors ${
+              showRelations
+                ? 'bg-accent/15 text-accent'
+                : 'bg-white/[0.035] text-ink-faint hover:bg-white/[0.07] hover:text-ink-dim'
+            }`}
+            title="关系数据始终保留，这里只控制是否渲染连线"
+          >
+            <Icon name="link" className="h-3 w-3" />
+            连线 {showRelations ? '开' : '关'}
+          </button>
+          <span className="shrink-0 px-1 text-[10px] tabular-nums text-ink-faint">
+            {flowNodes.length}/{doc.nodes.length} 节点 · {flowEdges.length}/{doc.edges.length} 线
+          </span>
         </div>
       )}
 

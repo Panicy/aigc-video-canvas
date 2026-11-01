@@ -1121,6 +1121,227 @@ async def bind_canvas_to_episode(
     return synced, report
 
 
+def _project_episode_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """只把带 episode_id 的文本卡视为剧集节点。
+
+    设定图为了追踪来源也可能携带 episode_id，不能据此冒充剧集。
+    """
+    return [
+        node
+        for node in nodes
+        if node.get("kind") == "text" and (node.get("data") or {}).get("episode_id")
+    ]
+
+
+async def sync_canvas_from_project(
+    session: AsyncSession,
+    user: AppUser,
+    canvas_id: str,
+) -> tuple[Canvas, dict[str, Any]]:
+    """把项目全部剧集、设定、资产和分镜同步为一张可追踪关系图。"""
+    canvas = await get_owned(session, user, canvas_id)
+    project = await project_service.get_project(session, user.id, canvas.project_id)
+    ratio = str((project.locks_json or {}).get("aspect_ratio") or "9:16")
+    if ratio not in cs.VIDEO_RATIOS:
+        ratio = "9:16"
+    episodes = list(
+        await session.scalars(
+            select(ScriptEpisode)
+            .where(ScriptEpisode.project_id == canvas.project_id)
+            .order_by(ScriptEpisode.episode_no)
+            .options(selectinload(ScriptEpisode.scenes).selectinload(ScriptScene.beats))
+        )
+    )
+    if not episodes:
+        raise ValidationError("项目还没有剧集，无法同步到画布")
+
+    segments_by_episode: dict[str, list[Any]] = {}
+    setting_map: dict[str, dict[str, Any]] = {}
+    episode_setting_keys: dict[str, list[str]] = {}
+    all_segments: list[Any] = []
+    for episode in episodes:
+        segments = await storyboard_service.list_segments_by_episode(session, episode.id)
+        segments_by_episode[episode.id] = segments
+        all_segments.extend(segments)
+        keys: list[str] = []
+        for item in collect_settings(episode, list(episode.scenes or []), segments):
+            keys.append(item["key"])
+            current = setting_map.get(item["key"])
+            if current is None:
+                current = copy.deepcopy(item)
+                current["episodes"] = [episode.id]
+                setting_map[item["key"]] = current
+            else:
+                current["segments"] = _dedupe(current["segments"] + item["segments"])
+                current["episodes"].append(episode.id)
+        episode_setting_keys[episode.id] = keys
+
+    assets = list(
+        await session.scalars(
+            select(Asset)
+            .where(Asset.project_id == canvas.project_id, Asset.status == "ready")
+            .order_by(Asset.created_at)
+        )
+    )
+    nodes = (canvas.doc_json or {}).get("nodes") or []
+    edges = (canvas.doc_json or {}).get("edges") or []
+    by_episode = {
+        str((n.get("data") or {}).get("episode_id")): n
+        for n in _project_episode_nodes(nodes)
+    }
+    by_segment = {
+        str((n.get("data") or {}).get("segment_id")): n
+        for n in nodes
+        if (n.get("data") or {}).get("segment_id")
+    }
+    by_setting = {
+        f"{(n.get('data') or {}).get('subject_kind')}:{(n.get('data') or {}).get('subject_key')}": n
+        for n in nodes
+        if (n.get("data") or {}).get("subject_kind") and (n.get("data") or {}).get("subject_key")
+    }
+    by_asset = {
+        str((n.get("data") or {}).get("asset_id")): n
+        for n in nodes
+        if n.get("kind") == "asset" and (n.get("data") or {}).get("asset_id")
+    }
+    ops: list[dict[str, Any]] = []
+    node_ids: dict[str, str] = {}
+
+    def upsert_node(
+        key: str,
+        existing: dict[str, Any] | None,
+        kind: str,
+        data: dict[str, Any],
+        position: dict[str, float],
+    ) -> str:
+        if existing is None:
+            nid = cs._uid()
+            ops.append({"op": "add_node", "id": nid, "kind": kind, "position": position, "data": data})
+        else:
+            nid = str(existing["id"])
+            ops.append({"op": "update_node", "id": nid, "position": position, "data": data})
+        node_ids[key] = nid
+        return nid
+
+    for index, episode in enumerate(episodes):
+        col, row = index % 4, index // 4
+        upsert_node(
+            f"episode:{episode.id}",
+            by_episode.get(episode.id),
+            "text",
+            {**_episode_text_data(episode, list(episode.scenes or [])), "project_sync": True},
+            {"x": -1700 + col * 370, "y": row * 430},
+        )
+    settings = list(setting_map.values())
+    for index, item in enumerate(settings):
+        col, row = index % 4, index // 4
+        upsert_node(
+            f"setting:{item['key']}",
+            by_setting.get(item["key"]),
+            "image",
+            {
+                **item["data"],
+                # 设定节点可能源自某一集，但它不是剧集节点。显式清掉旧数据中
+                # 遗留的 episode_id，避免同步器把图片误认成剧本文本。
+                "episode_id": None,
+                "project_sync": True,
+                "episode_ids": item["episodes"],
+            },
+            {"x": 0 + col * 260, "y": row * 430},
+        )
+    for ep_index, episode in enumerate(episodes):
+        for local_index, segment in enumerate(segments_by_episode[episode.id]):
+            upsert_node(
+                f"segment:{segment.id}",
+                by_segment.get(str(segment.id)),
+                "video",
+                {**_segment_video_data(segment, ratio), "episode_id": episode.id, "project_sync": True},
+                {"x": 1200 + local_index * 360, "y": ep_index * 430},
+            )
+    for index, asset in enumerate(assets):
+        col, row = index % 4, index // 4
+        upsert_node(
+            f"asset:{asset.id}",
+            by_asset.get(str(asset.id)),
+            "asset",
+            {**_asset_node_data(asset), "project_sync": True},
+            {"x": 2100 + col * 250, "y": row * 300},
+        )
+
+    desired_managed = set(node_ids.values())
+    for node in nodes:
+        data = node.get("data") or {}
+        managed = bool(
+            (node.get("kind") == "text" and data.get("episode_id"))
+            or data.get("segment_id")
+            or (data.get("subject_kind") and data.get("source") == "episode")
+            or (node.get("kind") == "asset" and data.get("source") == "project")
+        )
+        if managed and str(node.get("id")) not in desired_managed:
+            ops.append({"op": "delete_node", "id": node["id"]})
+
+    desired_edges: set[tuple[str, str]] = set()
+    for previous, current in zip(episodes, episodes[1:]):
+        desired_edges.add((node_ids[f"episode:{previous.id}"], node_ids[f"episode:{current.id}"]))
+    for episode in episodes:
+        episode_node = node_ids[f"episode:{episode.id}"]
+        segment_nodes = [node_ids[f"segment:{s.id}"] for s in segments_by_episode[episode.id]]
+        if segment_nodes:
+            for segment_node in segment_nodes:
+                desired_edges.add((episode_node, segment_node))
+        else:
+            for key in episode_setting_keys[episode.id]:
+                desired_edges.add((episode_node, node_ids[f"setting:{key}"]))
+    for item in settings:
+        setting_node = node_ids[f"setting:{item['key']}"]
+        for segment_id in item["segments"]:
+            if f"segment:{segment_id}" in node_ids:
+                desired_edges.add((setting_node, node_ids[f"segment:{segment_id}"]))
+        subject_key = str(item["data"]["subject_key"])
+        subject_id = subject_prompt_service.subject_id(item["kind"], subject_key)
+        for asset in assets:
+            # 设定图节点只接受图片引用。人物音色视频等资产仍会保留为
+            # 独立资产卡，不能强连到图片输入口，否则画布类型门禁会拒绝。
+            if asset.kind == "image" and str(asset.target_id or "") == subject_id:
+                desired_edges.add((node_ids[f"asset:{asset.id}"], setting_node))
+    for asset in assets:
+        target = str(asset.target_id or "")
+        if f"segment:{target}" in node_ids:
+            desired_edges.add((node_ids[f"asset:{asset.id}"], node_ids[f"segment:{target}"]))
+        else:
+            for segment in all_segments:
+                if any(str(shot.id) == target for shot in segment.shots or []):
+                    desired_edges.add((node_ids[f"asset:{asset.id}"], node_ids[f"segment:{segment.id}"]))
+
+    managed_ids = desired_managed | {
+        str(n.get("id"))
+        for n in nodes
+        if (n.get("data") or {}).get("project_sync")
+    }
+    existing_edge_pairs = {(str(e.get("source")), str(e.get("target"))): e for e in edges}
+    for pair, edge in existing_edge_pairs.items():
+        if pair[0] in managed_ids and pair[1] in managed_ids and pair not in desired_edges:
+            ops.append({"op": "disconnect", "edge_id": edge.get("id")})
+    for source, target in desired_edges:
+        if (source, target) not in existing_edge_pairs:
+            ops.append({"op": "connect", "source": source, "target": target})
+
+    synced, report = await apply_ops(session, user, canvas.id, ops, note="sync project graph")
+    synced.origin = "from_project"
+    await session.commit()
+    report.update(
+        {
+            "scope": "project",
+            "episodes": len(episodes),
+            "segments": len(all_segments),
+            "settings": len(settings),
+            "assets": len(assets),
+            "relations": len(desired_edges),
+        }
+    )
+    return synced, report
+
+
 async def sync_canvas_from_episode(
     session: AsyncSession,
     user: AppUser,
@@ -1214,13 +1435,18 @@ async def preview_episode_sync(
     用户能看清是哪几段变了，而不是盲点一下不知道会发生什么。
     """
     canvas = await get_owned(session, user, canvas_id)
+    if canvas.origin == "from_project":
+        # 项目图包含多集和全局设定，不能拿单集规划器比较；否则其余剧集与
+        # 全局素材都会被误报成“待删除”。项目图仍可随时手动拉取刷新。
+        return {
+            "stale": False,
+            "applicable": True,
+            "scope": "project",
+            "reason": "项目级画布请用项目同步检查全部剧集",
+        }
     doc = canvas.doc_json or {}
-    episode_id = ""
-    for n in doc.get("nodes") or []:
-        eid = (n.get("data") or {}).get("episode_id")
-        if eid:
-            episode_id = str(eid)
-            break
+    episode_nodes = _project_episode_nodes(doc.get("nodes") or [])
+    episode_id = str((episode_nodes[0].get("data") or {}).get("episode_id") or "") if episode_nodes else ""
     if not episode_id:
         return {
             "stale": False,
@@ -1436,40 +1662,51 @@ async def sync_project_from_canvas(
     """把画布中已绑定的剧集、素材和分镜修改回写项目，再规范化回画布。"""
     canvas = await get_owned(session, user, canvas_id)
     nodes = (canvas.doc_json or {}).get("nodes") or []
-    text_node = next(
-        (n for n in nodes if (n.get("data") or {}).get("episode_id")), None
-    )
-    if text_node is None:
+    text_nodes = _project_episode_nodes(nodes)
+    if not text_nodes:
         raise ValidationError(
             "这张画布没有绑定剧集，不能回写项目",
             hint="先用「按分集铺开」创建剧集画布",
         )
-    episode_id = str((text_node.get("data") or {}).get("episode_id") or "")
-    episode = await script_service.get_episode_detail(session, canvas.project_id, episode_id)
 
     report: dict[str, Any] = {
         "direction": "to_project",
         "episode": False,
+        "episodes": [],
         "settings": [],
         "storyboards": [],
         "assets": [],
         "warnings": [],
     }
 
-    payload = _episode_payload_from_canvas(episode, text_node.get("data") or {})
-    episode = await script_service.upsert_episode(
-        session, user.id, canvas.project_id, payload
-    )
+    episodes: dict[str, ScriptEpisode] = {}
+    for text_node in text_nodes:
+        episode_id = str((text_node.get("data") or {}).get("episode_id") or "")
+        episode = await script_service.get_episode_detail(
+            session, canvas.project_id, episode_id
+        )
+        payload = _episode_payload_from_canvas(episode, text_node.get("data") or {})
+        episode = await script_service.upsert_episode(
+            session, user.id, canvas.project_id, payload
+        )
+        episodes[episode.id] = episode
+        report["episodes"].append(episode.episode_no)
     report["episode"] = True
 
     # 素材提示节点 → 人物/场景/道具设定。
-    cast = [dict(x) for x in (episode.cast_json or []) if isinstance(x, dict)]
-    props = [dict(x) for x in (episode.props_json or []) if isinstance(x, dict)]
-    cast_by_name = {str(x.get("name") or ""): x for x in cast}
-    prop_by_name = {str(x.get("name") or ""): x for x in props}
-    scenes_by_location: dict[str, list[ScriptScene]] = {}
-    for scene in episode.scenes:
-        scenes_by_location.setdefault(str(scene.location or ""), []).append(scene)
+    setting_state: dict[str, dict[str, Any]] = {}
+    for episode_id, episode in episodes.items():
+        cast = [dict(x) for x in (episode.cast_json or []) if isinstance(x, dict)]
+        props = [dict(x) for x in (episode.props_json or []) if isinstance(x, dict)]
+        scenes_by_location: dict[str, list[ScriptScene]] = {}
+        for scene in episode.scenes:
+            scenes_by_location.setdefault(str(scene.location or ""), []).append(scene)
+        setting_state[episode_id] = {
+            "episode": episode,
+            "cast": {str(x.get("name") or ""): x for x in cast},
+            "props": {str(x.get("name") or ""): x for x in props},
+            "scenes": scenes_by_location,
+        }
     for node in nodes:
         data = node.get("data") or {}
         subject_kind = str(data.get("subject_kind") or "")
@@ -1477,26 +1714,32 @@ async def sync_project_from_canvas(
         prompt = str(data.get("prompt") or "").strip()
         if not subject_kind or not subject_key:
             continue
-        if subject_kind == "character":
-            item = cast_by_name.setdefault(subject_key, {"name": subject_key})
-            item["prompt"] = prompt
-        elif subject_kind == "prop":
-            item = prop_by_name.setdefault(subject_key, {"name": subject_key})
-            item["prompt"] = prompt
-        elif subject_kind == "scene" and subject_key in scenes_by_location:
-            # 同一地点跨多场共用一份空间合同，避免下一次拉取时各场提示词分叉。
-            for scene in scenes_by_location[subject_key]:
-                scene.asset_prompt = prompt
-        else:
+        matched = False
+        for state in setting_state.values():
+            if subject_kind == "character" and subject_key in state["cast"]:
+                state["cast"][subject_key]["prompt"] = prompt
+                matched = True
+            elif subject_kind == "prop" and subject_key in state["props"]:
+                state["props"][subject_key]["prompt"] = prompt
+                matched = True
+            elif subject_kind == "scene" and subject_key in state["scenes"]:
+                # 同一地点跨集共用空间合同，避免各集重新拉取时提示词分叉。
+                for scene in state["scenes"][subject_key]:
+                    scene.asset_prompt = prompt
+                matched = True
+        if not matched:
             report["warnings"].append(f"素材节点「{subject_key}」没有匹配到项目设定")
             continue
         report["settings"].append(subject_key)
-    episode.cast_json = list(cast_by_name.values())
-    episode.props_json = list(prop_by_name.values())
+    for state in setting_state.values():
+        state["episode"].cast_json = list(state["cast"].values())
+        state["episode"].props_json = list(state["props"].values())
 
     # 分镜节点 → 段参数与逐镜动作。自由格式 prompt 只保留在画布，不做不可靠反解。
-    segments = await storyboard_service.list_segments_by_episode(session, episode_id)
-    by_segment = {str(seg.id): seg for seg in segments}
+    by_segment: dict[str, Any] = {}
+    for episode_id in episodes:
+        for segment in await storyboard_service.list_segments_by_episode(session, episode_id):
+            by_segment[str(segment.id)] = segment
     for node in nodes:
         data = node.get("data") or {}
         segment_id = str(data.get("segment_id") or "")
@@ -1574,9 +1817,13 @@ async def sync_project_from_canvas(
     await session.commit()
 
     # 回写完成后以项目数据重新规范化节点，避免两边显示继续分叉。
-    synced, pull_report, _created = await sync_canvas_from_episode(
-        session, user, canvas.project_id, episode_id
-    )
+    if canvas.origin == "from_project" or len(text_nodes) > 1:
+        synced, pull_report = await sync_canvas_from_project(session, user, canvas.id)
+    else:
+        only_episode_id = str((text_nodes[0].get("data") or {}).get("episode_id") or "")
+        synced, pull_report, _created = await sync_canvas_from_episode(
+            session, user, canvas.project_id, only_episode_id
+        )
     report["normalized"] = pull_report
     return synced, report
 

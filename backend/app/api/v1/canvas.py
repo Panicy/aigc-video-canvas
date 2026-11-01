@@ -223,6 +223,13 @@ async def canvas_sync(
     if direction != "to_canvas":
         raise ValidationError("direction 只能是 to_canvas / to_project")
 
+    if str(payload.get("scope") or "") == "project":
+        canvas, report = await canvas_service.sync_canvas_from_project(
+            session, user, canvas_id
+        )
+        data = await _with_prices(session, canvas)
+        return {**data, "report": report, "created": False}
+
     canvas = await canvas_service.get_owned(session, user, canvas_id)
     doc = canvas.doc_json or {}
     requested_episode_id = str(payload.get("episode_id") or "").strip()

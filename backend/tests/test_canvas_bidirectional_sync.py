@@ -4,6 +4,7 @@ from app.domain.services.canvas_service import (
     _episode_payload_from_canvas,
     _episode_text_data,
     _prepare_canvas_binding,
+    _project_episode_nodes,
     _shots_from_canvas_prompt,
 )
 
@@ -122,3 +123,17 @@ def test_binding_reuses_template_placeholders_without_mutating_saved_doc() -> No
     assert nodes["image-1"]["data"]["subject_key"] == "林遥"
     assert "episode_id" not in canvas.doc_json["nodes"][0]["data"]
     assert "episode_id" not in nodes["custom"]["data"]
+
+
+def test_project_episode_nodes_ignore_images_with_source_episode_id() -> None:
+    nodes = [
+        {"id": "episode-1", "kind": "text", "data": {"episode_id": "ep-1"}},
+        {
+            "id": "character-1",
+            "kind": "image",
+            "data": {"episode_id": "ep-1", "subject_kind": "character"},
+        },
+        {"id": "note-1", "kind": "text", "data": {"content": "自由备注"}},
+    ]
+
+    assert [node["id"] for node in _project_episode_nodes(nodes)] == ["episode-1"]
