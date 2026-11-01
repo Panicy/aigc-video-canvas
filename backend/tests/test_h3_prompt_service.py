@@ -248,6 +248,33 @@ def test_h3_gate_accepts_video_reference_label() -> None:
     assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
 
 
+def test_voice_reference_is_bound_and_passes_h3_gate() -> None:
+    detail = _valid_ref_fields()["detailed_description"]
+    bound = _bind_storyboard_references(
+        detail,
+        [
+            {
+                "label": "<Audio 1>",
+                "role": "voice",
+                "name": "Lin Yao voice",
+                "subject_name": "Lin Yao",
+            }
+        ],
+    )
+    fields = _valid_ref_fields()
+    fields["subject_definitions"] += (
+        "\n<Audio 1> is Lin Yao's voiceprint and delivery reference."
+    )
+    fields["summary"] += " <Audio 1> supplies Lin Yao's voice."
+    fields["retention_analysis"] += (
+        "\n<Audio 1> (applies to dialogue): attribute_transfer - voiceprint is retained."
+    )
+    fields["detailed_description"] = bound
+
+    assert "assigned speaking character's new source dialogue uses <Audio 1>" in bound
+    assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
+
+
 def test_continuity_contract_uses_previous_exit_as_authoritative_entrance() -> None:
     from types import SimpleNamespace
 

@@ -1,7 +1,7 @@
 /** 场景视频生产：场景内所有 H3 生成段按顺序完整展开。 */
 import { useCallback, useEffect, useState } from 'react'
 import { api, ApiError } from '@/api/client'
-import type { Scene, SceneVideoPlan } from '@/api/types'
+import type { Asset, Scene, SceneVideoPlan } from '@/api/types'
 import SceneSegmentWorkbench from '@/features/director/SceneSegmentWorkbench'
 import SeamPanel from '@/features/director/SeamPanel'
 import type { useGeneration } from '@/features/generation/useGeneration'
@@ -20,6 +20,7 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
   const sceneId = scene.id
   const [open, setOpen] = useState(false)
   const [plan, setPlan] = useState<SceneVideoPlan | null>(null)
+  const [voiceAssets, setVoiceAssets] = useState<Asset[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -27,13 +28,25 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
     setLoading(true)
     setError(null)
     try {
-      setPlan(await api.post<SceneVideoPlan>(`/scenes/${sceneId}/video-plan`))
+      const [nextPlan, voices] = await Promise.all([
+        api.post<SceneVideoPlan>(`/scenes/${sceneId}/video-plan`),
+        api.get<{ items: Asset[] }>(`/projects/${projectId}/assets?kind=audio&limit=200`),
+      ])
+      setPlan(nextPlan)
+      setVoiceAssets(voices.items)
     } catch (loadError) {
       setError(errorText(loadError, '方案加载失败'))
     } finally {
       setLoading(false)
     }
-  }, [sceneId])
+  }, [projectId, sceneId])
+
+  const reloadVoiceAssets = useCallback(async () => {
+    const result = await api.get<{ items: Asset[] }>(
+      `/projects/${projectId}/assets?kind=audio&limit=200`,
+    )
+    setVoiceAssets(result.items)
+  }, [projectId])
 
   useEffect(() => {
     if (open) void load()
@@ -108,7 +121,16 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
             </div>
           </div>
           {plan.segments.map((segment) => (
-            <SceneSegmentWorkbench key={segment.id} projectId={projectId} scene={scene} plan={plan} seg={segment} gen={gen} />
+            <SceneSegmentWorkbench
+              key={segment.id}
+              projectId={projectId}
+              scene={scene}
+              plan={plan}
+              seg={segment}
+              gen={gen}
+              voiceAssets={voiceAssets}
+              onVoiceAssetsChanged={reloadVoiceAssets}
+            />
           ))}
           {plan.segments.length > 1 && (
             <SeamPanel

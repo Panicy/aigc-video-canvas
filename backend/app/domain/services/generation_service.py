@@ -424,12 +424,29 @@ async def _assert_asset_kind(
             select(Asset).where(Asset.id.in_(ids), Asset.project_id == project_id)
         )
     )
-    wrong = [asset.id for asset in rows if asset.kind != expected]
+    def matches(asset: Asset) -> bool:
+        if asset.kind == expected:
+            return True
+        # 兼容修复前已生成的段视频：旧登记逻辑把所有生成物都写成 image，
+        # 但 MIME 与角色仍能证明它是视频。
+        if expected == "video":
+            return asset.mime.startswith("video/") or asset.role == "segment_video"
+        return False
+
+    wrong = [asset.id for asset in rows if not matches(asset)]
     if wrong:
         raise ValidationError(
             f"{field} 只能使用{expected}素材",
             detail={"field": field, "asset_ids": wrong, "expected_kind": expected},
         )
+    if expected == "audio":
+        oversized = [asset.id for asset in rows if asset.bytes > 15 * 1024 * 1024]
+        if oversized:
+            raise ValidationError(
+                "单个角色音色样本不能超过 15 MiB",
+                detail={"field": field, "asset_ids": oversized},
+                hint="裁剪成 5–20 秒的单人清晰对白后重新上传",
+            )
 
 
 async def submit_video(
@@ -447,6 +464,7 @@ async def submit_video(
     last_frame_asset_id: str | None = None,
     reference_asset_ids: list[str] | None = None,
     reference_video_asset_ids: list[str] | None = None,
+    reference_audio_asset_ids: list[str] | None = None,
     mute_audio: bool = False,
     watermark: bool = False,
     provider_name: str | None = None,
@@ -492,7 +510,10 @@ async def submit_video(
 
     ref_ids = [i for i in (reference_asset_ids or []) if i]
     ref_video_ids = [i for i in (reference_video_asset_ids or []) if i]
-    if (first_frame_asset_id or last_frame_asset_id) and (ref_ids or ref_video_ids):
+    ref_audio_ids = [i for i in (reference_audio_asset_ids or []) if i]
+    if (first_frame_asset_id or last_frame_asset_id) and (
+        ref_ids or ref_video_ids or ref_audio_ids
+    ):
         raise ValidationError(
             "首尾帧模式不能与参考素材混用",
             detail={"field": "reference_asset_ids"},
@@ -519,7 +540,7 @@ async def submit_video(
         h3_mode = h3_prompt_service.mode_from_inputs(
             first_frame=first_frame_asset_id,
             last_frame=last_frame_asset_id,
-            reference_ids=[*ref_ids, *ref_video_ids],
+            reference_ids=[*ref_ids, *ref_video_ids, *ref_audio_ids],
         )
         h3_issues = h3_prompt_service.validate_h3_text(prompt, mode=h3_mode, duration=duration)
         h3_failures = [item for item in h3_issues if item["severity"] == "fail"]
@@ -562,6 +583,36 @@ async def submit_video(
         expected="video",
         field="reference_video_asset_ids",
     )
+    if len(ref_audio_ids) > 3:
+        raise ValidationError(
+            f"参考音频最多 3 个，当前 {len(ref_audio_ids)} 个",
+            detail={"field": "reference_audio_asset_ids"},
+            hint="单段出现超过 3 个有台词角色时，请重新拆分生成段",
+        )
+    if ref_audio_ids and not (ref_ids or ref_video_ids):
+        raise ValidationError(
+            "参考音频不能单独使用",
+            detail={"field": "reference_audio_asset_ids"},
+            hint="至少同时绑定一张人物/场景参考图或一个参考视频",
+        )
+    if len(ref_ids) + len(ref_video_ids) + len(ref_audio_ids) > 12:
+        raise ValidationError(
+            "参考图、视频和音频合计最多 12 个",
+            detail={
+                "field": "reference_asset_ids",
+                "count": len(ref_ids) + len(ref_video_ids) + len(ref_audio_ids),
+            },
+        )
+    await _assert_assets(
+        session, project_id, ref_audio_ids, field="reference_audio_asset_ids"
+    )
+    await _assert_asset_kind(
+        session,
+        project_id,
+        ref_audio_ids,
+        expected="audio",
+        field="reference_audio_asset_ids",
+    )
 
     api_key = await provider_service.get_api_key(session, provider)
     if not api_key:
@@ -587,6 +638,7 @@ async def submit_video(
             last_frame_asset_id or "",
             *ref_ids,
             *ref_video_ids,
+            *ref_audio_ids,
         ],
     ) + f":{duration}s"
     if force:
@@ -614,6 +666,7 @@ async def submit_video(
         "first_frame_asset_id": first_frame_asset_id,
         "last_frame_asset_id": last_frame_asset_id,
         "reference_video_asset_ids": ref_video_ids,
+        "reference_audio_asset_ids": ref_audio_ids,
         "mute_audio": mute_audio,
         "watermark": watermark,
         "platform_points_per_second": catalog.VIDEO_POINTS_PER_SECOND.get(resolution),
@@ -632,7 +685,7 @@ async def submit_video(
         target_id=segment_id,
         prompt=prompt,
         params_json=params,
-        ref_asset_ids=[*ref_ids, *ref_video_ids] or None,
+        ref_asset_ids=[*ref_ids, *ref_video_ids, *ref_audio_ids] or None,
         points_estimated=points,
         created_via=created_via,
         # 30s / 4K 的任务也可能跑很久，给足 30 分钟

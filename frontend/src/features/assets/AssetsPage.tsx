@@ -14,6 +14,7 @@ const ROLE_LABEL: Record<AssetRole, string> = {
   keyframe: '分镜图',
   segment_video: '段视频',
   bgm: '配乐',
+  voice: '角色音色',
   other: '其他',
 }
 

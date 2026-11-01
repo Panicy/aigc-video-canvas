@@ -174,6 +174,7 @@ async def compile_h3_prompt(
         last_frame_asset_id=payload.get("last_frame_asset_id"),
         reference_asset_ids=payload.get("reference_asset_ids") or [],
         reference_video_asset_ids=payload.get("reference_video_asset_ids") or [],
+        reference_audio_asset_ids=payload.get("reference_audio_asset_ids") or [],
         model=payload.get("model"),
     )
 

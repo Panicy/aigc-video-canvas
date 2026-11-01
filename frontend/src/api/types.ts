@@ -521,6 +521,7 @@ export type AssetRole =
   | 'keyframe'
   | 'segment_video'
   | 'bgm'
+  | 'voice'
   | 'other'
 
 export type Asset = {

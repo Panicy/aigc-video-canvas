@@ -338,6 +338,7 @@ class TaskRunner:
                 asset_id=asset_id,
                 stored=stored,
                 task_id=task_id,
+                kind=kind,
                 role=role,
                 name=label,
                 target_kind=target_kind,
@@ -584,12 +585,18 @@ async def _build_video_request(
     reference_video_ids = {
         str(value) for value in (params.get("reference_video_asset_ids") or []) if value
     }
+    reference_audio_ids = {
+        str(value) for value in (params.get("reference_audio_asset_ids") or []) if value
+    }
     for rid in task.ref_asset_ids or []:
         data, mime = await _load(rid)
         if data:
             if rid in reference_video_ids:
                 req.ref_videos.append(data)
                 req.ref_video_mimes.append(mime or "video/mp4")
+            elif rid in reference_audio_ids:
+                req.ref_audios.append(data)
+                req.ref_audio_mimes.append(mime or "audio/mpeg")
             else:
                 req.ref_images.append(data)
                 req.ref_mimes.append(mime)

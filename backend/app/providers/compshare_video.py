@@ -34,6 +34,7 @@ MAX_REF_IMAGES = 9
 MAX_REF_VIDEOS = 3
 MAX_REF_AUDIOS = 3
 MAX_REFS_TOTAL = 12
+MAX_REF_AUDIO_BYTES = 15 * 1024 * 1024
 
 # 平台侧积分/秒，只用于给用户报价；实际扣费以我们自己 price_rule 为准
 PLATFORM_POINTS_PER_SECOND = {"480P": 5, "768P": 10, "1080P": 19, "2K": 20, "4K": 22}
@@ -56,6 +57,8 @@ class VideoRequest:
     ref_mimes: list[str] = field(default_factory=list)
     ref_videos: list[bytes] = field(default_factory=list)
     ref_video_mimes: list[str] = field(default_factory=list)
+    ref_audios: list[bytes] = field(default_factory=list)
+    ref_audio_mimes: list[str] = field(default_factory=list)
     mute_audio: bool = False
     watermark: bool = False
 
@@ -94,7 +97,7 @@ def validate(req: VideoRequest) -> None:
         raise ProviderError_("提示词不能为空", code="validation_error")
 
     has_frames = bool(req.first_frame or req.last_frame)
-    has_refs = bool(req.ref_images or req.ref_videos)
+    has_refs = bool(req.ref_images or req.ref_videos or req.ref_audios)
     if has_frames and has_refs:
         raise ProviderError_(
             "首尾帧模式不能与参考素材混用",
@@ -111,9 +114,27 @@ def validate(req: VideoRequest) -> None:
             f"参考视频最多 {MAX_REF_VIDEOS} 个，当前 {len(req.ref_videos)} 个",
             code="validation_error",
         )
-    if len(req.ref_images) + len(req.ref_videos) > MAX_REFS_TOTAL:
+    if len(req.ref_audios) > MAX_REF_AUDIOS:
         raise ProviderError_(
-            f"参考素材合计最多 {MAX_REFS_TOTAL} 个，当前 {len(req.ref_images) + len(req.ref_videos)} 个",
+            f"参考音频最多 {MAX_REF_AUDIOS} 个，当前 {len(req.ref_audios)} 个",
+            code="validation_error",
+        )
+    if req.ref_audios and not (req.ref_images or req.ref_videos):
+        raise ProviderError_(
+            "参考音频不能单独使用",
+            code="validation_error",
+            hint="至少同时绑定一张参考图或一个参考视频",
+        )
+    if any(len(data) > MAX_REF_AUDIO_BYTES for data in req.ref_audios):
+        raise ProviderError_(
+            "单个参考音频不能超过 15 MiB",
+            code="validation_error",
+            hint="裁剪成 5–20 秒的单人清晰对白后重新上传",
+        )
+    if len(req.ref_images) + len(req.ref_videos) + len(req.ref_audios) > MAX_REFS_TOTAL:
+        raise ProviderError_(
+            "参考素材合计最多 "
+            f"{MAX_REFS_TOTAL} 个，当前 {len(req.ref_images) + len(req.ref_videos) + len(req.ref_audios)} 个",
             code="validation_error",
         )
 
@@ -176,6 +197,16 @@ class CompshareVideoProvider:
                     "type": "video_url",
                     "video_url": {"url": _data_url(data, mime)},
                     "role": "reference_video",
+                }
+            )
+        for data, mime in zip(
+            req.ref_audios, req.ref_audio_mimes or ["audio/mpeg"] * len(req.ref_audios)
+        ):
+            content.append(
+                {
+                    "type": "audio_url",
+                    "audio_url": {"url": _data_url(data, mime)},
+                    "role": "reference_audio",
                 }
             )
         return content

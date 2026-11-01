@@ -67,9 +67,9 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 12
+H3_COMPILER_REVISION = 13
 
-_REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video)\s+\d+>")
+_REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video|Audio)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
 
 _BLACKOUT_RE = re.compile(
@@ -246,8 +246,15 @@ def _default_subject_definition(item: dict[str, str]) -> str:
         )
     if role == "continuity_video":
         return (
-            f"{label} is the previous segment video, defining its final motion phase, camera side "
-            "and path, timing, screen direction, and the physical state that enters the new segment."
+            f"{label} is the previous segment's visual-only continuity reference, defining its final "
+            "motion phase, camera side and path, timing, screen direction, and the physical state that "
+            "enters the new segment; current source dialogue and assigned audio references define speech."
+        )
+    if role == "voice":
+        speaker = item.get("paired_subject_label") or "the assigned speaking character"
+        return (
+            f"{label} is {speaker}'s voice reference, defining voiceprint, speaking rate, breath "
+            "pattern, articulation, and emotional delivery for this segment's new dialogue."
         )
     if role == "character":
         return f"{label} is {name}, the featured character identity and styling reference."
@@ -281,7 +288,7 @@ def _render_subject_definitions(value: Any, manifest: list[dict[str, str]]) -> s
     lines: list[str] = []
     for item in manifest:
         label = item["label"]
-        if item.get("role") in {"continuity", "continuity_video"}:
+        if item.get("role") in {"continuity", "continuity_video", "voice"}:
             lines.append(_default_subject_definition(item))
             continue
         definition = definitions.get(label, "").strip()
@@ -318,6 +325,11 @@ def _default_retention_line(item: dict[str, str], shot_count: int) -> str:
             f"{label} (controls the entrance of [Shot 1]): partially_preserved - the final motion "
             "phase, camera side and path, timing, screen direction, and physical entrance state are retained."
         )
+    if item.get("role") == "voice":
+        return (
+            f"{label} (applies to spoken dialogue): attribute_transfer - voiceprint, speaking rate, "
+            "breath pattern, articulation, and emotional delivery are transferred to the new source dialogue."
+        )
     role = item.get("role") or "reference"
     retained = {
         "character": "identity, facial structure, hairstyle, clothing, accessories, and body proportions",
@@ -353,6 +365,17 @@ def _remove_unsupplied_storyboard_claim(summary: str, manifest: list[dict[str, s
     return value
 
 
+def _ensure_voice_summary_labels(summary: str, manifest: list[dict[str, str]]) -> str:
+    value = summary.rstrip()
+    for item in manifest:
+        label = item.get("label") or ""
+        if item.get("role") != "voice" or not label or label in value:
+            continue
+        speaker = item.get("paired_subject_label") or "the assigned speaking character"
+        value += f" {label} supplies {speaker}'s voiceprint and delivery for the new dialogue."
+    return value
+
+
 def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> str:
     """Bind planning and continuity pictures in the Ref2VA style opening."""
     missing_storyboards = [
@@ -370,7 +393,17 @@ def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> 
         for item in manifest
         if item.get("role") == "continuity_video" and item["label"] not in detail
     ]
-    if not missing_storyboards and not missing_continuity and not missing_continuity_videos:
+    missing_voices = [
+        item
+        for item in manifest
+        if item.get("role") == "voice" and item["label"] not in detail
+    ]
+    if (
+        not missing_storyboards
+        and not missing_continuity
+        and not missing_continuity_videos
+        and not missing_voices
+    ):
         return detail
     bindings: list[str] = []
     if missing_continuity:
@@ -384,6 +417,12 @@ def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> 
             "The entrance motion, camera side and path, timing, and screen direction continue from "
             + ", ".join(missing_continuity_videos)
             + "; its final state enters the first shot, while the new segment advances into the next action."
+        )
+    for item in missing_voices:
+        speaker = item.get("paired_subject_label") or "the assigned speaking character"
+        bindings.append(
+            f"{speaker}'s new source dialogue uses {item['label']} for voiceprint, speaking rate, "
+            "breath pattern, articulation, and emotional delivery."
         )
     if missing_storyboards:
         bindings.append(
@@ -570,7 +609,7 @@ def validate_fields(fields: dict[str, Any], *, mode: str, duration: int) -> list
                 {
                     "rule": "H5",
                     "severity": "fail",
-                    "message": "subject_definitions 必须每行以 <Subject/Picture N> is 定义一个实际输入",
+                    "message": "subject_definitions 必须每行以 <Subject/Picture/Video/Audio N> is 定义一个实际输入",
                 }
             )
         if definitions.lstrip().startswith(("{", "[")):
@@ -654,6 +693,7 @@ async def _asset_manifest(
     last_frame_asset_id: str | None,
     reference_asset_ids: list[str],
     reference_video_asset_ids: list[str],
+    reference_audio_asset_ids: list[str],
 ) -> list[dict[str, str]]:
     ids = [
         x
@@ -662,6 +702,7 @@ async def _asset_manifest(
             last_frame_asset_id,
             *reference_asset_ids,
             *reference_video_asset_ids,
+            *reference_audio_asset_ids,
         ]
         if x
     ]
@@ -744,6 +785,36 @@ async def _asset_manifest(
                 "anchor": asset.anchor_code or "",
                 "use": "final motion phase, camera path, timing, screen direction, and entrance continuity",
                 "subject_name": "",
+                "source_description": "",
+                "visual_age": "",
+                "video_safe": "true",
+            }
+        )
+    for number, asset_id in enumerate(reference_audio_asset_ids, 1):
+        asset = by_id.get(asset_id)
+        if asset is None:
+            continue
+        subject_name = subject_names.get(str(asset.target_id or ""), "")
+        paired_subject_label = next(
+            (
+                item.get("label") or ""
+                for item in output
+                if item.get("role") == "character"
+                and item.get("target_id") == str(asset.target_id or "")
+            ),
+            "",
+        )
+        output.append(
+            {
+                "asset_id": asset.id,
+                "target_id": str(asset.target_id or ""),
+                "label": f"<Audio {number}>",
+                "name": subject_name or asset.name or "character voice",
+                "role": "voice",
+                "anchor": asset.anchor_code or "",
+                "use": "voiceprint, speaking rate, breath pattern, articulation, and emotional delivery",
+                "subject_name": subject_name,
+                "paired_subject_label": paired_subject_label,
                 "source_description": "",
                 "visual_age": "",
                 "video_safe": "true",
@@ -849,6 +920,7 @@ async def _compile_h3_prompt(
     last_frame_asset_id: str | None = None,
     reference_asset_ids: list[str] | None = None,
     reference_video_asset_ids: list[str] | None = None,
+    reference_audio_asset_ids: list[str] | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
     from app.domain.services import activity_log, agent_service, project_service
@@ -870,10 +942,28 @@ async def _compile_h3_prompt(
         )
     refs = [value for value in (reference_asset_ids or []) if value]
     video_refs = [value for value in (reference_video_asset_ids or []) if value]
+    audio_refs = [value for value in (reference_audio_asset_ids or []) if value]
+    if len(audio_refs) > 3:
+        raise ValidationError(
+            f"参考音频最多 3 个，当前 {len(audio_refs)} 个",
+            code="h3_reference_audio_limit",
+            hint="单段出现超过 3 个有台词角色时，请重新拆分生成段",
+        )
+    if len(refs) + len(video_refs) + len(audio_refs) > 12:
+        raise ValidationError(
+            "H3 参考图、视频和音频合计最多 12 个",
+            code="h3_reference_total_limit",
+        )
+    if audio_refs and not (refs or video_refs):
+        raise ValidationError(
+            "H3 参考音频不能单独使用",
+            code="h3_reference_audio_requires_visual",
+            hint="至少同时绑定一张人物/场景参考图或一个参考视频",
+        )
     mode = mode_from_inputs(
         first_frame=first_frame_asset_id,
         last_frame=last_frame_asset_id,
-        reference_ids=[*refs, *video_refs],
+        reference_ids=[*refs, *video_refs, *audio_refs],
     )
     if mode == "text":
         # 无图 T2VA 同属三字段，但产品主流程要求用户明确选择素材；保留服务能力。
@@ -920,6 +1010,7 @@ async def _compile_h3_prompt(
         last_frame_asset_id=last_frame_asset_id,
         reference_asset_ids=refs,
         reference_video_asset_ids=video_refs,
+        reference_audio_asset_ids=audio_refs,
     )
     if previous_segment is not None and mode == "refs" and not any(
         item.get("role") in {"continuity", "continuity_video"}
@@ -995,9 +1086,10 @@ async def _compile_h3_prompt(
     }
     detail_word_min = max(220, round(duration / 15 * 350))
     detail_word_max = max(420, round(duration / 15 * 500))
-    # Deterministic continuity/storyboard bindings are added after model output. Reserve room so
-    # those required sentences do not push an otherwise valid response over H5's upper bound.
-    detail_generation_max = max(detail_word_min, detail_word_max - 70)
+    # Deterministic continuity/storyboard/voice bindings are added after model output. Reserve room
+    # so those required sentences do not push an otherwise valid response over H5's upper bound.
+    voice_binding_words = 24 * len([item for item in manifest if item.get("role") == "voice"])
+    detail_generation_max = max(detail_word_min, detail_word_max - 70 - voice_binding_words)
     system = f"""You are executing the installed Manju Lao Li V7.4.26 MiniMax H3 adapter.
 The following excerpt is the runtime authority loaded from
 short-drama-director/references/h3-adapter.md. Apply it to the supplied locked storyboard; this is a
@@ -1017,7 +1109,7 @@ Hard rules:
   action phase without adding plot. Target {detail_word_min}-{detail_generation_max} words for the visual detail.
 - For Ref2VA, subject_definitions MUST be a JSON array of objects shaped
   {{"label":"<Subject 1>","definition":"English prose"}}. Labels may be <Subject N>, <Picture N>,
-  or <Video N>. Return exactly one object for every
+  <Video N>, or <Audio N>. Return exactly one object for every
   supplied label. Define the actual visible identity, appearance, environment, or storyboard purpose.
 - For Ref2VA, summary starts exactly with "[reference generation]", names every supplied reference
   label, and states how those inputs combine into this target video.
@@ -1041,7 +1133,11 @@ Hard rules:
 - A reference whose role is continuity_video is the previous segment video. Use only its ending motion
   phase, camera side and path, timing, screen direction, and final physical state to enter [Shot 1].
   Continue into the new action rather than replaying the previous clip; identity and environment remain
-  controlled by the supplied character and scene references.
+  controlled by the supplied character and scene references. Treat its soundtrack as non-authoritative;
+  current source dialogue, assigned voice references, and overall_soundscape define the output audio.
+- A reference whose role is voice supplies the named character's voiceprint, speaking rate, breath
+  pattern, articulation, and emotional delivery. The spoken content is the exact new source dialogue
+  supplied in the matching shot; align lip movement and performance to that line.
 - Keep fixed doors, windows, stairs, railings, furniture, passages, and light sources in one spatial layout.
   Camera angle changes may change visibility and left-right projection, but must not move or duplicate them.
 - Put physical/environment sounds only in overall_soundscape and music only in non_diegetic_music.
@@ -1119,8 +1215,11 @@ Hard rules:
                 _render_subject_definitions(raw_fields.get("subject_definitions"), manifest)
             )
             fields["summary"] = _normalize_incidental_cjk(
-                _remove_unsupplied_storyboard_claim(
-                    _normalize_ref_summary(raw_fields.get("summary")), manifest
+                _ensure_voice_summary_labels(
+                    _remove_unsupplied_storyboard_claim(
+                        _normalize_ref_summary(raw_fields.get("summary")), manifest
+                    ),
+                    manifest,
                 )
             )
             fields["retention_analysis"] = _normalize_incidental_cjk(
@@ -1205,6 +1304,9 @@ Hard rules:
             "continuity_video_bound": any(
                 item.get("role") == "continuity_video" for item in manifest
             ),
+            "voice_references_bound": len(
+                [item for item in manifest if item.get("role") == "voice"]
+            ),
         },
         "fingerprint": fingerprint,
         "cached": False,
@@ -1245,6 +1347,7 @@ async def compile_h3_prompt(
     last_frame_asset_id: str | None = None,
     reference_asset_ids: list[str] | None = None,
     reference_video_asset_ids: list[str] | None = None,
+    reference_audio_asset_ids: list[str] | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
     """同一生成段只允许一个 H3 编译任务；重复请求排队后直接命中缓存。"""
@@ -1258,6 +1361,7 @@ async def compile_h3_prompt(
             last_frame_asset_id=last_frame_asset_id,
             reference_asset_ids=reference_asset_ids,
             reference_video_asset_ids=reference_video_asset_ids,
+            reference_audio_asset_ids=reference_audio_asset_ids,
             model=model,
         )
 

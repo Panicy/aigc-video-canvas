@@ -6,6 +6,7 @@ import { api, ApiError } from '@/api/client'
 import type { Asset, Scene, SceneVideoPlan, SeamReport } from '@/api/types'
 import { isActive } from '@/features/generation/useGeneration'
 import type { useGeneration } from '@/features/generation/useGeneration'
+import { subjectId } from '@/features/director/subjectImages'
 
 const DURATIONS = Array.from({ length: 12 }, (_, index) => index + 4)
 
@@ -40,6 +41,7 @@ type H3PromptResult = {
     entrance_mismatches_repaired: string[]
     continuity_picture_bound: boolean
     continuity_video_bound: boolean
+    voice_references_bound: number
   }
 }
 
@@ -87,12 +89,16 @@ export default function SceneSegmentWorkbench({
   plan,
   seg,
   gen,
+  voiceAssets,
+  onVoiceAssetsChanged,
 }: {
   projectId: string
   scene: Scene
   plan: SceneVideoPlan
   seg: SceneVideoPlan['segments'][number]
   gen: ReturnType<typeof useGeneration>
+  voiceAssets: Asset[]
+  onVoiceAssetsChanged: () => Promise<void>
 }) {
   const sceneId = scene.id
   const [error, setError] = useState<string | null>(null)
@@ -107,6 +113,7 @@ export default function SceneSegmentWorkbench({
   const [lastFrameAssetId, setLastFrameAssetId] = useState('')
   const [continuityReference, setContinuityReference] = useState<ContinuityReference | null>(null)
   const [referenceVideoAssetId, setReferenceVideoAssetId] = useState('')
+  const [voiceBusy, setVoiceBusy] = useState<Record<string, boolean>>({})
   const [continuityLoading, setContinuityLoading] = useState(false)
   const [h3Prompt, setH3Prompt] = useState<H3PromptResult | null>(null)
   const [h3Compiling, setH3Compiling] = useState(false)
@@ -226,6 +233,116 @@ export default function SceneSegmentWorkbench({
     [segmentSettingAssets],
   )
 
+  const speakingCharacters = useMemo(() => {
+    const speakers = new Set<string>()
+    for (const shot of seg.shots) {
+      if (!shot.dialogue?.trim()) continue
+      const anchor = shot.anchor_character || ''
+      for (const character of plan.subjects.characters) {
+        if (
+          anchor === character.anchor ||
+          anchor === character.name ||
+          anchor.includes(character.name) ||
+          shot.dialogue.startsWith(`${character.name}：`) ||
+          shot.dialogue.startsWith(`${character.name}:`)
+        ) {
+          speakers.add(character.anchor)
+        }
+      }
+    }
+    return plan.subjects.characters.filter((character) => speakers.has(character.anchor))
+  }, [plan.subjects.characters, seg.shots])
+
+  const voiceAssignments = useMemo(() => {
+    const assigned: Record<string, string> = {}
+    for (const character of plan.subjects.characters) {
+      const sid = subjectId('character', character.name)
+      const asset = voiceAssets.find(
+        (item) =>
+          item.role === 'voice' &&
+          (item.target_id === sid || item.anchor_code === character.anchor),
+      )
+      if (asset) assigned[character.anchor] = asset.id
+    }
+    return assigned
+  }, [plan.subjects.characters, voiceAssets])
+
+  const clearCharacterVoiceBindings = async (
+    character: SceneVideoPlan['subjects']['characters'][number],
+    keepAssetId = '',
+  ) => {
+    const sid = subjectId('character', character.name)
+    const bound = voiceAssets.filter(
+      (asset) =>
+        asset.id !== keepAssetId &&
+        asset.role === 'voice' &&
+        (asset.target_id === sid || asset.anchor_code === character.anchor),
+    )
+    for (const asset of bound) {
+      await api.patch(`/assets/${asset.id}/target`, {
+        target_kind: '',
+        target_id: '',
+        role: 'voice',
+        anchor_code: '',
+      })
+    }
+  }
+
+  const bindVoice = async (
+    character: SceneVideoPlan['subjects']['characters'][number],
+    assetId: string,
+  ) => {
+    setVoiceBusy((previous) => ({ ...previous, [character.anchor]: true }))
+    setError(null)
+    try {
+      await clearCharacterVoiceBindings(character, assetId)
+      if (assetId) {
+        await api.patch(`/assets/${assetId}/target`, {
+          target_kind: 'character_voice',
+          target_id: subjectId('character', character.name),
+          role: 'voice',
+          anchor_code: character.anchor,
+        })
+      }
+      await onVoiceAssetsChanged()
+    } catch (bindError) {
+      setError(errorText(bindError, `${character.name}音色绑定失败`))
+    } finally {
+      setVoiceBusy((previous) => ({ ...previous, [character.anchor]: false }))
+    }
+  }
+
+  const uploadVoice = async (
+    character: SceneVideoPlan['subjects']['characters'][number],
+    file: File | undefined,
+  ) => {
+    if (!file) return
+    setVoiceBusy((previous) => ({ ...previous, [character.anchor]: true }))
+    setError(null)
+    try {
+      await clearCharacterVoiceBindings(character)
+      const form = new FormData()
+      form.append('file', file)
+      form.append('role', 'voice')
+      form.append('name', `${character.name}音色 · ${file.name}`)
+      form.append('anchor_code', character.anchor)
+      form.append('target_kind', 'character_voice')
+      form.append('target_id', subjectId('character', character.name))
+      await api.upload<Asset>(`/projects/${projectId}/assets/upload`, form)
+      await onVoiceAssetsChanged()
+    } catch (uploadError) {
+      setError(errorText(uploadError, `${character.name}音色上传失败`))
+    } finally {
+      setVoiceBusy((previous) => ({ ...previous, [character.anchor]: false }))
+    }
+  }
+
+  const referenceAudioAssetIds = useMemo(
+    () =>
+      [...new Set(speakingCharacters.map((character) => voiceAssignments[character.anchor]).filter(Boolean))],
+    [speakingCharacters, voiceAssignments],
+  )
+
   /** 视频参考图：上一段真实尾帧优先，再补故事板和设定图；H3 总计最多 9 张图。 */
   const referenceAssetIds = useMemo(
     () =>
@@ -261,7 +378,7 @@ export default function SceneSegmentWorkbench({
 
   useEffect(() => {
     setH3Prompt(null)
-  }, [seg?.id, feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, referenceVideoAssetId, gen.llmModel])
+  }, [seg?.id, feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, referenceVideoAssetId, referenceAudioAssetIds, gen.llmModel])
 
   useEffect(() => {
     if (!h3Compiling) {
@@ -358,18 +475,29 @@ export default function SceneSegmentWorkbench({
         lastFrameAssetId: lastFrameAssetId || undefined,
         referenceAssetIds: [] as string[],
         referenceVideoAssetIds: [] as string[],
+        referenceAudioAssetIds: [] as string[],
       }
     }
+    const referenceVideoAssetIds = referenceVideoAssetId ? [referenceVideoAssetId] : []
+    const maxReferenceImages = Math.max(
+      0,
+      Math.min(9, 12 - referenceVideoAssetIds.length - referenceAudioAssetIds.length),
+    )
     return {
       firstFrameAssetId: undefined,
       lastFrameAssetId: undefined,
-      referenceAssetIds: referenceAssetIds.slice(0, 9),
-      referenceVideoAssetIds: referenceVideoAssetId ? [referenceVideoAssetId] : [],
+      referenceAssetIds: referenceAssetIds.slice(0, maxReferenceImages),
+      referenceVideoAssetIds,
+      referenceAudioAssetIds,
     }
-  }, [feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, referenceVideoAssetId])
+  }, [feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, referenceVideoAssetId, referenceAudioAssetIds])
 
   const compileH3 = async (): Promise<H3PromptResult | null> => {
     if (!seg || duration === 0 || h3CompilingRef.current) return null
+    if (feedArgs.referenceAudioAssetIds.length > 3) {
+      setError('H3 单段最多绑定 3 个人物音色；请重新拆分这个生成段')
+      return null
+    }
     if (feedMode === 'refs' && seg.segment_no > 1) {
       if (continuityLoading && !referenceVideoAssetId) {
         setError('正在检查上一段尾帧，请稍后再试')
@@ -391,6 +519,7 @@ export default function SceneSegmentWorkbench({
         last_frame_asset_id: feedArgs.lastFrameAssetId,
         reference_asset_ids: feedArgs.referenceAssetIds,
         reference_video_asset_ids: feedArgs.referenceVideoAssetIds,
+        reference_audio_asset_ids: feedArgs.referenceAudioAssetIds,
         model: gen.llmModel,
       })
       setH3Prompt(result)
@@ -419,6 +548,7 @@ export default function SceneSegmentWorkbench({
         lastFrameAssetId: feedArgs.lastFrameAssetId,
         referenceAssetIds: feedArgs.referenceAssetIds,
         referenceVideoAssetIds: feedArgs.referenceVideoAssetIds,
+        referenceAudioAssetIds: feedArgs.referenceAudioAssetIds,
         force,
       },
       `vid-${seg.id}`,
@@ -596,6 +726,65 @@ export default function SceneSegmentWorkbench({
             )}
           </div>
 
+          {speakingCharacters.length > 0 && (
+            <div className="mt-3 min-w-0 overflow-hidden rounded-md border border-border-soft bg-canvas/70 p-2">
+              <div className="mb-1.5 flex items-center gap-2">
+                <span className="text-[10px] font-medium text-ink">人物音色</span>
+                <span className="text-[8px] text-ink-faint">按角色固定，后续有台词的生成段自动复用</span>
+                <span className={`ml-auto text-[8px] ${referenceAudioAssetIds.length === speakingCharacters.length ? 'text-ok' : 'text-warn'}`}>
+                  已绑定 {referenceAudioAssetIds.length}/{speakingCharacters.length}
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {speakingCharacters.map((character) => {
+                  const assignedId = voiceAssignments[character.anchor] || ''
+                  const assignedAsset = voiceAssets.find((asset) => asset.id === assignedId)
+                  return (
+                    <div key={character.anchor} className="min-w-0 rounded border border-border-soft bg-surface/45 p-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="w-14 shrink-0 truncate text-[9px] font-medium text-ink" title={character.name}>{character.name}</span>
+                        <select
+                          className="field-sm min-w-0 flex-1 text-[8px]"
+                          value={assignedId}
+                          disabled={voiceBusy[character.anchor]}
+                          onChange={(event) => void bindVoice(character, event.target.value)}
+                        >
+                          <option value="">未绑定音色</option>
+                          {voiceAssets.map((asset) => (
+                            <option key={asset.id} value={asset.id}>{asset.name}</option>
+                          ))}
+                        </select>
+                        <label className="shrink-0 cursor-pointer rounded border border-border px-1.5 py-1 text-[8px] text-ink-dim hover:text-accent">
+                          {voiceBusy[character.anchor] ? '处理中…' : '上传样本'}
+                          <input
+                            type="file"
+                            accept="audio/mpeg,audio/wav,audio/mp4,.mp3,.wav,.m4a"
+                            className="hidden"
+                            disabled={voiceBusy[character.anchor]}
+                            onChange={(event) => {
+                              void uploadVoice(character, event.target.files?.[0])
+                              event.currentTarget.value = ''
+                            }}
+                          />
+                        </label>
+                      </div>
+                      {assignedAsset?.url ? (
+                        <audio src={assignedAsset.url} controls preload="metadata" className="mt-1 h-7 w-full max-w-full" />
+                      ) : (
+                        <p className="mt-1 text-[8px] text-warn">建议上传 5–20 秒、单人、无配乐和环境噪声的清晰对白。</p>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+              {speakingCharacters.length > 3 && (
+                <p className="mt-1.5 rounded border border-bad/35 bg-bad/5 px-1.5 py-1 text-[8px] text-bad">
+                  本段有 {speakingCharacters.length} 个说话人；H3 最多接收 3 个参考音频，请重新拆分生成段。
+                </p>
+              )}
+            </div>
+          )}
+
           <div className="mt-3 overflow-hidden rounded-md border border-border-soft bg-canvas">
             <div className="border-b border-border-soft px-2 py-1.5">
               <div className="flex items-center gap-2">
@@ -612,7 +801,7 @@ export default function SceneSegmentWorkbench({
             {feedMode === 'refs' ? (
               <div className="space-y-1.5 border-b border-border-soft px-2 py-1.5 text-[9px] leading-relaxed text-ink-faint">
                 <p>
-                  当前绑定 {referenceAssetIds.length} 张参考图。
+                  当前绑定 {feedArgs.referenceAssetIds.length} 张参考图、{feedArgs.referenceAudioAssetIds.length} 个人物音色。
                   {storyboardAssetId ? ' 已包含本段故事板。' : storyboardAssetStale ? ' 旧故事板已过期并停用。' : storyboardAssetUnsafe ? ' 故事板未通过视频安全检查，仅作预演。' : ' 故事板图尚未生成。'}
                 </p>
                 {seg.segment_no > 1 && (
@@ -721,6 +910,7 @@ export default function SceneSegmentWorkbench({
                   running ||
                   h3Compiling ||
                   duration === 0 ||
+                  feedArgs.referenceAudioAssetIds.length > 3 ||
                   (feedMode === 'frames' && !firstFrameAssetId && !lastFrameAssetId) ||
                   (feedMode === 'refs' &&
                     seg.segment_no > 1 &&

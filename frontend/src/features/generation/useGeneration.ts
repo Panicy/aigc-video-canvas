@@ -218,6 +218,8 @@ export function useGeneration(projectId: string) {
         referenceAssetIds?: string[]
         /** H3 参考视频，用于承接上一生成段的末态、运镜和节奏 */
         referenceVideoAssetIds?: string[]
+        /** 角色音色样本；H3 每段最多 3 个 */
+        referenceAudioAssetIds?: string[]
         force?: boolean
         modelName?: string
       },
@@ -237,6 +239,7 @@ export function useGeneration(projectId: string) {
           last_frame_asset_id: opts.lastFrameAssetId || undefined,
           reference_asset_ids: opts.referenceAssetIds ?? [],
           reference_video_asset_ids: opts.referenceVideoAssetIds ?? [],
+          reference_audio_asset_ids: opts.referenceAudioAssetIds ?? [],
           force: opts.force ?? false,
         })
         await refresh()

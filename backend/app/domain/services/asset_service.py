@@ -45,6 +45,8 @@ ROLES = {
     "keyframe",
     "segment_video",
     "bgm",
+    # 角色音色样本：target_kind=character_voice，target_id=稳定角色 subject id
+    "voice",
     # 段缝尾帧截帧（尾帧锚定法）—— 上一段真实末帧，作下一段的画面依据
     "seam",
     "other",
@@ -147,6 +149,7 @@ async def register_generated(
     asset_id: str,
     stored: object_store.StoredFile,
     task_id: str,
+    kind: str,
     role: str,
     name: str,
     target_kind: str | None,
@@ -160,7 +163,7 @@ async def register_generated(
         id=asset_id,
         project_id=project_id,
         owner_id=owner_id,
-        kind="image",
+        kind=kind,
         source="generated",
         role=role,
         name=name[:255],
