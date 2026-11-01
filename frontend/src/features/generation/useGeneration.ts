@@ -221,7 +221,9 @@ export function useGeneration(projectId: string) {
     async (
       opts: {
         prompt: string
-        segmentId: string
+        segmentId?: string
+        targetKind?: string
+        targetId?: string
         resolution: string
         duration: number
         ratio: string
@@ -248,6 +250,8 @@ export function useGeneration(projectId: string) {
           duration: opts.duration,
           ratio: opts.ratio,
           segment_id: opts.segmentId,
+          target_kind: opts.targetKind,
+          target_id: opts.targetId,
           first_frame_asset_id: opts.firstFrameAssetId || undefined,
           last_frame_asset_id: opts.lastFrameAssetId || undefined,
           reference_asset_ids: opts.referenceAssetIds ?? [],

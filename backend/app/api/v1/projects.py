@@ -1178,6 +1178,7 @@ async def build_subject_prompt(
             name=payload.name,
             desc=payload.desc,
             ratio=payload.aspect_ratio,
+            project_id=project_id,
         )
     finally:
         activity_log.project_id_var.reset(activity_token)

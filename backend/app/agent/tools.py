@@ -1309,7 +1309,12 @@ class AgentToolbox:
         k = kind if kind in subject_prompt_service._KIND_LABEL else "character"
         ratio = (aspect_ratio or "").strip() or subject_prompt_service.SUBJECT_ASPECT[k]
         prompt, source, reason = await subject_prompt_service.generate(
-            self.session, kind=k, name=name, desc=desc, ratio=ratio
+            self.session,
+            kind=k,
+            name=name,
+            desc=desc,
+            ratio=ratio,
+            project_id=self.project_id,
         )
         return {
             "kind": k,

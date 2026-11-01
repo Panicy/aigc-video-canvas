@@ -44,6 +44,7 @@ ROLES = {
     "prop",
     "keyframe",
     "segment_video",
+    "voice_audition",
     "bgm",
     # 角色音色样本：target_kind=character_voice，target_id=稳定角色 subject id
     "voice",

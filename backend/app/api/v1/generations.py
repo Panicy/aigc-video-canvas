@@ -137,6 +137,8 @@ async def submit_video(
         ratio=str(payload.get("ratio") or "9:16"),
         duration=int(payload.get("duration") or 5),
         segment_id=payload.get("segment_id"),
+        target_kind=payload.get("target_kind"),
+        target_id=payload.get("target_id"),
         first_frame_asset_id=payload.get("first_frame_asset_id"),
         last_frame_asset_id=payload.get("last_frame_asset_id"),
         reference_asset_ids=payload.get("reference_asset_ids") or [],

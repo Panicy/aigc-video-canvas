@@ -311,8 +311,12 @@ class TaskRunner:
             return
 
         if kind == "video":
-            role = "segment_video"
-            label = f"{model} {params.get('resolution', '')} · {prompt[:32]}"
+            role = "voice_audition" if target_kind == "voice_audition" else "segment_video"
+            label = (
+                f"人物音色样片 · {model} {params.get('resolution', '')}"
+                if target_kind == "voice_audition"
+                else f"{model} {params.get('resolution', '')} · {prompt[:32]}"
+            )
         else:
             role = (
                 "keyframe"

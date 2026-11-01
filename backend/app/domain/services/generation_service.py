@@ -460,6 +460,8 @@ async def submit_video(
     ratio: str = "9:16",
     duration: int = 5,
     segment_id: str | None = None,
+    target_kind: str | None = None,
+    target_id: str | None = None,
     first_frame_asset_id: str | None = None,
     last_frame_asset_id: str | None = None,
     reference_asset_ids: list[str] | None = None,
@@ -552,6 +554,20 @@ async def submit_video(
                 hint="先调用 /segments/{segment_id}/h3-prompt 按当前素材模式重新编译",
             )
 
+    effective_target_kind = "segment" if segment_id else (target_kind or None)
+    effective_target_id = segment_id or target_id or None
+    if not segment_id and effective_target_kind:
+        if effective_target_kind != "voice_audition":
+            raise ValidationError(
+                "不支持的视频目标类型",
+                detail={"field": "target_kind", "value": effective_target_kind},
+            )
+        if not effective_target_id:
+            raise ValidationError(
+                "音色样片缺少角色标识",
+                detail={"field": "target_id"},
+            )
+
     await _assert_assets(
         session, project_id, [first_frame_asset_id or "", last_frame_asset_id or ""], field="frame"
     )
@@ -626,8 +642,8 @@ async def submit_video(
 
     key = _idempotency_key(
         project_id=project_id,
-        target_kind="segment" if segment_id else None,
-        target_id=segment_id,
+        target_kind=effective_target_kind,
+        target_id=effective_target_id,
         provider=provider,
         model=model_name,
         tier=resolution,
@@ -681,8 +697,8 @@ async def submit_video(
         provider=provider,
         model=model_name,
         status="queued",
-        target_kind="segment" if segment_id else None,
-        target_id=segment_id,
+        target_kind=effective_target_kind,
+        target_id=effective_target_id,
         prompt=prompt,
         params_json=params,
         ref_asset_ids=[*ref_ids, *ref_video_ids, *ref_audio_ids] or None,

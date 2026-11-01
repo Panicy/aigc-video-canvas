@@ -17,7 +17,11 @@ import re
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
 from app.config import settings
+from app.domain.models.script import ScriptEpisode, ScriptScene
 from app.logging import get_logger
 
 log = get_logger(__name__)
@@ -26,7 +30,7 @@ log = get_logger(__name__)
 # 模板全文喂进去要 80 秒上下，重出图时不该再等一遍
 _CACHE: dict[str, tuple[str, str]] = {}
 _CACHE_MAX = 300
-SUBJECT_PROMPT_REVISION = 2
+SUBJECT_PROMPT_REVISION = 3
 
 SKILL_NAME = "sd-asset-engine"
 
@@ -56,13 +60,91 @@ SUBJECT_ASPECT = {"character": "16:9", "scene": "16:9", "prop": "1:1"}
 # 约束真实反打的左右投影，也没有把平面图设为同一空间的权威拓扑。场景出图在这里
 # 收敛成一张 2×2 设定板，并要求先写唯一布局表、再由布局推导四个视角。
 _SCENE_SPATIAL_CONTRACT = """场景设定板只生成一张横向 16:9 的 2×2 四宫格图片，四格等大、边界清楚。
-先根据已知描述建立一份唯一空间布局表：采用局部坐标，平面图下方是主机位所在的前侧，上方是主机位看向的后侧，左、右是这张固定平面的左、右；逐项固定门窗、楼梯、栏杆、主要家具、固定标志物、通道和实际光源的数量、相对位置、占地、朝向与相邻关系。未知的普通位置只做最小设计补全，不新增门窗或影响剧情的设施。
+先读取“剧情空间硬约束”和原文动作依据，再建立一份唯一空间布局表。剧情动作所依赖的高度差、平台、楼梯、台阶、栏杆、落地区、追逐通道、出入口和遮挡位都属于必须落图的永久空间结构，不能为了画面整洁删掉，也不能只写在提示词里却不进入俯视平面图。采用局部坐标，平面图下方是主机位所在的前侧，上方是主机位看向的后侧，左、右是这张固定平面的左、右；逐项固定门窗、楼梯、栏杆、主要家具、固定标志物、通道和实际光源的数量、相对位置、占地、朝向与相邻关系。未知的普通位置只做最小设计补全，不新增没有剧情依据的关键设施。
 左上为主视角平视全景：相机在前侧看向后侧，说明可见位置和遮挡。
 右上为同一空间的真实反向平视全景：相机移到后侧看向前侧；平面左侧物体投影到画面右侧，平面右侧物体投影到画面左侧，前后距离反转。只改变摄影机，不水平翻转主视角，不移动或复制门窗、家具、通道和光源；在反打机位身后的物体允许不可见。
 左下为 45°斜俯视全景：沿用主视角朝向，提高机位交代同一布局；可示意性移除遮挡视线的前侧墙体，但实际墙体、开口和陈设保持不变。
 右下为同一空间的正交俯视平面布局图：使用相同轮廓、开口、物体真实占地和朝向，是前三格的正交投影，不是第四个独立设计，不补画前三格没有依据的陈设。
 四格共享同一空间拓扑、建筑结构、材质、昼夜、天气、灯具状态与实际光源。可见数量服从遮挡，实际数量始终相同；光影随相机合理变化。外景沿用同一地块和道路的相对布局，不围成虚构室内空间。
 无人环境空镜，不添加人物、人影、动物、文字标签、水印、尺寸数字或额外分格。整张板只用于空间与材质参考，不画成视频首帧。"""
+
+_SPATIAL_ACTION_RE = re.compile(
+    r"坠|落下|跌落|掉下|摔下|跳下|跃下|平台|高台|台阶|楼梯|二层|楼上|楼下|上层|下层|"
+    r"栏杆|边缘|翻越|攀爬|追|逃|冲|跑|穿过|通道|走廊|门|窗|出口|入口|转角|躲|撞|井|坑|洞"
+)
+
+
+def _derive_scene_requirements(text: str) -> list[str]:
+    """把正文动作翻译为场景资产必须具备的空间结构。"""
+    requirements: list[str] = []
+
+    def add(value: str) -> None:
+        if value not in requirements:
+            requirements.append(value)
+
+    if re.search(r"坠|坠落|下坠|落下|跌落|掉下|摔下|跳下|跃下", text):
+        add(
+            "垂直动作成立：必须同时存在可辨认的上层平台或台阶边缘、固定栏杆或危险边、连接上下层的楼梯/通道，以及下层净空落地区；主视角、反打、斜俯视和俯视平面图都要对应同一组结构。"
+        )
+    if re.search(r"平台|高台|台阶|楼梯|二层|楼上|楼下|上层|下层", text):
+        add("上下层关系成立：明确层级、高差、上下通行路径和平台边界，不能画成单层平地。")
+    if re.search(r"栏杆|边缘|翻越|攀爬", text):
+        add("边界动作成立：栏杆、扶手、可攀附边缘的位置和开口固定，并在平面图中可追溯。")
+    if re.search(r"追|逃|冲|跑|穿过|通道|走廊|出口|入口|转角", text):
+        add("移动调度成立：保留连续、无死路的追逐/逃生路线，入口、出口、转角与主要通道不得被货架或家具封死。")
+    if re.search(r"躲|藏|遮挡", text):
+        add("遮挡调度成立：提供位置固定、尺度合理的掩体或遮挡位，不临时移动主要陈设。")
+    return requirements
+
+
+async def _scene_description_from_script(
+    session: Any,
+    *,
+    project_id: str,
+    location: str,
+    base_desc: str,
+) -> str:
+    """聚合同名场景的正文动作，避免资产图只画装修、无法承载剧情。"""
+    rows = await session.execute(
+        select(ScriptEpisode.episode_no, ScriptScene)
+        .join(ScriptScene, ScriptScene.episode_id == ScriptEpisode.id)
+        .where(ScriptEpisode.project_id == project_id, ScriptScene.location == location)
+        .order_by(ScriptEpisode.episode_no, ScriptScene.scene_no)
+        .options(selectinload(ScriptScene.beats))
+    )
+    scenes = list(rows.all())
+    if not scenes:
+        return base_desc
+
+    evidence: list[str] = []
+    all_spatial_actions: list[str] = []
+    context: list[str] = []
+    for episode_no, scene in scenes:
+        for item in (scene.int_ext, scene.time_of_day, scene.dramatic_goal, scene.power_geometry):
+            value = (item or "").strip()
+            if value and value not in context:
+                context.append(value)
+        for beat in scene.beats:
+            line = " ".join(
+                value.strip()
+                for value in (beat.action or "", beat.stage_note or "")
+                if value and value.strip()
+            )
+            if not line or not _SPATIAL_ACTION_RE.search(line):
+                continue
+            all_spatial_actions.append(line)
+            marked = f"第{episode_no}集：{line[:180]}"
+            if marked not in evidence and len(evidence) < 16:
+                evidence.append(marked)
+
+    corpus = "\n".join([*context, *all_spatial_actions])
+    requirements = _derive_scene_requirements(corpus)
+    parts = [base_desc.strip(), f"场景用途与氛围：{'；'.join(context[:8])}" if context else ""]
+    if requirements:
+        parts.append("剧情空间硬约束（必须进入建筑结构和俯视平面图）：" + "".join(requirements))
+    if evidence:
+        parts.append("原文动作依据（只提取空间条件，不在空镜里画人物）：" + "；".join(evidence))
+    return "\n".join(part for part in parts if part)[:6000]
 
 
 def subject_id(kind: str, name: str) -> str:
@@ -188,6 +270,7 @@ async def generate(
     name: str,
     desc: str = "",
     ratio: str = "16:9",
+    project_id: str | None = None,
 ) -> tuple[str, str, str]:
     """返回 (提示词, 来源, 兜底原因)。
 
@@ -200,6 +283,14 @@ async def generate(
     name = (name or "").strip()
     if not name:
         return "", "builtin", "名字为空"
+
+    if kind == "scene" and project_id:
+        desc = await _scene_description_from_script(
+            session,
+            project_id=project_id,
+            location=name,
+            base_desc=desc,
+        )
 
     key = f"r{SUBJECT_PROMPT_REVISION}|{kind}|{name}|{desc.strip()}|{ratio}"
     hit = _CACHE.get(key)
@@ -215,6 +306,7 @@ async def generate(
         f"# 模板原文\n{brief}\n\n"
         "# 执行要求\n"
         "1. 严格照模板的结构与版式写，不要另立风格标准；场景必须先确定唯一布局，再由同一布局推导四格；\n"
+        "1.1 场景的“剧情空间硬约束”优先级高于装饰美观；动作依赖的高差、平台、楼梯、栏杆、落地区和通道必须真实进入四个视图及平面图；\n"
         "2. 模板里所有 `〔…〕` 占位符都要替换成这个的具体值；缺的信息按模板的取值规则合理推断；\n"
         "3. 模板里的 【xx】 小节标题、「必填」「二选一」「模式A / 模式B」「（模式A专用）」"
         "这类写给填表人看的指引，一律不要出现在结果里；结果必须是一段**连贯的提示词正文**，"

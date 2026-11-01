@@ -13,6 +13,7 @@ const ROLE_LABEL: Record<AssetRole, string> = {
   prop: '道具',
   keyframe: '分镜图',
   segment_video: '段视频',
+  voice_audition: '音色样片',
   bgm: '配乐',
   voice: '角色音色',
   other: '其他',

@@ -1,4 +1,8 @@
-from app.domain.services.subject_prompt_service import build_brief, fallback_prompt
+from app.domain.services.subject_prompt_service import (
+    _derive_scene_requirements,
+    build_brief,
+    fallback_prompt,
+)
 
 
 def test_scene_prompt_uses_one_authoritative_spatial_layout() -> None:
@@ -17,3 +21,16 @@ def test_scene_runtime_brief_contains_reverse_projection_rules() -> None:
     assert "平面左侧物体投影到画面右侧" in brief
     assert "不移动或复制门窗" in brief
     assert "前三格的正交投影" in brief
+
+
+def test_scene_requirements_turn_fall_action_into_permanent_geometry() -> None:
+    requirements = _derive_scene_requirements(
+        "林遥从二层平台边缘下坠，后背撞上台阶，阿青从栏杆后探出。"
+    )
+    text = "".join(requirements)
+
+    assert "上层平台" in text
+    assert "下层净空落地区" in text
+    assert "楼梯/通道" in text
+    assert "不能画成单层平地" in text
+    assert "栏杆" in text

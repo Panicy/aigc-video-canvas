@@ -520,6 +520,7 @@ export type AssetRole =
   | 'prop'
   | 'keyframe'
   | 'segment_video'
+  | 'voice_audition'
   | 'bgm'
   | 'voice'
   | 'other'
