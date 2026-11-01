@@ -400,16 +400,29 @@ def _retry_prompt(
     aim_hi = min(hi, max(aim_lo, round(target_duration_s * 1.05)))
     min_beats = max(8, round(aim_lo / 4.5))
     max_beats = max(min_beats + 4, round(aim_hi / 3))
-    min_output_chars, max_output_chars = _output_char_bounds(target_duration_s)
+    base_min_chars, base_max_chars = _output_char_bounds(target_duration_s)
+    if est > 0:
+        ideal_chars = round(len(previous_text) * target_duration_s / est)
+        min_output_chars = min(
+            base_max_chars - 120,
+            max(500, round(ideal_chars * 0.85)),
+        )
+        max_output_chars = min(
+            base_max_chars,
+            max(min_output_chars + 120, round(ideal_chars * 1.15)),
+        )
+    else:
+        min_output_chars, max_output_chars = base_min_chars, base_max_chars
+    revising_short = est < lo
     revision_head = (
-        f"把下面这版正文剪辑为 {aim_lo}~{aim_hi} 秒的完整单集，"
+        f"把下面这版正文{'扩写' if revising_short else '剪辑'}为 {aim_lo}~{aim_hi} 秒的完整单集，"
         f"平台最终验收范围是 {lo}~{hi} 秒，不得贴着下限写。"
         f"成稿限 2~3 场、{min_beats}~{max_beats} 个总节拍、台词约 {target_chars} 字。"
-        f"整份输出控制在 {min_output_chars}~{max_output_chars} 个字符，超过就继续删。"
+        f"整份输出控制在 {min_output_chars}~{max_output_chars} 个字符。"
         "每个节拍只保留一个动作或一句台词；动作句不超过 30 字。"
-        "保留开场、核心因果、人物关系、关键证据和结尾钩子，合并重复问答与重复反应。"
+        "保留开场、核心因果、人物关系、关键证据和结尾钩子。"
         "只输出修订后的完整剧本，不要解释、总结或审核报告。\n\n"
-        "【待剪辑正文】\n"
+        "【待修订正文】\n"
         + previous_text
         + "\n\n【实测结果】\n"
     )
@@ -426,8 +439,10 @@ def _retry_prompt(
         )
     return (
         revision_head
-        + f"上一版预估 {est} 秒、台词 {dialogue_chars} 字，低于 {lo}~{hi} 秒范围。"
-        "补充能推进因果的对话与反应，不要机械拉长原句。"
+        + f"上一版预估 {est} 秒、{previous_beats} 个节拍、台词 {dialogue_chars} 字，"
+        f"低于 {lo}~{hi} 秒范围。不得删除或缩短已有有效节拍；"
+        f"至少新增 {max(2, (aim_lo - est + 2) // 3)} 个能推进因果的动作、对话或反应节拍，"
+        "补足开场压力、冲突升级与结尾钩子，不要机械拉长原句。"
     )
 
 
@@ -439,8 +454,8 @@ def _output_char_bounds(target_duration_s: int) -> tuple[int, int]:
     但明确封住继续发散的空间。
     """
     return (
-        max(300, int(target_duration_s * 6.5)),
-        max(480, int(target_duration_s * 11)),
+        max(360, int(target_duration_s * 8)),
+        max(600, int(target_duration_s * 14)),
     )
 
 
@@ -454,12 +469,18 @@ def _revision_max_tokens(target_duration_s: int) -> int:
     return max(1200, min(4800, int(target_duration_s * 24)))
 
 
-def _revision_system_prompt() -> str:
-    """压缩轮只做剪辑，不重复投喂整份技能原文。"""
+def _revision_system_prompt(*, expand: bool = False) -> str:
+    """修订轮只做定向剪辑或扩写，不重复投喂整份技能原文。"""
+    if expand:
+        return (
+            "你是短剧剧本扩写师。严格保留输入剧本全部有效事件与台词，不得删减或缩写。"
+            "只新增能推进因果、冲突或人物反应的节拍来补足指定时长，保持原有专业剧本格式。"
+            "只输出完整剧本正文；不要输出思考过程、说明、代码块或验收报告。"
+        )
     return (
-        "你是短剧剧本剪辑师。严格保留输入剧本的故事事件与人物，不新增支线。"
-        "按输入要求压缩或补足时长，保持原有专业剧本格式。"
-        "只输出剧本正文；不要输出思考过程、说明、代码块或验收报告。"
+        "你是短剧剧本剪辑师。严格保留输入剧本的核心事件与人物，不新增支线。"
+        "删除重复问答、重复动作和无效解释来压缩到指定时长，保持原有专业剧本格式。"
+        "只输出完整剧本正文；不要输出思考过程、说明、代码块或验收报告。"
     )
 
 
@@ -548,11 +569,16 @@ async def write_episode(
     # 首轮负责创作，后两轮只做轻量时长剪辑。Spark 关闭深度思考后
     # 修订轮通常十几秒，第三轮只在前两版仍未过门禁时发生。
     version_limit = max(1, min(int(max_versions), 3))
+    previous_est = 0
     for attempt in range(version_limit):
         chunks: list[str] = []
         attempt_started_at = time.monotonic()
         try:
-            active_system_prompt = system_prompt if attempt == 0 else _revision_system_prompt()
+            active_system_prompt = (
+                system_prompt
+                if attempt == 0
+                else _revision_system_prompt(expand=previous_est < lo)
+            )
             async for event in client.stream(
                 [{"role": "system", "content": active_system_prompt}, {"role": "user", "content": prompt}],
                 temperature=0.45 if attempt == 0 else 0.2,
@@ -571,6 +597,7 @@ async def write_episode(
             last_text = text
             report = evaluate_script(text, target_duration_s)
             est = int(report["est_seconds"])
+            previous_est = est
             score = abs(est - target_duration_s) if est else 10**9
             if best_score is None or score < best_score:
                 best_score = score

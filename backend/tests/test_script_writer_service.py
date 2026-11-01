@@ -55,13 +55,14 @@ async def test_write_episode_streams_and_revises_the_previous_draft() -> None:
     assert client.calls[1]["max_tokens"] < client.calls[0]["max_tokens"]
     assert client.calls[1]["temperature"] == 0.2
     retry_prompt = client.calls[1]["messages"][-1]["content"]
-    assert "待剪辑正文" in retry_prompt
+    assert "待修订正文" in retry_prompt
     assert "2~3 场" in retry_prompt
     assert "90~94 秒" in retry_prompt
     assert "整份输出控制在" in retry_prompt
     assert "不得贴着下限" in retry_prompt
     assert _script(30) in retry_prompt
-    assert client.calls[1]["messages"][0]["content"] == writer._revision_system_prompt()
+    assert client.calls[1]["messages"][0]["content"] == writer._revision_system_prompt(expand=True)
+    assert "不得删除或缩短" in retry_prompt
     assert "项目故事约束" not in client.calls[0]["messages"][-1]["content"]
 
 
