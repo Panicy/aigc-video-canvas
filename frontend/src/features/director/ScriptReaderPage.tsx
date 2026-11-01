@@ -872,14 +872,6 @@ export default function ScriptReaderPage({
     setActiveNo(no)
   }
 
-  /** 只有大纲、还没正文的集：滚到页面末尾的「待写大纲」里对应那条 */
-  const jumpToOutline = (no: number) => {
-    document
-      .getElementById(`outline-${no}`)
-      ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    setActiveNo(no)
-  }
-
   const planned = project?.episode_count ?? 0
   /** 只有大纲的集（有标题和钩子，还没场/节拍） */
   const outlineEps = episodes.filter((e) => e.status === 'outline')
@@ -1268,16 +1260,14 @@ export default function ScriptReaderPage({
             return (
               <button
                 key={e.id}
-                onClick={() => (hasBody ? jumpTo(e.episode_no) : jumpToOutline(e.episode_no))}
-                className={`mb-1 w-full rounded-lg px-3 py-2 text-left transition-colors ${
-                  generating
-                    ? 'bg-accent/10 text-ink ring-1 ring-inset ring-accent/45'
-                    : on
+                onClick={() => jumpTo(e.episode_no)}
+                className={`mb-1 w-full rounded-lg border-l-2 px-3 py-2 text-left transition-colors ${
+                  on
                     ? 'bg-white/[0.1] text-ink'
                     : hasBody
                       ? 'text-ink-dim hover:bg-white/[0.05] hover:text-ink'
                       : 'text-ink-faint hover:bg-white/[0.05] hover:text-ink-dim'
-                }`}
+                } ${generating ? 'border-accent' : 'border-transparent'}`}
                 title={generating ? `正在生成第 ${e.episode_no} 集正文` : hasBody ? '有正文' : '只有大纲，还没写正文'}
               >
                 <div className="flex items-baseline gap-1.5">
@@ -1544,14 +1534,6 @@ export default function ScriptReaderPage({
                     {missingCount > 6 ? '…' : ''} 集
                   </span>
                 )}
-                {writingNow && (
-                  <span className="flex items-center gap-1.5 text-[11px] text-accent">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                    {currentWritingEpisode
-                      ? `第 ${currentWritingEpisode} 集生成中${queueTotal ? ` · 队列 ${queueIndex}/${queueTotal}` : '…'}`
-                      : '正在准备下一集…'}
-                  </span>
-                )}
                 {missingCount > 0 && (
                   <button
                     className="btn-ghost ml-auto"
@@ -1644,40 +1626,24 @@ export default function ScriptReaderPage({
 
             {/* 正文还没写完：继续写；写完了：进入下一步（资产 + 分镜） */}
             {missingCount > 0 ? (
-              <div className="mb-6 flex flex-wrap items-center gap-3 rounded-xl border border-accent/40 bg-accent/10 px-4 py-3">
+              writingNow ? null : <div className="mb-6 flex flex-wrap items-center gap-3 rounded-xl border border-accent/40 bg-accent/10 px-4 py-3">
                 <div className="text-[12.5px] leading-relaxed">
-                  {writingNow ? (
-                    <>
-                      <span className="flex items-center gap-1.5 font-medium text-accent">
-                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
-                        后台正在写
-                      </span>
-                      <span className="mt-0.5 block text-ink-dim">
-                        已写 {writtenCount} / {plannedCount} 集，写完自动出现，不用刷新
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="font-medium text-accent">
-                        {writtenCount > 0 ? '正文还没写全' : '还没开始写'}
-                      </span>
-                      <span className="ml-1.5 text-ink-dim">
-                        还差 {missingCount} 集
-                        {missingList.length > 0 &&
-                          `（第 ${missingList.slice(0, 6).join('、')}${missingCount > 6 ? '…' : ''} 集）`}
-                      </span>
-                    </>
-                  )}
+                  <span className="font-medium text-accent">
+                    {writtenCount > 0 ? '正文还没写全' : '还没开始写'}
+                  </span>
+                  <span className="ml-1.5 text-ink-dim">
+                    还差 {missingCount} 集
+                    {missingList.length > 0 &&
+                      `（第 ${missingList.slice(0, 6).join('、')}${missingCount > 6 ? '…' : ''} 集）`}
+                  </span>
                 </div>
-                {!writingNow && (
-                  <button
-                    className="btn-primary ml-auto"
-                    disabled={continuing}
-                    onClick={() => void continueWriting()}
-                  >
-                    {continuing ? '已提交…' : `继续写（${missingCount} 集）`}
-                  </button>
-                )}
+                <button
+                  className="btn-primary ml-auto"
+                  disabled={continuing}
+                  onClick={() => void continueWriting()}
+                >
+                  {continuing ? '已提交…' : `继续写（${missingCount} 集）`}
+                </button>
               </div>
             ) : revisionNos.length > 0 ? (
               <div className="mb-6 flex flex-wrap items-center gap-3 rounded-xl border border-warn/40 bg-warn/[0.08] px-4 py-3">
@@ -1737,8 +1703,10 @@ export default function ScriptReaderPage({
             <div className="space-y-10">
               {readSeq.map(({ episode: e, missing }) => {
                 const d = details[e.id]
-                // 缺正文的集：占位说明，不让剧情凭空断一截
+                // 缺正文的集只留一张紧凑占位卡。目录、正文区、底部进度各司其职，
+                // 不再重复渲染大标题 + 告警框 + 整批待写清单。
                 if (missing) {
+                  const generating = writingNow && currentWritingEpisode === e.episode_no
                   return (
                     <section
                       key={e.id}
@@ -1746,33 +1714,25 @@ export default function ScriptReaderPage({
                         if (node) epRefs.current.set(e.episode_no, node)
                         else epRefs.current.delete(e.episode_no)
                       }}
-                      className="scroll-mt-4"
+                      className="scroll-mt-4 rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3"
                     >
-                      <header className="mb-4 border-b border-warn/25 pb-3">
-                        <div className="mb-1.5 flex flex-wrap items-center gap-2">
-                          <span className="text-[20px] font-semibold tracking-tight text-ink-dim">
-                            第 {e.episode_no} 集
-                          </span>
-                          <span className="text-[15px] text-ink-faint">{e.title || '未命名'}</span>
-                          <span className="tag text-warn">正文待写</span>
-                          {!writingNow && (
-                            <button
-                              className="btn-ghost ml-auto"
-                              onClick={() => void continueWriting()}
-                              title="补写所有缺正文的集"
-                            >
-                              补写这一集
-                            </button>
-                          )}
-                        </div>
-                        {e.logline && (
-                          <p className="text-[12.5px] leading-relaxed text-ink-faint">{e.logline}</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-[11px] text-ink-faint">
+                          {String(e.episode_no).padStart(2, '0')}
+                        </span>
+                        <span className="text-[13px] text-ink-dim">{e.title || '未命名'}</span>
+                        <span className={`tag ${generating ? 'text-accent' : 'text-warn'}`}>
+                          {generating ? '生成中…' : '待写正文'}
+                        </span>
+                        {!writingNow && (
+                          <button className="btn-ghost ml-auto" onClick={() => void continueWriting()}>
+                            补写
+                          </button>
                         )}
-                      </header>
-                      <div className="rounded-xl border border-dashed border-warn/35 bg-warn/[0.05] px-4 py-5 text-[12px] leading-relaxed text-warn">
-                        这一集还只有大纲，正文没写出来。
-                        {writingNow ? '后台正在补写，写完自动出现。' : '点「补写这一集」继续。'}
                       </div>
+                      {e.logline && (
+                        <p className="mt-1.5 pl-8 text-[11.5px] leading-relaxed text-ink-faint">{e.logline}</p>
+                      )}
                     </section>
                   )
                 }
@@ -1837,52 +1797,6 @@ export default function ScriptReaderPage({
                 )
               })}
             </div>
-
-            {/* 还没写正文的集：大纲先摆出来，用户能看到后面往哪走 */}
-            {outlineEps.length > 0 && (
-              <section className="mt-10 rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="section-title">待写大纲</h2>
-                  <span className="tag">{outlineEps.length} 集</span>
-                  <span className="text-[11px] text-ink-faint">还没写正文，只有钩子</span>
-                  <button
-                    className="btn-danger-ghost ml-auto"
-                    disabled={stageBusy === 'outline' || writingNow}
-                    onClick={() => void clearOutline()}
-                    title="只删这些还没写正文的大纲，已写好的正文一集不动"
-                  >
-                    清空大纲
-                  </button>
-                  <button
-                    className="btn-ghost"
-                    disabled={stageBusy === 'outline' || writingNow}
-                    onClick={() => void regenOutline()}
-                    title="按当前选题整批重出一版，不会和旧大纲叠在一起"
-                  >
-                    {stageBusy === 'outline' ? '提交中…' : '重新生成'}
-                  </button>
-                </div>
-                <ol className="mt-3 space-y-2">
-                  {outlineEps.map((e) => (
-                    <li
-                      key={e.id}
-                      id={`outline-${e.episode_no}`}
-                      className="flex scroll-mt-4 gap-3 rounded-lg px-1.5 py-1 transition-colors hover:bg-white/[0.03]"
-                    >
-                      <span className="mt-0.5 w-7 shrink-0 font-mono text-[11px] text-ink-faint">
-                        {String(e.episode_no).padStart(2, '0')}
-                      </span>
-                      <div className="min-w-0">
-                        <div className="text-[12.5px] text-ink">{e.title || `第${e.episode_no}集`}</div>
-                        {e.logline && (
-                          <p className="text-[11.5px] leading-relaxed text-ink-faint">{e.logline}</p>
-                        )}
-                      </div>
-                    </li>
-                  ))}
-                </ol>
-              </section>
-            )}
 
             {/* 文末 */}
             <footer className="mt-10 border-t border-white/[0.07] pt-4 text-center text-[11px] text-ink-faint">
