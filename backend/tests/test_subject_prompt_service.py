@@ -1,8 +1,11 @@
 from app.domain.services.subject_prompt_service import (
     _derive_scene_requirements,
+    _scene_contract_from_rows,
     build_brief,
     fallback_prompt,
 )
+
+from types import SimpleNamespace
 
 
 def test_scene_prompt_uses_one_authoritative_spatial_layout() -> None:
@@ -34,3 +37,44 @@ def test_scene_requirements_turn_fall_action_into_permanent_geometry() -> None:
     assert "楼梯/通道" in text
     assert "不能画成单层平地" in text
     assert "栏杆" in text
+
+
+def test_scene_contract_aggregates_all_episodes_and_keeps_evidence() -> None:
+    rows = [
+        (
+            1,
+            SimpleNamespace(
+                int_ext="内景",
+                time_of_day="夜",
+                dramatic_goal="逃出仓库",
+                power_geometry="二层压制",
+                beats=[SimpleNamespace(action="林遥从二层平台下坠。", stage_note="栏杆在右侧")],
+            ),
+        ),
+        (
+            8,
+            SimpleNamespace(
+                int_ext="内景",
+                time_of_day="夜",
+                dramatic_goal="追逐",
+                power_geometry="",
+                beats=[SimpleNamespace(action="她穿过货架通道冲向出口。", stage_note="")],
+            ),
+        ),
+    ]
+
+    contract = _scene_contract_from_rows(rows)  # type: ignore[arg-type]
+
+    assert contract["episodes"] == [1, 8]
+    assert contract["scene_count"] == 2
+    assert any("垂直动作成立" in item for item in contract["requirements"])
+    assert any("移动调度成立" in item for item in contract["requirements"])
+    assert contract["evidence"][0].startswith("第1集")
+
+
+def test_scene_requirements_ignore_non_spatial_word_collisions() -> None:
+    requirements = _derive_scene_requirements(
+        "门锁咔哒落下。她看着名片边缘，票上先落下另一个名字。"
+    )
+
+    assert requirements == []

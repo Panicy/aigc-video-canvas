@@ -41,13 +41,6 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
     }
   }, [projectId, sceneId])
 
-  const reloadVoiceAssets = useCallback(async () => {
-    const result = await api.get<{ items: Asset[] }>(
-      `/projects/${projectId}/assets?kind=audio&limit=200`,
-    )
-    setVoiceAssets(result.items)
-  }, [projectId])
-
   useEffect(() => {
     if (open) void load()
   }, [open, load])
@@ -129,7 +122,6 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
               seg={segment}
               gen={gen}
               voiceAssets={voiceAssets}
-              onVoiceAssetsChanged={reloadVoiceAssets}
             />
           ))}
           {plan.segments.length > 1 && (

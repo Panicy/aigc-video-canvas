@@ -83,74 +83,6 @@ function frameImagePrompt(
     .join('。')
 }
 
-function voiceAuditionPrompt(
-  characterName: string,
-  dialogue: string,
-  duration: number,
-): string {
-  const safeName = characterName.replace(/[<>\r\n]/g, '').trim() || 'the character'
-  const safeDialogue = dialogue.replace(/<\/?d>/gi, '').replace(/[\r\n]+/g, ' ').trim()
-  return `subject_definitions:
-<Subject 1> is ${safeName} in <Picture 1>. Preserve the same facial identity, age, hairstyle, body proportions and outfit. The picture is the only visual identity source.
-summary:
-[reference generation] Create a ${duration}-second clean voice-and-performance audition of <Subject 1>, using <Picture 1> for identity. This clip will be reviewed for acting and its speech audio may later be used as a voice reference.
-retention_analysis:
-<Subject 1> from <Picture 1> is fully_preserved. Add only restrained facial performance, natural breathing and lip movement. Do not add other people, captions, scene text or identity changes.
-detailed_description:
-[Shot 1] A stable medium close-up of <Subject 1> against a quiet neutral interior. The character takes a small breath, focuses just off camera, then delivers exactly one line with natural human timing: restrained at the start, emotionally responsive in the middle, and firm at the end. Keep micro-pauses, breath texture and precise lip sync; avoid announcer cadence, synthetic TTS rhythm, exaggerated mouth movement or theatrical posing. <Subject 1> (S1) says <d>[Chinese] ${safeDialogue}</d>. After the final word, hold a natural silent reaction until the end.
-overall_soundscape:
-Dry close-miked dialogue from (S1), clean room tone only, no other voices, no echo, no sound effects and no background noise. Prioritize a stable voiceprint, natural breath, articulation and emotional variation.
-non_diegetic_music:
-none`
-}
-
-async function extractVoiceWav(videoUrl: string, characterName: string): Promise<File> {
-  const response = await fetch(videoUrl)
-  if (!response.ok) throw new Error(`样片读取失败（${response.status}）`)
-  const encoded = await response.arrayBuffer()
-  const AudioContextClass = window.AudioContext
-  const context = new AudioContextClass()
-  try {
-    const decoded = await context.decodeAudioData(encoded.slice(0))
-    const sampleRate = decoded.sampleRate
-    const frameCount = Math.min(decoded.length, Math.floor(sampleRate * 15))
-    if (frameCount < sampleRate * 2) throw new Error('样片对白不足 2 秒，不能作为 H3 音色参考')
-    const wav = new ArrayBuffer(44 + frameCount * 2)
-    const view = new DataView(wav)
-    const writeText = (offset: number, value: string) => {
-      for (let index = 0; index < value.length; index += 1) {
-        view.setUint8(offset + index, value.charCodeAt(index))
-      }
-    }
-    writeText(0, 'RIFF')
-    view.setUint32(4, 36 + frameCount * 2, true)
-    writeText(8, 'WAVE')
-    writeText(12, 'fmt ')
-    view.setUint32(16, 16, true)
-    view.setUint16(20, 1, true)
-    view.setUint16(22, 1, true)
-    view.setUint32(24, sampleRate, true)
-    view.setUint32(28, sampleRate * 2, true)
-    view.setUint16(32, 2, true)
-    view.setUint16(34, 16, true)
-    writeText(36, 'data')
-    view.setUint32(40, frameCount * 2, true)
-    const channels = Array.from(
-      { length: decoded.numberOfChannels },
-      (_, index) => decoded.getChannelData(index),
-    )
-    for (let frame = 0; frame < frameCount; frame += 1) {
-      let sample = 0
-      for (const channel of channels) sample += channel[frame] ?? 0
-      sample = Math.max(-1, Math.min(1, sample / channels.length))
-      view.setInt16(44 + frame * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
-    }
-    return new File([wav], `${characterName}音色样片.wav`, { type: 'audio/wav' })
-  } finally {
-    await context.close()
-  }
-}
-
 export default function SceneSegmentWorkbench({
   projectId,
   scene,
@@ -158,7 +90,6 @@ export default function SceneSegmentWorkbench({
   seg,
   gen,
   voiceAssets,
-  onVoiceAssetsChanged,
 }: {
   projectId: string
   scene: Scene
@@ -166,7 +97,6 @@ export default function SceneSegmentWorkbench({
   seg: SceneVideoPlan['segments'][number]
   gen: ReturnType<typeof useGeneration>
   voiceAssets: Asset[]
-  onVoiceAssetsChanged: () => Promise<void>
 }) {
   const sceneId = scene.id
   const [error, setError] = useState<string | null>(null)
@@ -181,7 +111,6 @@ export default function SceneSegmentWorkbench({
   const [lastFrameAssetId, setLastFrameAssetId] = useState('')
   const [continuityReference, setContinuityReference] = useState<ContinuityReference | null>(null)
   const [referenceVideoAssetId, setReferenceVideoAssetId] = useState('')
-  const [voiceBusy, setVoiceBusy] = useState<Record<string, boolean>>({})
   const [continuityLoading, setContinuityLoading] = useState(false)
   const [h3Prompt, setH3Prompt] = useState<H3PromptResult | null>(null)
   const [h3Compiling, setH3Compiling] = useState(false)
@@ -327,36 +256,6 @@ export default function SceneSegmentWorkbench({
     return plan.subjects.characters.filter((character) => speakers.has(character.anchor))
   }, [plan.subjects.characters, seg.shots])
 
-  const voiceSampleLines = useMemo(() => {
-    const lines: Record<string, string> = {}
-    for (const character of speakingCharacters) {
-      const escapedName = character.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const candidates = seg.shots
-        .filter((shot) => {
-          if (!shot.dialogue?.trim()) return false
-          const anchor = shot.anchor_character || ''
-          return (
-            anchor === character.anchor ||
-            anchor === character.name ||
-            anchor.includes(character.name) ||
-            shot.dialogue.startsWith(`${character.name}：`) ||
-            shot.dialogue.startsWith(`${character.name}:`)
-          )
-        })
-        .map((shot) =>
-          shot.dialogue
-            .trim()
-            .replace(new RegExp(`^${escapedName}\\s*[:：]\\s*`), '')
-            .replace(/^[“\"']|[”\"']$/g, '')
-            .trim(),
-        )
-        .filter(Boolean)
-        .sort((left, right) => Math.abs(left.length - 16) - Math.abs(right.length - 16))
-      lines[character.anchor] = candidates[0] || '我知道了。我们现在开始。'
-    }
-    return lines
-  }, [seg.shots, speakingCharacters])
-
   const voiceAssignments = useMemo(() => {
     const assigned: Record<string, string> = {}
     for (const character of plan.subjects.characters) {
@@ -370,141 +269,6 @@ export default function SceneSegmentWorkbench({
     }
     return assigned
   }, [plan.subjects.characters, voiceAssets])
-
-  const clearCharacterVoiceBindings = async (
-    character: SceneVideoPlan['subjects']['characters'][number],
-    keepAssetId = '',
-  ) => {
-    const sid = subjectId('character', character.name)
-    const bound = voiceAssets.filter(
-      (asset) =>
-        asset.id !== keepAssetId &&
-        asset.role === 'voice' &&
-        (asset.target_id === sid || asset.anchor_code === character.anchor),
-    )
-    for (const asset of bound) {
-      await api.patch(`/assets/${asset.id}/target`, {
-        target_kind: '',
-        target_id: '',
-        role: 'voice',
-        anchor_code: '',
-      })
-    }
-  }
-
-  const bindVoice = async (
-    character: SceneVideoPlan['subjects']['characters'][number],
-    assetId: string,
-  ) => {
-    setVoiceBusy((previous) => ({ ...previous, [character.anchor]: true }))
-    setError(null)
-    try {
-      await clearCharacterVoiceBindings(character, assetId)
-      if (assetId) {
-        await api.patch(`/assets/${assetId}/target`, {
-          target_kind: 'character_voice',
-          target_id: subjectId('character', character.name),
-          role: 'voice',
-          anchor_code: character.anchor,
-        })
-      }
-      await onVoiceAssetsChanged()
-    } catch (bindError) {
-      setError(errorText(bindError, `${character.name}音色绑定失败`))
-    } finally {
-      setVoiceBusy((previous) => ({ ...previous, [character.anchor]: false }))
-    }
-  }
-
-  const uploadVoice = async (
-    character: SceneVideoPlan['subjects']['characters'][number],
-    file: File | undefined,
-  ) => {
-    if (!file) return
-    setVoiceBusy((previous) => ({ ...previous, [character.anchor]: true }))
-    setError(null)
-    try {
-      await clearCharacterVoiceBindings(character)
-      const form = new FormData()
-      form.append('file', file)
-      form.append('role', 'voice')
-      form.append('name', `${character.name}音色 · ${file.name}`)
-      form.append('anchor_code', character.anchor)
-      form.append('target_kind', 'character_voice')
-      form.append('target_id', subjectId('character', character.name))
-      await api.upload<Asset>(`/projects/${projectId}/assets/upload`, form)
-      await onVoiceAssetsChanged()
-    } catch (uploadError) {
-      setError(errorText(uploadError, `${character.name}音色上传失败`))
-    } finally {
-      setVoiceBusy((previous) => ({ ...previous, [character.anchor]: false }))
-    }
-  }
-
-  const generateVoiceAudition = async (
-    character: SceneVideoPlan['subjects']['characters'][number],
-    force = false,
-  ) => {
-    const visual = segmentSettingAssets.find(
-      (asset) => asset.kind === '人物' && asset.anchor === character.anchor,
-    )
-    if (!visual?.asset_id) {
-      setError(`${character.name}还没有角色设定图，无法生成音色样片`)
-      return
-    }
-    const supportedDurations = gen.currentVideoModel?.durations ?? []
-    const auditionDuration = supportedDurations.includes(8)
-      ? 8
-      : supportedDurations.find((value) => value >= 6 && value <= 10) ?? supportedDurations[0] ?? 8
-    const supportedResolutions = gen.currentVideoModel?.resolutions ?? []
-    const auditionResolution = supportedResolutions.includes('480P')
-      ? '480P'
-      : supportedResolutions[0] || '480P'
-    const sid = subjectId('character', character.name)
-    const ok = await gen.submitVideo(
-      {
-        prompt: voiceAuditionPrompt(
-          character.name,
-          voiceSampleLines[character.anchor],
-          auditionDuration,
-        ),
-        targetKind: 'voice_audition',
-        targetId: sid,
-        resolution: auditionResolution,
-        duration: auditionDuration,
-        ratio: '9:16',
-        referenceAssetIds: [visual.asset_id],
-        force,
-      },
-      `voice-audition-${sid}`,
-    )
-    if (!ok) setError(`${character.name}音色样片提交失败，请查看运行日志`)
-  }
-
-  const adoptVoiceAudition = async (
-    character: SceneVideoPlan['subjects']['characters'][number],
-    videoUrl: string,
-  ) => {
-    setVoiceBusy((previous) => ({ ...previous, [character.anchor]: true }))
-    setError(null)
-    try {
-      const file = await extractVoiceWav(videoUrl, character.name)
-      await clearCharacterVoiceBindings(character)
-      const form = new FormData()
-      form.append('file', file)
-      form.append('role', 'voice')
-      form.append('name', `${character.name}音色 · 人物样片`)
-      form.append('anchor_code', character.anchor)
-      form.append('target_kind', 'character_voice')
-      form.append('target_id', subjectId('character', character.name))
-      await api.upload<Asset>(`/projects/${projectId}/assets/upload`, form)
-      await onVoiceAssetsChanged()
-    } catch (adoptError) {
-      setError(errorText(adoptError, `${character.name}样片音轨提取失败`))
-    } finally {
-      setVoiceBusy((previous) => ({ ...previous, [character.anchor]: false }))
-    }
-  }
 
   const referenceAudioAssetIds = useMemo(
     () =>
@@ -904,129 +668,26 @@ export default function SceneSegmentWorkbench({
           {speakingCharacters.length > 0 && (
             <div className="mt-3 min-w-0 overflow-hidden rounded-md border border-border-soft bg-canvas/70 p-2">
               <div className="mb-1.5 flex items-center gap-2">
-                <span className="text-[10px] font-medium text-ink">人物音色</span>
-                <span className="text-[8px] text-ink-faint">按角色固定，后续有台词的生成段自动复用</span>
+                <span className="text-[10px] font-medium text-ink">人物音色 · 自动引用</span>
+                <span className="text-[8px] text-ink-faint">来自设定总览的人物资产</span>
                 <span className={`ml-auto text-[8px] ${referenceAudioAssetIds.length === speakingCharacters.length ? 'text-ok' : 'text-warn'}`}>
                   已绑定 {referenceAudioAssetIds.length}/{speakingCharacters.length}
                 </span>
               </div>
-              <div className="space-y-1.5">
+              <div className="flex flex-wrap gap-1.5">
                 {speakingCharacters.map((character) => {
-                  const sid = subjectId('character', character.name)
                   const assignedId = voiceAssignments[character.anchor] || ''
                   const assignedAsset = voiceAssets.find((asset) => asset.id === assignedId)
-                  const visualAsset = segmentSettingAssets.find(
-                    (asset) => asset.kind === '人物' && asset.anchor === character.anchor,
-                  )
-                  const auditionTask = gen.tasks.find(
-                    (item) =>
-                      item.kind === 'video' &&
-                      item.target_kind === 'voice_audition' &&
-                      item.target_id === sid,
-                  )
-                  const auditionRunning = isActive(auditionTask)
-                  const auditionSubmitting = !!gen.busy[`voice-audition-${sid}`]
-                  const auditionUrl = auditionTask?.status === 'succeeded'
-                    ? auditionTask.asset_url
-                    : null
                   return (
-                    <div key={character.anchor} className="min-w-0 rounded border border-border-soft bg-surface/45 p-1.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="w-14 shrink-0 truncate text-[9px] font-medium text-ink" title={character.name}>{character.name}</span>
-                        <select
-                          className="field-sm min-w-0 flex-1 text-[8px]"
-                          value={assignedId}
-                          disabled={voiceBusy[character.anchor]}
-                          onChange={(event) => void bindVoice(character, event.target.value)}
-                        >
-                          <option value="">未绑定音色</option>
-                          {voiceAssets.map((asset) => (
-                            <option key={asset.id} value={asset.id}>{asset.name}</option>
-                          ))}
-                        </select>
-                        <label className="shrink-0 cursor-pointer rounded border border-border px-1.5 py-1 text-[8px] text-ink-dim hover:text-accent">
-                          {voiceBusy[character.anchor] ? '处理中…' : '上传样本'}
-                          <input
-                            type="file"
-                            accept="audio/mpeg,audio/wav,audio/mp4,.mp3,.wav,.m4a"
-                            className="hidden"
-                            disabled={voiceBusy[character.anchor]}
-                            onChange={(event) => {
-                              void uploadVoice(character, event.target.files?.[0])
-                              event.currentTarget.value = ''
-                            }}
-                          />
-                        </label>
-                      </div>
-                      {assignedAsset?.url ? (
-                        <audio src={assignedAsset.url} controls preload="metadata" className="mt-1 h-7 w-full max-w-full" />
-                      ) : (
-                        <p className="mt-1 text-[8px] text-warn">建议上传 5–20 秒、单人、无配乐和环境噪声的清晰对白。</p>
-                      )}
-                      <div className="mt-1.5 border-t border-border-soft pt-1.5">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="shrink-0 text-[8px] font-medium text-ink-dim">人物音色样片</span>
-                          <span className="min-w-0 flex-1 truncate text-[8px] text-ink-faint" title={voiceSampleLines[character.anchor]}>
-                            台词：{voiceSampleLines[character.anchor]}
-                          </span>
-                        </div>
-                        {auditionUrl && (
-                          <video
-                            src={auditionUrl}
-                            controls
-                            preload="metadata"
-                            className="mt-1.5 max-h-44 w-full max-w-full rounded bg-black object-contain"
-                          />
-                        )}
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            className="flex items-center gap-1 rounded border border-border px-1.5 py-1 text-[8px] text-ink-dim hover:border-accent/50 hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
-                            disabled={!visualAsset?.asset_id || auditionRunning || auditionSubmitting}
-                            onClick={() => void generateVoiceAudition(character, Boolean(auditionTask))}
-                            title={
-                              visualAsset?.asset_id
-                                ? '用角色设定图和当前台词生成 8 秒带表演样片'
-                                : '先生成并绑定角色设定图'
-                            }
-                          >
-                            {(auditionRunning || auditionSubmitting) && (
-                              <span className="h-2.5 w-2.5 animate-spin rounded-full border border-accent border-t-transparent" />
-                            )}
-                            {auditionSubmitting && !auditionRunning
-                              ? '样片提交中…'
-                              : auditionRunning
-                                ? `${generationStatusLabel(auditionTask)} ${auditionTask?.progress ?? 0}%`
-                                : auditionUrl
-                                  ? '重新生成样片'
-                                  : '生成 8 秒样片'}
-                          </button>
-                          {auditionUrl && (
-                            <button
-                              type="button"
-                              className="rounded bg-accent/15 px-1.5 py-1 text-[8px] font-medium text-accent hover:bg-accent/25 disabled:opacity-50"
-                              disabled={voiceBusy[character.anchor]}
-                              onClick={() => void adoptVoiceAudition(character, auditionUrl)}
-                              title="从样片提取单声道 WAV，并绑定为这个角色的 H3 参考音色"
-                            >
-                              {voiceBusy[character.anchor] ? '提取音轨中…' : '采用此音色'}
-                            </button>
-                          )}
-                          {!visualAsset?.asset_id && (
-                            <span className="text-[8px] text-warn">缺角色设定图</span>
-                          )}
-                          {auditionTask?.status === 'failed' && (
-                            <span className="text-[8px] text-bad" title={auditionTask.error_message || ''}>样片失败</span>
-                          )}
-                        </div>
-                        <p className="mt-1 text-[8px] leading-relaxed text-ink-faint">
-                          先看表演并试听；确认后再提取音轨，不会自动覆盖现有音色。
-                        </p>
-                      </div>
-                    </div>
+                    <span key={character.anchor} className={`rounded border px-2 py-1 text-[9px] ${assignedAsset ? 'border-ok/30 bg-ok/5 text-ok' : 'border-warn/35 bg-warn/5 text-warn'}`} title={assignedAsset?.name}>
+                      {character.name} · {assignedAsset ? '已锁定' : '未配置'}
+                    </span>
                   )
                 })}
               </div>
+              {referenceAudioAssetIds.length < speakingCharacters.length && (
+                <p className="mt-1.5 text-[8px] leading-relaxed text-warn">缺失音色请到“4 资产 → 设定总览 → 人物”配置；这里会自动带入，无需逐段选择。</p>
+              )}
               {speakingCharacters.length > 3 && (
                 <p className="mt-1.5 rounded border border-bad/35 bg-bad/5 px-1.5 py-1 text-[8px] text-bad">
                   本段有 {speakingCharacters.length} 个说话人；H3 最多接收 3 个参考音频，请重新拆分生成段。

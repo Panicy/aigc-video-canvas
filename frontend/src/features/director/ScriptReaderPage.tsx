@@ -9,6 +9,7 @@ import type {
   Project,
   PropItem,
   Scene,
+  SceneSpatialContract,
   ScriptStatus,
   SubjectAnchors,
 } from '@/api/types'
@@ -23,6 +24,7 @@ import {
   type SubjectKind,
 } from './subjectImages'
 import SceneVideoBlock from '@/features/director/SceneVideoBlock'
+import CharacterVoiceControl from '@/features/director/CharacterVoiceControl'
 import { ActivityLogPanel } from '@/features/director/ActivityLogPanel'
 import AgentPage from '@/features/agent/AgentPage'
 import { generationStatusLabel, isActive } from '@/features/generation/useGeneration'
@@ -221,6 +223,7 @@ function normalizeCastName(raw: string): string {
 
 /** 全剧设定总览：人物 / 场景 / 道具放到一起预览，每个条目都能直接出设定图 */
 function SettingsOverview({
+  projectId,
   cast,
   scenes,
   props,
@@ -234,7 +237,13 @@ function SettingsOverview({
   onShowPrompt,
   notice,
   onActivityLog,
+  voiceAssets,
+  characterAnchors,
+  voiceSamples,
+  onVoiceAssetsChanged,
+  sceneContracts,
 }: {
+  projectId: string
   cast: (CastMember & { mentions: number })[]
   scenes: { location: string; int_ext: string; time_of_day: string; eps: number[]; count: number }[]
   props: (PropItem & { eps: number[] })[]
@@ -254,6 +263,11 @@ function SettingsOverview({
   notice?: string | null
   /** 打开运行日志面板（智能体/生图模型调用过程） */
   onActivityLog?: () => void
+  voiceAssets: Asset[]
+  characterAnchors: Record<string, string>
+  voiceSamples: Record<string, string>
+  onVoiceAssetsChanged: () => Promise<void>
+  sceneContracts: Record<string, SceneSpatialContract>
 }) {
   const [tab, setTab] = useState<'cast' | 'scene' | 'prop'>('cast')
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -476,6 +490,16 @@ function SettingsOverview({
                 {c.desc && (
                   <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">{c.desc}</p>
                 )}
+                <CharacterVoiceControl
+                  projectId={projectId}
+                  name={c.name}
+                  anchor={characterAnchors[c.name] ?? subjectAnchor('character', c.name)}
+                  visualAsset={assets[subjectId('character', c.name)]}
+                  voiceAssets={voiceAssets}
+                  sampleLine={voiceSamples[c.name] || '我知道了。我们现在开始。'}
+                  gen={gen}
+                  onChanged={onVoiceAssetsChanged}
+                />
               </div>
             </div>
           ))}
@@ -485,7 +509,9 @@ function SettingsOverview({
 
       {tab === 'scene' && (
         <div className="grid gap-2 @[680px]:grid-cols-2">
-          {scenes.map((sc) => (
+          {scenes.map((sc) => {
+            const contract = sceneContracts[sc.location]
+            return (
             <div key={sc.location} className="card-flat flex flex-col gap-2 p-3">
               {cell('scene', sc.location, [sc.int_ext, sc.time_of_day].filter(Boolean).join(' '))}
               <div className="min-w-0">
@@ -502,9 +528,27 @@ function SettingsOverview({
                 <div className="mt-1 font-mono text-[10px] text-ink-faint">
                   {sc.count} 场 · 第 {sc.eps.join('/')} 集
                 </div>
+                <details className="mt-2 rounded-lg border border-accent/20 bg-accent/[0.045] px-2.5 py-2">
+                  <summary className="cursor-pointer list-none text-[10.5px] font-medium text-accent">
+                    自动空间分析 · {contract?.requirements.length || 0} 条结构约束
+                    <span className="ml-2 font-normal text-ink-faint">展开检查正文依据</span>
+                  </summary>
+                  {contract?.requirements.length ? (
+                    <ul className="mt-2 space-y-1.5 text-[10.5px] leading-relaxed text-ink-dim">
+                      {contract.requirements.map((item) => <li key={item}>• {item}</li>)}
+                    </ul>
+                  ) : (
+                    <p className="mt-2 text-[10px] leading-relaxed text-ink-faint">未识别到特殊高差或调度动作，系统仍会按场次用途、出入口和基础布局生成统一空间。</p>
+                  )}
+                  {!!contract?.evidence.length && (
+                    <div className="mt-2 border-t border-border-soft pt-2 text-[9.5px] leading-relaxed text-ink-faint">
+                      {contract.evidence.slice(0, 4).map((item) => <p key={item}>{item}</p>)}
+                    </div>
+                  )}
+                </details>
               </div>
             </div>
-          ))}
+          )})}
           {!scenes.length && <p className="text-[12px] text-ink-faint">没有识别到场景。</p>}
         </div>
       )}
@@ -603,6 +647,8 @@ export default function ScriptReaderPage({
   const [promptBusy, setPromptBusy] = useState<string | null>(null)
   /** 全剧设定锚点表（@CHR-001 / @SCN-001 / @PRP-001）—— 与七段式同码 */
   const [anchors, setAnchors] = useState<SubjectAnchors | null>(null)
+  const [voiceAssets, setVoiceAssets] = useState<Asset[]>([])
+  const [sceneContracts, setSceneContracts] = useState<Record<string, SceneSpatialContract>>({})
   /** 设定图大图预览 */
   const [subjectPreview, setSubjectPreview] = useState<{
     asset: Asset
@@ -747,6 +793,25 @@ export default function ScriptReaderPage({
       alive = false
     }
   }, [id])
+
+  const reloadVoiceAssets = useCallback(async () => {
+    const result = await api.get<{ items: Asset[] }>(`/projects/${id}/assets?kind=audio&limit=200`)
+    setVoiceAssets(result.items)
+  }, [id])
+
+  useEffect(() => {
+    void reloadVoiceAssets().catch(() => undefined)
+  }, [reloadVoiceAssets])
+
+  useEffect(() => {
+    let alive = true
+    void api.get<{ items: SceneSpatialContract[] }>(`/projects/${id}/scene-spatial-contracts`)
+      .then((result) => {
+        if (alive) setSceneContracts(Object.fromEntries(result.items.map((item) => [item.location, item])))
+      })
+      .catch(() => undefined)
+    return () => { alive = false }
+  }, [id, refreshTick])
 
   // 拉已生成的设定图（target_kind=subject），刷新页面不丢图
   useEffect(() => {
@@ -957,6 +1022,28 @@ export default function ScriptReaderPage({
       props: [...propMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
     }
   }, [episodes, details])
+
+  const voiceSamples = useMemo(() => {
+    const samples: Record<string, string> = {}
+    const candidates: Record<string, string[]> = {}
+    for (const episode of Object.values(details)) {
+      for (const scene of episode.scenes ?? []) {
+        for (const beat of scene.beats ?? []) {
+          if (beat.kind !== 'dialogue' || !beat.dialogue?.trim()) continue
+          for (const rawName of beat.characters ?? []) {
+            const name = normalizeCastName(rawName)
+            const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            const line = beat.dialogue.trim().replace(new RegExp(`^${escaped}\\s*[:：]\\s*`), '').replace(/^[“\"']|[”\"']$/g, '').trim()
+            if (name && line) (candidates[name] ??= []).push(line)
+          }
+        }
+      }
+    }
+    for (const [name, lines] of Object.entries(candidates)) {
+      samples[name] = [...new Set(lines)].sort((left, right) => Math.abs(left.length - 16) - Math.abs(right.length - 16))[0]
+    }
+    return samples
+  }, [details])
 
   /** 稳定 id → 设定项类型/名字/锚点（生成完成后回写锚点码要用） */
   const subjectMeta = useMemo(() => {
@@ -1724,6 +1811,7 @@ export default function ScriptReaderPage({
 
             {/* 设定总览：人物 / 场景 / 道具放到一起，每个都能直接出设定图 */}
             <SettingsOverview
+              projectId={id}
               cast={overview.cast}
               scenes={overview.scenes}
               props={overview.props}
@@ -1741,6 +1829,11 @@ export default function ScriptReaderPage({
               onShowPrompt={(kind, name, desc) => void showPrompt(kind, name, desc)}
               notice={promptNotice}
               onActivityLog={() => setActivityOpen(true)}
+              voiceAssets={voiceAssets}
+              characterAnchors={anchors?.by_character ?? {}}
+              voiceSamples={voiceSamples}
+              onVoiceAssetsChanged={reloadVoiceAssets}
+              sceneContracts={sceneContracts}
             />
 
             {/* 全本连续滚动：集 → 场 → 节拍 */}

@@ -295,6 +295,15 @@ export type SubjectAnchors = {
   by_prop: Record<string, string>
 }
 
+export type SceneSpatialContract = {
+  location: string
+  requirements: string[]
+  evidence: string[]
+  context: string[]
+  episodes: number[]
+  scene_count: number
+}
+
 /** 场次成片方案（POST /scenes/{id}/video-plan） */
 /** 段缝衔接报告（尾帧锚定法 · D 锁落地） */
 export type SeamReport = {

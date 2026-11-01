@@ -10,7 +10,7 @@ from fastapi import APIRouter, Body, File, UploadFile
 from app.deps import CurrentUser, SessionDep
 from app.domain import camera_rules, script_parser
 from app.domain.schemas.serialize import episode_out, segment_out
-from app.domain.services import project_service, script_service, storyboard_service
+from app.domain.services import project_service, script_service, storyboard_service, subject_prompt_service
 from app.domain.services.script_writer_service import quality_report_from_metrics
 from app.errors import ValidationError
 router = APIRouter(tags=["director"])
@@ -265,6 +265,16 @@ async def subject_anchors(
     """
     await project_service.get_project(session, user.id, project_id)
     return await script_service.subject_anchors(session, project_id)
+
+
+@router.get("/projects/{project_id}/scene-spatial-contracts")
+async def scene_spatial_contracts(
+    project_id: str, user: CurrentUser, session: SessionDep
+) -> dict[str, Any]:
+    """全剧场景空间合同：从正文动作自动归纳资产图必须具备的结构。"""
+    await project_service.get_project(session, user.id, project_id)
+    items = await subject_prompt_service.scene_spatial_contracts(session, project_id)
+    return {"total": len(items), "items": items}
 
 
 # ---------------- 剧本文本解析（规则版，不调 LLM） ----------------

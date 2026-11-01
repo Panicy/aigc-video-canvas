@@ -30,7 +30,7 @@ log = get_logger(__name__)
 # 模板全文喂进去要 80 秒上下，重出图时不该再等一遍
 _CACHE: dict[str, tuple[str, str]] = {}
 _CACHE_MAX = 300
-SUBJECT_PROMPT_REVISION = 3
+SUBJECT_PROMPT_REVISION = 4
 
 SKILL_NAME = "sd-asset-engine"
 
@@ -68,9 +68,23 @@ _SCENE_SPATIAL_CONTRACT = """场景设定板只生成一张横向 16:9 的 2×2 
 四格共享同一空间拓扑、建筑结构、材质、昼夜、天气、灯具状态与实际光源。可见数量服从遮挡，实际数量始终相同；光影随相机合理变化。外景沿用同一地块和道路的相对布局，不围成虚构室内空间。
 无人环境空镜，不添加人物、人影、动物、文字标签、水印、尺寸数字或额外分格。整张板只用于空间与材质参考，不画成视频首帧。"""
 
+_VERTICAL_FALL_RE = re.compile(
+    r"下坠|坠落|跌落|摔下|跳下|跃下|掉下去|"
+    r"(?:从|由).{0,16}(?:平台|高台|台阶|楼梯|二层|楼上|上层|栏杆|边缘).{0,12}(?:落下|掉下|摔下|跳下|跃下|坠下)|"
+    r"(?:人|身体|身子|身影|他|她).{0,8}(?:落下|掉下|坠下)"
+)
+_LEVEL_RE = re.compile(r"平台|高台|台阶|楼梯|二层|楼上|楼下|上层|下层")
+_BOUNDARY_RE = re.compile(
+    r"栏杆|扶手|翻越|攀爬|"
+    r"(?:平台|高台|悬崖|天台|台阶|井口|坑口).{0,6}边缘|"
+    r"边缘.{0,6}(?:平台|高台|悬崖|天台|栏杆|井口|坑口)"
+)
+_ROUTE_RE = re.compile(r"追逐|追赶|逃跑|逃生|撤离|冲出|冲进|跑向|穿过|通道|走廊|出口|入口|转角")
+_COVER_RE = re.compile(r"躲在|藏在|藏身|掩体|遮挡位|作为遮挡")
 _SPATIAL_ACTION_RE = re.compile(
-    r"坠|落下|跌落|掉下|摔下|跳下|跃下|平台|高台|台阶|楼梯|二层|楼上|楼下|上层|下层|"
-    r"栏杆|边缘|翻越|攀爬|追|逃|冲|跑|穿过|通道|走廊|门|窗|出口|入口|转角|躲|撞|井|坑|洞"
+    r"下坠|坠落|跌落|摔下|跳下|跃下|掉下去|平台|高台|台阶|楼梯|二层|楼上|楼下|上层|下层|"
+    r"栏杆|扶手|翻越|攀爬|悬崖|天台|井口|坑口|追逐|追赶|逃跑|逃生|撤离|冲出|冲进|跑向|"
+    r"穿过|通道|走廊|出口|入口|转角|躲在|藏在|藏身|掩体|遮挡位"
 )
 
 
@@ -82,19 +96,74 @@ def _derive_scene_requirements(text: str) -> list[str]:
         if value not in requirements:
             requirements.append(value)
 
-    if re.search(r"坠|坠落|下坠|落下|跌落|掉下|摔下|跳下|跃下", text):
+    if _VERTICAL_FALL_RE.search(text):
         add(
             "垂直动作成立：必须同时存在可辨认的上层平台或台阶边缘、固定栏杆或危险边、连接上下层的楼梯/通道，以及下层净空落地区；主视角、反打、斜俯视和俯视平面图都要对应同一组结构。"
         )
-    if re.search(r"平台|高台|台阶|楼梯|二层|楼上|楼下|上层|下层", text):
+    if _LEVEL_RE.search(text):
         add("上下层关系成立：明确层级、高差、上下通行路径和平台边界，不能画成单层平地。")
-    if re.search(r"栏杆|边缘|翻越|攀爬", text):
+    if _BOUNDARY_RE.search(text):
         add("边界动作成立：栏杆、扶手、可攀附边缘的位置和开口固定，并在平面图中可追溯。")
-    if re.search(r"追|逃|冲|跑|穿过|通道|走廊|出口|入口|转角", text):
+    if _ROUTE_RE.search(text):
         add("移动调度成立：保留连续、无死路的追逐/逃生路线，入口、出口、转角与主要通道不得被货架或家具封死。")
-    if re.search(r"躲|藏|遮挡", text):
+    if _COVER_RE.search(text):
         add("遮挡调度成立：提供位置固定、尺度合理的掩体或遮挡位，不临时移动主要陈设。")
     return requirements
+
+
+def _scene_contract_from_rows(rows: list[tuple[int, ScriptScene]]) -> dict[str, Any]:
+    """把同名场景在全剧中的场次归并成一份可见、可复用的空间合同。"""
+    evidence: list[str] = []
+    all_spatial_actions: list[str] = []
+    context: list[str] = []
+    episodes: list[int] = []
+    for episode_no, scene in rows:
+        if episode_no not in episodes:
+            episodes.append(episode_no)
+        for item in (scene.int_ext, scene.time_of_day, scene.dramatic_goal, scene.power_geometry):
+            value = (item or "").strip()
+            if value and value not in context:
+                context.append(value)
+        for beat in scene.beats:
+            line = " ".join(
+                value.strip()
+                for value in (beat.action or "", beat.stage_note or "")
+                if value and value.strip()
+            )
+            if not line or not _SPATIAL_ACTION_RE.search(line):
+                continue
+            all_spatial_actions.append(line)
+            marked = f"第{episode_no}集：{line[:180]}"
+            if marked not in evidence and len(evidence) < 16:
+                evidence.append(marked)
+    corpus = "\n".join([*context, *all_spatial_actions])
+    return {
+        "requirements": _derive_scene_requirements(corpus),
+        "evidence": evidence,
+        "context": context[:8],
+        "episodes": episodes,
+        "scene_count": len(rows),
+    }
+
+
+async def scene_spatial_contracts(session: Any, project_id: str) -> list[dict[str, Any]]:
+    """返回全项目每个场景的自动空间分析，供资产页展示和审阅。"""
+    result = await session.execute(
+        select(ScriptEpisode.episode_no, ScriptScene)
+        .join(ScriptScene, ScriptScene.episode_id == ScriptEpisode.id)
+        .where(ScriptEpisode.project_id == project_id)
+        .order_by(ScriptEpisode.episode_no, ScriptScene.scene_no)
+        .options(selectinload(ScriptScene.beats))
+    )
+    grouped: dict[str, list[tuple[int, ScriptScene]]] = {}
+    for episode_no, scene in result.all():
+        location = (scene.location or "").strip()
+        if location:
+            grouped.setdefault(location, []).append((episode_no, scene))
+    return [
+        {"location": location, **_scene_contract_from_rows(rows)}
+        for location, rows in grouped.items()
+    ]
 
 
 async def _scene_description_from_script(
@@ -116,29 +185,10 @@ async def _scene_description_from_script(
     if not scenes:
         return base_desc
 
-    evidence: list[str] = []
-    all_spatial_actions: list[str] = []
-    context: list[str] = []
-    for episode_no, scene in scenes:
-        for item in (scene.int_ext, scene.time_of_day, scene.dramatic_goal, scene.power_geometry):
-            value = (item or "").strip()
-            if value and value not in context:
-                context.append(value)
-        for beat in scene.beats:
-            line = " ".join(
-                value.strip()
-                for value in (beat.action or "", beat.stage_note or "")
-                if value and value.strip()
-            )
-            if not line or not _SPATIAL_ACTION_RE.search(line):
-                continue
-            all_spatial_actions.append(line)
-            marked = f"第{episode_no}集：{line[:180]}"
-            if marked not in evidence and len(evidence) < 16:
-                evidence.append(marked)
-
-    corpus = "\n".join([*context, *all_spatial_actions])
-    requirements = _derive_scene_requirements(corpus)
+    contract = _scene_contract_from_rows(scenes)
+    context = contract["context"]
+    requirements = contract["requirements"]
+    evidence = contract["evidence"]
     parts = [base_desc.strip(), f"场景用途与氛围：{'；'.join(context[:8])}" if context else ""]
     if requirements:
         parts.append("剧情空间硬约束（必须进入建筑结构和俯视平面图）：" + "".join(requirements))
