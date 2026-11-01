@@ -191,5 +191,8 @@ export type CanvasStale = {
     settings_added?: string[]
     settings_changed?: { title: string; fields: string[] }[]
     settings_removed?: string[]
+    /** 已落库的图片/视频资产节点；源资产不会因为画布删节点而被删除 */
+    assets_added?: string[]
+    assets_changed?: { name: string; fields: string[] }[]
   }
 }

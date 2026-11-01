@@ -114,6 +114,8 @@ async def _upsert_scene(
     scene.int_ext = _require_text(payload.get("int_ext"), "int_ext")[:8] or "内景"
     scene.dramatic_goal = _require_text(payload.get("dramatic_goal"), "dramatic_goal")
     scene.power_geometry = _require_text(payload.get("power_geometry"), "power_geometry")
+    if payload.get("asset_prompt") is not None:
+        scene.asset_prompt = _require_text(payload.get("asset_prompt"), "asset_prompt")
     chars = payload.get("characters") or []
     if not isinstance(chars, list):
         raise ValidationError("characters 必须是数组")

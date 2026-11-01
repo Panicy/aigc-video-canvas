@@ -51,7 +51,7 @@ const DOCK_NODES: { kind: string | null; label: string; icon: IconName; badge?: 
 /** 把 stale 摘要翻成一句话：剧本 · 段2、段3 · 新增段 7 */
 function staleLabel(info: CanvasStale): string {
   const s = info.summary
-  if (!s) return '分镜有改动'
+  if (!s) return '项目数据有改动'
   const list = (arr: number[]) =>
     arr.length > 3 ? `${arr.slice(0, 3).join('、')} 等 ${arr.length} 段` : arr.join('、')
 
@@ -64,7 +64,9 @@ function staleLabel(info: CanvasStale): string {
   if (s.settings_added?.length) bits.push(`新增素材 ${s.settings_added.length}`)
   if (s.settings_changed?.length) bits.push(`素材 ${s.settings_changed.length}`)
   if (s.settings_removed?.length) bits.push(`删除素材 ${s.settings_removed.length}`)
-  return bits.length ? bits.join(' · ') : '分镜有改动'
+  if (s.assets_added?.length) bits.push(`新增资产 ${s.assets_added.length}`)
+  if (s.assets_changed?.length) bits.push(`资产 ${s.assets_changed.length}`)
+  return bits.length ? bits.join(' · ') : '项目数据有改动'
 }
 
 /** 画布上的弹窗页 */
@@ -283,7 +285,7 @@ function CanvasInner({ projectId }: { projectId: string }) {
   const { balance } = useBalance()
 
   const doc = useCanvasDoc(activeId)
-  // 分镜改过之后画布就"过期"了。不自动覆盖（用户可能正在画布上编辑），
+  // 项目剧集、资产或分镜改过之后画布就“过期”了。不自动覆盖（用户可能正在画布上编辑），
   // 只在这里报一下，让他点一下才同步。
   const [staleInfo, setStaleInfo] = useState<CanvasStale | null>(null)
   const [syncingCanvas, setSyncingCanvas] = useState(false)
@@ -468,11 +470,11 @@ function CanvasInner({ projectId }: { projectId: string }) {
     }
   }, [activeId])
 
-  /** 点「同步」：先把本地未保存的改动落盘（否则会被覆盖丢），再让后端按分集更新。 */
-  const handleSyncCanvas = useCallback(async () => {
+  /** 双向同步前先保存画布；回写后端会再用项目真值整理一次绑定节点。 */
+  const handleSyncCanvas = useCallback(async (direction: 'to_canvas' | 'to_project') => {
     if (!activeId || syncingCanvas) return
     if (doc.saveState === 'dirty' || doc.saveState === 'saving') {
-      const ok = await doc.save({ note: 'before episode sync' })
+      const ok = await doc.save({ note: `before ${direction} sync` })
       if (!ok) {
         notify('你有未保存的改动且与画布冲突，先「拉最新」再同步', 'warn')
         return
@@ -480,11 +482,16 @@ function CanvasInner({ projectId }: { projectId: string }) {
     }
     setSyncingCanvas(true)
     try {
-      await api.post(`/canvases/${activeId}/sync`, {})
+      const result = await api.post<{ report?: { warnings?: string[] } }>(`/canvases/${activeId}/sync`, { direction })
       await doc.reload()
       await loadList()
       setStaleInfo(null)
-      notify('画布已按分镜更新')
+      const warningCount = result.report?.warnings?.length ?? 0
+      if (direction === 'to_project') {
+        notify(warningCount ? `已回写项目，另有 ${warningCount} 条未覆盖提示` : '剧集、资产和分镜已回写项目')
+      } else {
+        notify('剧集、资产和分镜已拉取到画布')
+      }
     } catch (e) {
       notify(e instanceof ApiError ? e.message : '同步失败', 'bad')
     } finally {
@@ -1510,6 +1517,19 @@ function CanvasInner({ projectId }: { projectId: string }) {
             <div className="fixed inset-0 z-30" onClick={() => setActionsOpen(false)} />
             <div className="absolute right-0 top-9 z-40 w-44 overflow-hidden rounded-xl bg-[#1c1c1c] p-1.5 shadow-[0_16px_44px_rgba(0,0,0,0.6)]">
               <TopActionRow name="check" label="保存画布" onClick={() => { setActionsOpen(false); void saveNow(doc, notify) }} />
+              <TopActionRow
+                name="download"
+                label={syncingCanvas ? '同步中…' : '项目 → 画布'}
+                disabled={syncingCanvas}
+                onClick={() => { setActionsOpen(false); void handleSyncCanvas('to_canvas') }}
+              />
+              <TopActionRow
+                name="upload"
+                label={syncingCanvas ? '同步中…' : '画布 → 项目'}
+                disabled={syncingCanvas}
+                onClick={() => { setActionsOpen(false); void handleSyncCanvas('to_project') }}
+              />
+              <div className="mx-2 my-1 border-t border-white/[0.07]" />
               <TopActionRow name="history" label="版本历史" onClick={() => { setActionsOpen(false); setShowVersions(true) }} />
               <TopActionRow name="grid" label="整理对齐" onClick={() => { setActionsOpen(false); tidyNodes() }} />
               <TopActionRow name="image" label="按比例预设重排" onClick={() => { setActionsOpen(false); void relayoutByPreset() }} />
@@ -1767,16 +1787,16 @@ function CanvasInner({ projectId }: { projectId: string }) {
         }}
       />
 
-      {/* 分镜改过但画布还没跟上 —— 不自动覆盖，让用户点一下 */}
+      {/* 项目数据改过但画布还没跟上 —— 不自动覆盖，让用户点一下 */}
       {staleInfo && !doc.error && (
         <div className="absolute inset-x-0 top-12 z-20 mx-auto flex w-fit max-w-[90vw] items-center gap-2.5 rounded-full border border-warn/35 bg-warn/[0.12] px-3.5 py-1.5 text-[11px] text-warn backdrop-blur">
           <span className="truncate">画布已过期：{staleLabel(staleInfo)}</span>
           <button
-            onClick={() => void handleSyncCanvas()}
+            onClick={() => void handleSyncCanvas('to_canvas')}
             disabled={syncingCanvas}
             className="shrink-0 rounded-full bg-warn/20 px-2 py-0.5 font-medium transition-colors hover:bg-warn/30 disabled:opacity-50"
           >
-            {syncingCanvas ? '同步中…' : '同步'}
+            {syncingCanvas ? '同步中…' : '拉取到画布'}
           </button>
           <button
             onClick={() => setStaleInfo(null)}

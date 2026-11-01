@@ -31,6 +31,7 @@ def scene_out(s: ScriptScene, *, with_beats: bool = True) -> dict[str, Any]:
         "int_ext": s.int_ext,
         "dramatic_goal": s.dramatic_goal,
         "power_geometry": s.power_geometry,
+        "asset_prompt": s.asset_prompt,
         "characters": s.characters_json or [],
         "status": s.status,
     }

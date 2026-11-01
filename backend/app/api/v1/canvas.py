@@ -197,17 +197,32 @@ async def canvas_relayout(
 
 @router.get("/canvases/{canvas_id}/stale")
 async def canvas_stale(canvas_id: str, user: CurrentUser, session: SessionDep) -> dict[str, Any]:
-    """这张画布相对它所属的那一集，有没有过期。
+    """这张画布相对所属剧集、设定、资产与分镜有没有过期。
 
     前端打开画布时调一次：stale=true 就显示「画布已过期 · 点此同步」。
-    只算不写，用户没点同步之前画布不会被改。
+    只算不写，用户没点“项目 → 画布”之前画布不会被改。
     """
     return await canvas_service.preview_episode_sync(session, user, canvas_id)
 
 
 @router.post("/canvases/{canvas_id}/sync")
-async def canvas_sync(canvas_id: str, user: CurrentUser, session: SessionDep) -> dict[str, Any]:
-    """按所属分集把画布更新到最新（原地更新，保持节点位置）。"""
+async def canvas_sync(
+    canvas_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+    payload: dict[str, Any] = Body(default={}),
+) -> dict[str, Any]:
+    """双向同步剧集、资产与分镜。direction=to_canvas / to_project。"""
+    direction = str(payload.get("direction") or "to_canvas")
+    if direction == "to_project":
+        canvas, report = await canvas_service.sync_project_from_canvas(
+            session, user, canvas_id
+        )
+        data = await _with_prices(session, canvas)
+        return {**data, "report": report, "created": False}
+    if direction != "to_canvas":
+        raise ValidationError("direction 只能是 to_canvas / to_project")
+
     canvas = await canvas_service.get_owned(session, user, canvas_id)
     doc = canvas.doc_json or {}
     episode_id = ""

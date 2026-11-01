@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any
 
 from sqlalchemy import delete, select
@@ -15,13 +16,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db.base import utcnow
-from app.domain import canvas_schema as cs
+from app.domain import camera_rules, canvas_schema as cs, script_parser
+from app.domain.models.asset import Asset
 from app.domain.models.canvas import Canvas, CanvasVersion
 from app.domain.models.pricing import PriceRule
 from app.domain.models.project import Project
 from app.domain.models.script import ScriptEpisode, ScriptScene
 from app.domain.models.user import AppUser
-from app.domain.services import project_service, storyboard_service
+from app.domain.services import asset_service, project_service, script_service, storyboard_service
 from app.errors import Conflict, NotFound, ValidationError
 from app.logging import get_logger
 
@@ -295,18 +297,25 @@ async def import_toonflow(
 
 
 def _episode_text_data(episode: ScriptEpisode, scenes: list[Any]) -> dict[str, Any]:
-    """剧本节点的正文：场 / 节拍摘要，够画布上一眼看清这一集在讲什么。"""
-    lines = [f"# 第 {episode.episode_no} 集 · {episode.title}", ""]
+    """剧本节点正文使用可再次解析的正式剧本格式，支持画布回写。"""
+    lines = [f"# 第 {episode.episode_no} 集｜{episode.title}", ""]
     if episode.logline:
-        lines += [episode.logline, ""]
+        lines += [f"本集梗概：{episode.logline}", ""]
     for sc in scenes:
-        lines.append(f"## 第 {sc.scene_no} 场 · {sc.location or '—'} · {sc.time_of_day or '—'}")
+        scene_bits = [sc.int_ext or "内景", sc.location or "未命名场景"]
+        if sc.time_of_day:
+            scene_bits.append(sc.time_of_day)
+        lines.append(f"## 第 {sc.scene_no} 场：{'·'.join(scene_bits)}")
         if sc.dramatic_goal:
-            lines.append(f"戏剧目标：{sc.dramatic_goal}")
+            lines.append(f"▲ 戏剧目标：{sc.dramatic_goal}")
         for b in sorted(sc.beats, key=lambda x: x.beat_no) if sc.beats else []:
             who = "、".join(b.characters_json or []) if b.characters_json else ""
             body = b.dialogue or b.action or ""
-            lines.append(f"- 节拍{b.beat_no}（{b.kind}）{who}：{body}")
+            if b.kind == "dialogue" and who:
+                note = f"（{b.stage_note}）" if b.stage_note else ""
+                lines.append(f"{who}{note}：{body}")
+            elif body:
+                lines.append(f"▲ {body}")
         lines.append("")
     return {
         "title": f"第 {episode.episode_no} 集 · {episode.title}",
@@ -471,10 +480,12 @@ def collect_settings(
             bits.append(tod)
         if ie:
             bits.append(ie)
-        prompt = "，".join(bits) + "。"
-        if goal:
-            prompt += f"{goal}。"
-        prompt += "电影感场景概念图，环境空镜，不出现人物，无文字"
+        prompt = _txt(getattr(sc, "asset_prompt", ""))
+        if not prompt:
+            prompt = "，".join(bits) + "。"
+            if goal:
+                prompt += f"{goal}。"
+            prompt += "电影感场景概念图，环境空镜，不出现人物，无文字"
         hit = [str(seg.id) for seg in segments if str(seg.scene_id) == str(sc.id)]
         items.append(
             {
@@ -541,6 +552,48 @@ def setting_block_top(total_h: float) -> float:
     return SEG_Y0 - 80 - total_h
 
 
+def _asset_node_data(asset: Asset) -> dict[str, Any]:
+    raw, thumb = asset_service.signed_urls(asset)
+    return {
+        "asset_id": asset.id,
+        "name": asset.name,
+        "anchor_code": asset.anchor_code or "",
+        "media_kind": asset.kind if asset.kind in {"image", "video", "audio"} else "file",
+        "role": asset.role,
+        "target_kind": asset.target_kind,
+        "target_id": asset.target_id,
+        "url": raw,
+        "thumb_url": thumb,
+        "source": "project",
+    }
+
+
+async def _assets_for_episode(
+    session: AsyncSession, project_id: str, segments: list[Any]
+) -> list[Asset]:
+    """返回设定资产和本集分镜实际引用的媒体，供资产节点同步。"""
+    segment_ids = {str(seg.id) for seg in segments}
+    shot_ids = {
+        str(shot.id)
+        for seg in segments
+        for shot in (getattr(seg, "shots", None) or [])
+    }
+    rows = list(
+        await session.scalars(
+            select(Asset)
+            .where(Asset.project_id == project_id, Asset.status == "ready")
+            .order_by(Asset.created_at)
+        )
+    )
+    return [
+        asset
+        for asset in rows
+        if asset.role in {"character", "scene", "prop"}
+        or str(asset.target_id or "") in segment_ids | shot_ids
+        or asset.id in {str(seg.render_asset_id) for seg in segments if seg.render_asset_id}
+    ]
+
+
 async def canvas_from_episode(
     session: AsyncSession,
     user: AppUser,
@@ -570,6 +623,7 @@ async def canvas_from_episode(
 
     # 段没有 episode_id，经 scene 关联；用现成的按集查询，别在画布层再写一遍 join
     segments = await storyboard_service.list_segments_by_episode(session, episode_id)
+    assets = await _assets_for_episode(session, project_id, segments)
 
     scenes = sorted(episode.scenes, key=lambda s: s.scene_no) if episode.scenes else []
     text_node = cs.make_node(
@@ -632,6 +686,17 @@ async def canvas_from_episode(
                     }
                 )
 
+    # 已登记媒体单独使用 asset 节点，和“待生成的设定图”区分开。
+    for i, asset in enumerate(assets):
+        col, row = i % 3, i // 3
+        nodes.append(
+            cs.make_node(
+                "asset",
+                position={"x": 1320 + col * 260, "y": SEG_Y0 + row * 190},
+                data=_asset_node_data(asset),
+            )
+        )
+
     doc, issues = cs.normalize_doc(
         {"nodes": nodes, "edges": edges, "viewport": {"x": 120, "y": 300, "zoom": 0.6}}
     )
@@ -647,15 +712,26 @@ async def canvas_from_episode(
     return canvas, {
         "episode_id": episode.id,
         "segments": len(segments),
-        "settings": len(nodes) - len(segments) - 1,
+        "settings": len(nodes) - len(segments) - len(assets) - 1,
+        "assets": len(assets),
         "nodes": len(nodes),
         "issues": issues,
     }
 
 
-SEG_COMPARE_KEYS = ("prompt", "duration", "ratio", "status", "segment_no")
+SEG_COMPARE_KEYS = (
+    "prompt",
+    "duration",
+    "ratio",
+    "resolution",
+    "model",
+    "status",
+    "segment_no",
+    "asset_id",
+)
 TEXT_COMPARE_KEYS = ("title", "content")
 SETTING_COMPARE_KEYS = ("title", "prompt", "aspect_ratio")
+ASSET_COMPARE_KEYS = ("name", "anchor_code", "media_kind", "role", "target_kind", "target_id")
 
 
 def _changed_keys(
@@ -671,6 +747,7 @@ def plan_episode_sync(
     canvas: Canvas,
     episode: ScriptEpisode,
     segments: list[Any],
+    assets: list[Asset],
     ratio: str,
     *,
     with_settings: bool = True,
@@ -760,6 +837,41 @@ def plan_episode_sync(
         if sid not in live:
             ops.append({"op": "delete_node", "id": node["id"]})
             summary["removed"].append((node.get("data") or {}).get("segment_no"))
+
+    # ---- 已登记资产 ----
+    # 只增补/更新，不因画布缺节点删除资产；画布是视图，删除节点不等于删除源文件。
+    by_asset: dict[str, dict[str, Any]] = {}
+    for n in nodes:
+        if n.get("kind") != "asset":
+            continue
+        aid = (n.get("data") or {}).get("asset_id")
+        if aid:
+            by_asset[str(aid)] = n
+    summary["assets_added"] = []
+    summary["assets_changed"] = []
+    for i, asset in enumerate(assets):
+        data = _asset_node_data(asset)
+        node = by_asset.get(str(asset.id))
+        if node is None:
+            col, row = i % 3, i // 3
+            ops.append(
+                {
+                    "op": "add_node",
+                    "id": f"asset_{asset.id}",
+                    "kind": "asset",
+                    "x": 1320 + col * 260,
+                    "y": SEG_Y0 + row * 190,
+                    "data": data,
+                }
+            )
+            summary["assets_added"].append(asset.name or asset.id)
+            continue
+        diff = _changed_keys(node.get("data") or {}, data, ASSET_COMPARE_KEYS)
+        if diff:
+            ops.append({"op": "update_node", "id": node["id"], "data": data})
+            summary["assets_changed"].append(
+                {"name": asset.name or asset.id, "fields": diff}
+            )
 
     # ---- 设定区（角色 / 场景 / 道具）----
     # 画布上早先没有设定节点的（老画布），第一次 sync 会补齐；
@@ -898,11 +1010,13 @@ async def sync_canvas_from_episode(
     if episode is None:
         raise NotFound("分集不存在", detail={"episode_id": episode_id})
     segments = await storyboard_service.list_segments_by_episode(session, episode_id)
+    assets = await _assets_for_episode(session, project_id, segments)
 
     ops, summary, _text_id = plan_episode_sync(
         existing,
         episode,
         segments,
+        assets,
         ratio,
         with_settings=with_settings,
         wire_settings=wire_settings,
@@ -914,6 +1028,7 @@ async def sync_canvas_from_episode(
             "noop": True,
             "episode_id": episode_id,
             "segments": len(segments),
+            "assets": len(assets),
             "summary": summary,
             "added": [],
             "updated": [],
@@ -928,6 +1043,7 @@ async def sync_canvas_from_episode(
     )
     report["episode_id"] = episode_id
     report["segments"] = len(segments)
+    report["assets"] = len(assets)
     report["created_segments"] = len(summary["added"])
     report["summary"] = summary
     return canvas, report, False
@@ -982,8 +1098,9 @@ async def preview_episode_sync(
         ratio = "9:16"
 
     segments = await storyboard_service.list_segments_by_episode(session, episode_id)
+    assets = await _assets_for_episode(session, canvas.project_id, segments)
     ops, summary, _ = plan_episode_sync(
-        canvas, episode, segments, ratio, with_settings=with_settings
+        canvas, episode, segments, assets, ratio, with_settings=with_settings
     )
 
     return {
@@ -993,8 +1110,323 @@ async def preview_episode_sync(
         "episode_title": f"第 {episode.episode_no} 集 · {episode.title}",
         "canvas_revision": canvas.head_revision,
         "segments": len(segments),
+        "assets": len(assets),
         "summary": summary,
     }
+
+
+_LEGACY_SCENE = re.compile(r"^##\s*第\s*(\d+)\s*场\s*·\s*(.*?)\s*·\s*(.*?)\s*$")
+_LEGACY_BEAT = re.compile(
+    r"^-\s*节拍\s*(\d+)\s*[（(](action|dialogue|emotion)[）)]\s*(.*?)\s*[：:]\s*(.*)$"
+)
+_SHOT_DIALOGUE = re.compile(r"^<d>\s*(?:\[Chinese\]\s*)?(.*?)\s*</d>$", re.I)
+
+
+def _legacy_episode_payload(episode: ScriptEpisode, content: str) -> dict[str, Any] | None:
+    """兼容旧画布的“节拍摘要”格式，避免升级后第一次回写污染正文。"""
+    existing = {int(sc.scene_no): sc for sc in episode.scenes}
+    scenes: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for raw in content.splitlines():
+        line = raw.strip()
+        sm = _LEGACY_SCENE.match(line)
+        if sm:
+            no = int(sm.group(1))
+            old = existing.get(no)
+            current = {
+                "scene_no": no,
+                "location": sm.group(2).strip(" —-"),
+                "time_of_day": sm.group(3).strip(" —-"),
+                "int_ext": getattr(old, "int_ext", "内景") or "内景",
+                "dramatic_goal": getattr(old, "dramatic_goal", "") or "",
+                "power_geometry": getattr(old, "power_geometry", "") or "",
+                "asset_prompt": getattr(old, "asset_prompt", "") or "",
+                "characters": list(getattr(old, "characters_json", None) or []),
+                "beats": [],
+            }
+            scenes.append(current)
+            continue
+        bm = _LEGACY_BEAT.match(line)
+        if bm and current is not None:
+            kind = bm.group(2)
+            who = [x.strip() for x in re.split(r"[、,/／]", bm.group(3)) if x.strip()]
+            body = bm.group(4).strip()
+            current["beats"].append(
+                {
+                    "beat_no": len(current["beats"]) + 1,
+                    "kind": kind,
+                    "characters": who,
+                    "dialogue": body if kind == "dialogue" else "",
+                    "action": body if kind != "dialogue" else "",
+                }
+            )
+    if not scenes:
+        return None
+    return {"scenes": scenes}
+
+
+def _episode_payload_from_canvas(
+    episode: ScriptEpisode, data: dict[str, Any]
+) -> dict[str, Any]:
+    content = str(data.get("content") or "").strip()
+    if not content:
+        raise ValidationError("剧本节点正文为空，不能回写项目")
+
+    legacy = _legacy_episode_payload(episode, content)
+    if legacy is not None:
+        parsed_scenes = legacy["scenes"]
+        parsed_title = episode.title
+        parsed_logline = episode.logline
+    else:
+        full = script_parser.parse_script_full(content)
+        if not full.episodes or not full.episodes[0].parsed.scenes:
+            raise ValidationError(
+                "剧本节点没有解析出场次",
+                hint="场头请写成「## 第1场：内景·地点·日」，台词写成「人物：台词」",
+            )
+        draft = full.episodes[0]
+        parsed_scenes = [dict(sc) for sc in draft.parsed.scenes]
+        parsed_title = draft.title or episode.title
+        parsed_logline = draft.logline or episode.logline
+
+    old_scenes = {int(sc.scene_no): sc for sc in episode.scenes}
+    for scene in parsed_scenes:
+        old = old_scenes.get(int(scene.get("scene_no") or 0))
+        beats = []
+        dramatic_goal = str(scene.get("dramatic_goal") or "")
+        for beat in scene.get("beats") or []:
+            action = str(beat.get("action") or "")
+            if action.startswith("戏剧目标："):
+                dramatic_goal = action.split("：", 1)[1].strip()
+                continue
+            speakers = [str(x) for x in (beat.get("characters") or [])]
+            if speakers == ["戏剧目标"]:
+                dramatic_goal = str(beat.get("dialogue") or "").strip()
+                continue
+            beats.append(beat)
+        for index, beat in enumerate(beats, 1):
+            beat["beat_no"] = index
+        scene["beats"] = beats
+        scene["dramatic_goal"] = dramatic_goal or getattr(old, "dramatic_goal", "")
+        scene["power_geometry"] = str(scene.get("power_geometry") or getattr(old, "power_geometry", ""))
+        scene["asset_prompt"] = str(scene.get("asset_prompt") or getattr(old, "asset_prompt", ""))
+        scene["status"] = str(scene.get("status") or getattr(old, "status", "draft"))
+        scene["characters"] = list(
+            dict.fromkeys(
+                str(name)
+                for beat in beats
+                for name in (beat.get("characters") or [])
+                if str(name).strip()
+            )
+        )
+
+    parsed_title = re.sub(r"^第\s*\d+\s*集\s*[·｜|]?\s*", "", parsed_title).strip()
+    node_title = re.sub(
+        r"^第\s*\d+\s*集\s*[·｜|]?\s*", "", str(data.get("title") or "")
+    ).strip()
+    # 标题输入框和正文集头都能编辑：优先采用相对项目原值真正发生变化的一边。
+    title = node_title if node_title and node_title != episode.title else parsed_title
+    return {
+        "episode_no": episode.episode_no,
+        "title": title or episode.title,
+        "logline": parsed_logline,
+        "target_duration_s": episode.target_duration_s,
+        "status": episode.status,
+        "cast": list(episode.cast_json or []),
+        "props": list(episode.props_json or []),
+        "scenes": parsed_scenes,
+    }
+
+
+def _shots_from_canvas_prompt(prompt: str) -> list[dict[str, str]] | None:
+    """解析平台自己生成的逐镜提示词；自由格式 H3 长提示词不会被猜写回。"""
+    shots: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for raw in (prompt or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        dm = _SHOT_DIALOGUE.match(line)
+        if dm and current is not None:
+            current["dialogue"] = dm.group(1).strip()
+            continue
+        head, sep, action = line.partition("：")
+        if not sep:
+            head, sep, action = line.partition(":")
+        parts = [x.strip() for x in head.split("·") if x.strip()]
+        if len(parts) < 3:
+            return None
+        shot_size, camera_view, camera_move = parts[:3]
+        if (
+            shot_size not in camera_rules.SHOT_SIZE
+            or camera_view not in camera_rules.CAMERA_VIEW
+            or camera_move not in camera_rules.CAMERA_MOVE
+        ):
+            return None
+        current = {
+            "shot_size": shot_size,
+            "camera_view": camera_view,
+            "camera_move": camera_move,
+            "action": action.strip(),
+            "dialogue": "",
+        }
+        if "空镜" in parts[3:]:
+            current["action"] = f"空镜：{current['action']}"
+        shots.append(current)
+    return shots or None
+
+
+async def sync_project_from_canvas(
+    session: AsyncSession,
+    user: AppUser,
+    canvas_id: str,
+) -> tuple[Canvas, dict[str, Any]]:
+    """把画布中已绑定的剧集、素材和分镜修改回写项目，再规范化回画布。"""
+    canvas = await get_owned(session, user, canvas_id)
+    nodes = (canvas.doc_json or {}).get("nodes") or []
+    text_node = next(
+        (n for n in nodes if (n.get("data") or {}).get("episode_id")), None
+    )
+    if text_node is None:
+        raise ValidationError(
+            "这张画布没有绑定剧集，不能回写项目",
+            hint="先用「按分集铺开」创建剧集画布",
+        )
+    episode_id = str((text_node.get("data") or {}).get("episode_id") or "")
+    episode = await script_service.get_episode_detail(session, canvas.project_id, episode_id)
+
+    report: dict[str, Any] = {
+        "direction": "to_project",
+        "episode": False,
+        "settings": [],
+        "storyboards": [],
+        "assets": [],
+        "warnings": [],
+    }
+
+    payload = _episode_payload_from_canvas(episode, text_node.get("data") or {})
+    episode = await script_service.upsert_episode(
+        session, user.id, canvas.project_id, payload
+    )
+    report["episode"] = True
+
+    # 素材提示节点 → 人物/场景/道具设定。
+    cast = [dict(x) for x in (episode.cast_json or []) if isinstance(x, dict)]
+    props = [dict(x) for x in (episode.props_json or []) if isinstance(x, dict)]
+    cast_by_name = {str(x.get("name") or ""): x for x in cast}
+    prop_by_name = {str(x.get("name") or ""): x for x in props}
+    scenes_by_location: dict[str, list[ScriptScene]] = {}
+    for scene in episode.scenes:
+        scenes_by_location.setdefault(str(scene.location or ""), []).append(scene)
+    for node in nodes:
+        data = node.get("data") or {}
+        subject_kind = str(data.get("subject_kind") or "")
+        subject_key = str(data.get("subject_key") or "").strip()
+        prompt = str(data.get("prompt") or "").strip()
+        if not subject_kind or not subject_key:
+            continue
+        if subject_kind == "character":
+            item = cast_by_name.setdefault(subject_key, {"name": subject_key})
+            item["prompt"] = prompt
+        elif subject_kind == "prop":
+            item = prop_by_name.setdefault(subject_key, {"name": subject_key})
+            item["prompt"] = prompt
+        elif subject_kind == "scene" and subject_key in scenes_by_location:
+            # 同一地点跨多场共用一份空间合同，避免下一次拉取时各场提示词分叉。
+            for scene in scenes_by_location[subject_key]:
+                scene.asset_prompt = prompt
+        else:
+            report["warnings"].append(f"素材节点「{subject_key}」没有匹配到项目设定")
+            continue
+        report["settings"].append(subject_key)
+    episode.cast_json = list(cast_by_name.values())
+    episode.props_json = list(prop_by_name.values())
+
+    # 分镜节点 → 段参数与逐镜动作。自由格式 prompt 只保留在画布，不做不可靠反解。
+    segments = await storyboard_service.list_segments_by_episode(session, episode_id)
+    by_segment = {str(seg.id): seg for seg in segments}
+    for node in nodes:
+        data = node.get("data") or {}
+        segment_id = str(data.get("segment_id") or "")
+        if not segment_id:
+            continue
+        segment = by_segment.get(segment_id)
+        if segment is None:
+            report["warnings"].append(f"分镜节点 {node.get('id')} 对应的段已不存在")
+            continue
+        duration = int(data.get("duration") or segment.target_duration_s or 0)
+        if duration not in storyboard_service.H3_DURATIONS:
+            raise ValidationError(
+                f"分镜段 {segment.segment_no} 时长 {duration}s 不是 H3 合法档位",
+                hint="请选择 4~15 秒",
+            )
+        segment.target_duration_s = duration
+        resolution = str(data.get("resolution") or segment.resolution or "480P")
+        ratio = str(data.get("ratio") or segment.ratio or "9:16")
+        if resolution not in cs.VIDEO_RESOLUTIONS:
+            raise ValidationError(
+                f"分镜段 {segment.segment_no} 分辨率 {resolution} 不受支持",
+                detail={"valid": cs.VIDEO_RESOLUTIONS},
+            )
+        if ratio not in cs.VIDEO_RATIOS:
+            raise ValidationError(
+                f"分镜段 {segment.segment_no} 画幅 {ratio} 不受支持",
+                detail={"valid": cs.VIDEO_RATIOS},
+            )
+        segment.resolution = resolution
+        segment.ratio = ratio
+        # 当前生产链以 H3 为主，画布里遗留的展示名称不能污染分镜模型锁。
+        requested_model = str(data.get("model") or segment.model or "MiniMax-H3")
+        segment.model = (
+            requested_model
+            if requested_model in {"MiniMax-H3", "minimax-h3", "minimax-h3-lite"}
+            else "MiniMax-H3"
+        )
+        segment.node_ref = str(node.get("id") or "")[:64] or None
+        asset_id = str(data.get("asset_id") or "")
+        if asset_id:
+            asset = await asset_service.get_owned_asset(session, user, asset_id)
+            if asset.project_id != canvas.project_id or asset.kind != "video":
+                raise ValidationError(f"分镜段 {segment.segment_no} 绑定的不是本项目视频资产")
+            segment.render_asset_id = asset.id
+        parsed_shots = _shots_from_canvas_prompt(str(data.get("prompt") or ""))
+        if parsed_shots is not None and len(parsed_shots) == len(segment.shots):
+            for shot, parsed in zip(sorted(segment.shots, key=lambda x: x.shot_no), parsed_shots):
+                shot.shot_size = parsed["shot_size"]
+                shot.camera_view = parsed["camera_view"]
+                shot.camera_move = parsed["camera_move"]
+                shot.action = parsed["action"]
+                shot.dialogue = parsed["dialogue"]
+        elif str(data.get("prompt") or "").strip() != _segment_video_data(segment, segment.ratio).get("prompt"):
+            report["warnings"].append(
+                f"分镜段 {segment.segment_no} 使用自由格式提示词，已回写参数，未反解逐镜字段"
+            )
+        segment.qc_status = "stale"
+        report["storyboards"].append(segment.segment_no)
+
+    # 实体资产节点只允许改名称和锚点；删除画布节点不会删除源文件。
+    for node in nodes:
+        if node.get("kind") != "asset":
+            continue
+        data = node.get("data") or {}
+        asset_id = str(data.get("asset_id") or "")
+        if not asset_id:
+            continue
+        asset = await asset_service.get_owned_asset(session, user, asset_id)
+        if asset.project_id != canvas.project_id:
+            continue
+        asset.name = str(data.get("name") or asset.name)[:255]
+        asset.anchor_code = str(data.get("anchor_code") or "")[:24] or None
+        report["assets"].append(asset.id)
+
+    await session.commit()
+
+    # 回写完成后以项目数据重新规范化节点，避免两边显示继续分叉。
+    synced, pull_report, _created = await sync_canvas_from_episode(
+        session, user, canvas.project_id, episode_id
+    )
+    report["normalized"] = pull_report
+    return synced, report
 
 
 async def parse_upload(raw_bytes: bytes) -> dict[str, Any]:

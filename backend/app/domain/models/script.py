@@ -69,6 +69,9 @@ class ScriptScene(Base, IdMixin, TimestampMixin):
     dramatic_goal: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # 权力几何：谁在上位、谁被压迫，用空间表达
     power_geometry: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    # 场景资产图的人工提示词。为空时由空间合同自动生成；画布回写时落这里，
+    # 避免用户在画布里精修后，下次从项目同步又被默认提示词覆盖。
+    asset_prompt: Mapped[str] = mapped_column(Text, nullable=False, default="")
     characters_json: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
     # 背景锚点库：[{"name": "林渊", "anchor": "身后青砖院墙"}] —— 每人身后最可辨识背景物
     # 「背景锚点锁」的数据来源（short-drama-director segment-splicing.md §背景锚点锁）
