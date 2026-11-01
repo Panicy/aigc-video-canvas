@@ -624,12 +624,12 @@ export default function SceneSegmentWorkbench({
                 )}
               </div>
               <p className="mt-1.5 text-[9px] leading-relaxed text-ink-faint">一张图预演整段动作相位，不等于逐镜出图，也不会直接当首帧。</p>
-              <div className="mt-2 flex min-w-0 flex-wrap gap-1.5">
+              <div className="mt-2 grid min-w-0 grid-cols-2 gap-1 rounded-md border border-border-soft bg-black/15 p-1">
                 <button
-                  className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-md border px-3 text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:border-border-soft disabled:bg-white/[0.02] disabled:text-ink-faint ${
+                  className={`inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded px-2 text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:bg-transparent disabled:text-ink-faint ${
                     storyboardUrl
-                      ? 'border-border bg-white/[0.035] text-ink-dim hover:border-accent/40 hover:bg-accent/[0.06] hover:text-accent'
-                      : 'border-accent/35 bg-accent/[0.12] text-accent hover:border-accent/55 hover:bg-accent/[0.18]'
+                      ? 'bg-white/[0.055] text-ink-dim hover:bg-white/[0.09] hover:text-ink'
+                      : 'bg-accent/[0.12] text-accent hover:bg-accent/[0.18]'
                   }`}
                   disabled={storyboardBusy || storyboardRunning}
                   onClick={() => submitStoryboard(Boolean(storyboardUrl))}
@@ -637,12 +637,24 @@ export default function SceneSegmentWorkbench({
                   {(storyboardBusy || storyboardRunning) ? (
                     <span className="h-3 w-3 animate-spin rounded-full border border-current border-t-transparent" />
                   ) : (
-                    <span className="text-[11px] leading-none" aria-hidden="true">{storyboardUrl ? '↻' : '▶'}</span>
+                    <svg aria-hidden="true" viewBox="0 0 16 16" className="h-3.5 w-3.5 shrink-0 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                      {storyboardUrl ? (
+                        <><path d="M13.2 5.8A5.5 5.5 0 1 0 13 10.7" /><path d="M13.2 2.8v3h-3" /></>
+                      ) : (
+                        <><path d="M3 3.5h10v9H3z" /><path d="m6.5 6 3.5 2-3.5 2z" /></>
+                      )}
+                    </svg>
                   )}
-                  {storyboardBusy || storyboardRunning ? '生成中…' : storyboardUrl ? '重新生成故事板' : '生成故事板图'}
+                  <span className="truncate">{storyboardBusy || storyboardRunning ? '生成中…' : storyboardUrl ? '重新生成' : '生成故事板'}</span>
                 </button>
-                <button className="rounded border border-border px-1.5 py-0.5 text-[10px] text-ink-dim hover:border-accent/50 hover:text-accent" onClick={() => setShowStoryboardPrompt((value) => !value)}>
-                  {showStoryboardPrompt ? '收起出图提示词' : '查看出图提示词'}
+                <button
+                  className={`inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded px-2 text-[10px] transition-colors ${showStoryboardPrompt ? 'bg-white/[0.055] text-ink' : 'text-ink-dim hover:bg-white/[0.055] hover:text-ink'}`}
+                  onClick={() => setShowStoryboardPrompt((value) => !value)}
+                >
+                  <svg aria-hidden="true" viewBox="0 0 16 16" className="h-3.5 w-3.5 shrink-0 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M4 2.5h5l3 3v8H4z" /><path d="M9 2.5v3h3M6 8h4M6 10.5h4" />
+                  </svg>
+                  <span className="truncate">{showStoryboardPrompt ? '收起提示词' : '查看提示词'}</span>
                 </button>
               </div>
               {showStoryboardPrompt && (
@@ -935,7 +947,13 @@ export default function SceneSegmentWorkbench({
                 {(speechPreparing || h3Compiling || busy || running) ? (
                   <span className="h-3 w-3 animate-spin rounded-full border border-current border-t-transparent" />
                 ) : (
-                  <span className="text-[11px] leading-none" aria-hidden="true">{videoUrl ? '↻' : '▶'}</span>
+                  <svg aria-hidden="true" viewBox="0 0 16 16" className="h-3.5 w-3.5 shrink-0 fill-none stroke-current" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    {videoUrl ? (
+                      <><path d="M13.2 5.8A5.5 5.5 0 1 0 13 10.7" /><path d="M13.2 2.8v3h-3" /></>
+                    ) : (
+                      <><rect x="2.5" y="3.5" width="8.5" height="9" rx="1" /><path d="m11 6.5 2.5-1.5v6L11 9.5z" /></>
+                    )}
+                  </svg>
                 )}
                 {speechPreparing ? '正在合成人物对白…' : h3Compiling ? `编译中 ${h3CompileElapsed}s…` : busy ? '提交中…' : running ? '生成中…' : videoUrl ? '重新生成本段视频' : '生成本段视频'}
               </button>
