@@ -84,6 +84,9 @@ ACTION_BEATS_EST = 6
 # “约 X 秒”的平台验收口径。创作规则仍由技能决定；这里仅判断产物是否满足
 # 项目设置的时长目标。90 秒对应 81~99 秒。
 DURATION_TOLERANCE = 0.10
+# 超出这个比例已经不是“待完善”，而是不可用于生产的错版。此类稿件不落库，
+# 避免 90 秒项目出现 4 分钟正文并继续流入分镜。
+EXTREME_DURATION_RATIO = 1.75
 
 # 同一份技能原文喂给模型要 20 秒上下，40 集各喂一次太慢 —— 切一次缓存住
 _BRIEF_CACHE: tuple[str, str] | None = None
@@ -378,7 +381,6 @@ def count_dialogue_chars(text: str) -> int:
 
 
 def _retry_prompt(
-    user_prompt: str,
     *,
     previous_text: str,
     est: int,
@@ -392,31 +394,76 @@ def _retry_prompt(
     lo, hi = duration_bounds(target_duration_s)
     target_chars = target_chars_for(target_duration_s)
     dialogue_chars = count_dialogue_chars(previous_text)
+    # 修订稿不直接瞄准宽门禁的下沿，否则模型稍一多删就会
+    # 从“过长”摆到“过短”。要求它落在中心窄带，再由平台用 lo~hi 验收。
+    aim_lo = target_duration_s
+    aim_hi = min(hi, max(aim_lo, round(target_duration_s * 1.05)))
+    min_beats = max(8, round(aim_lo / 4.5))
+    max_beats = max(min_beats + 4, round(aim_hi / 3))
     revision_head = (
-        user_prompt
-        + "\n\n下面是上一版完整正文。请在这一版上定向修订，输出修订后的完整正文；"
-        "不要重新发散剧情，不要解释修改过程。\n\n"
+        f"把下面这版正文剪辑为 {aim_lo}~{aim_hi} 秒的完整单集，"
+        f"平台最终验收范围是 {lo}~{hi} 秒，不得贴着下限写。"
+        f"成稿限 2~3 场、{min_beats}~{max_beats} 个总节拍、台词约 {target_chars} 字。"
+        "每个节拍只保留一个动作或一句台词；动作句不超过 30 字。"
+        "保留开场、核心因果、人物关系、关键证据和结尾钩子，合并重复问答与重复反应。"
+        "只输出修订后的完整剧本，不要解释、总结或审核报告。\n\n"
+        "【待剪辑正文】\n"
         + previous_text
-        + "\n\n"
+        + "\n\n【实测结果】\n"
     )
     if est > hi:
+        keep_ratio = max(25, min(95, round(target_duration_s / est * 100)))
         return (
             revision_head
             + f"上一版预估 {est} 秒、台词 {dialogue_chars} 字，超出 {lo}~{hi} 秒范围。"
-            f"把台词收敛到约 {target_chars} 字，删除重复解释和不推进剧情的节拍；"
-            "保留因果、人物关系、关键证据和结尾钩子。"
+            f"保留约 {keep_ratio}% 的有效内容，必须删减重复信息，"
+            f"但成稿预估不得低于 {aim_lo} 秒。"
         )
     return (
         revision_head
         + f"上一版预估 {est} 秒、台词 {dialogue_chars} 字，低于 {lo}~{hi} 秒范围。"
-        f"把台词补到约 {target_chars} 字，并补足有戏剧功能的反应和因果动作；"
-        "保持口语自然，不要机械拉长原句。"
+        "补充能推进因果的对话与反应，不要机械拉长原句。"
     )
 
 
 def _script_max_tokens(target_duration_s: int) -> int:
     """给不同集长留足正文空间，同时阻止模型无上限发散。"""
     return max(3200, min(7000, int(target_duration_s * 55)))
+
+
+def _revision_max_tokens(target_duration_s: int) -> int:
+    """推理模型会把 reasoning_content 也计入 max_tokens，压缩稿需单独留额度。"""
+    return max(8000, min(12000, _script_max_tokens(target_duration_s) * 2))
+
+
+def _revision_system_prompt() -> str:
+    """压缩轮只做剪辑，不重复投喂整份技能原文。"""
+    return (
+        "你是短剧剧本剪辑师。严格保留输入剧本的故事事件与人物，不新增支线。"
+        "按输入要求压缩或补足时长，保持原有专业剧本格式。"
+        "只输出剧本正文；不要输出思考过程、说明、代码块或验收报告。"
+    )
+
+
+def _script_generation_extra_body(client: Any) -> dict[str, Any] | None:
+    """Spark 写正文时关闭深度思考，避免额度全消耗在 reasoning_content。
+
+    这是讯飞 OpenAI 兼容接口的专有字段，所以只对 Spark 发送；
+    DeepSeek 及其他兼容模型保持标准请求体。
+    """
+    model_name = str(getattr(client, "model", "") or "").lower()
+    if model_name.startswith("spark-"):
+        return {"thinking": {"type": "disabled"}}
+    return None
+
+
+def _duration_is_extreme(est_seconds: int, target_duration_s: int) -> bool:
+    if est_seconds <= 0 or target_duration_s <= 0:
+        return True
+    return (
+        est_seconds < target_duration_s / EXTREME_DURATION_RATIO
+        or est_seconds > target_duration_s * EXTREME_DURATION_RATIO
+    )
 
 
 async def write_episode(
@@ -442,21 +489,23 @@ async def write_episode(
     from app.domain.services import agent_service
 
     if system_prompt is None:
-        system_prompt = build_system_prompt(target_duration_s, build_brief())
+        system_prompt = build_system_prompt(target_duration_s, brief or build_brief())
 
     client = await agent_service._client_for(session, model)
 
     hint_line = f"本集大纲：第{episode_no}集《{hint[0]}》｜{hint[1]}\n" if hint else ""
     lo, hi = duration_bounds(target_duration_s)
     target_chars = target_chars_for(target_duration_s)
+    min_beats = max(8, round(lo / 4.5))
+    max_beats = max(min_beats + 4, round(hi / 3))
     duration_line = (
         f"这一集目标约 {target_duration_s} 秒，生成后必须落在 {lo}~{hi} 秒验收范围。"
-        f"台词总量控制在约 {target_chars} 字，动作与反应写 5~8 个有效节拍；"
-        "不要用长篇解释或重复动作填时长。\n"
+        f"成稿限 2~3 场、总计 {min_beats}~{max_beats} 个节拍、台词约 {target_chars} 字；"
+        "每个节拍只写一个动作或一句台词，动作句不超过 30 字。"
+        "不要用长篇解释、重复问答或重复动作填时长。\n"
     )
     user_prompt = (
-        f"{brief}\n\n"
-        + (f"分集大纲：\n{outline}\n\n" if outline else "")
+        (f"分集大纲：\n{outline}\n\n" if outline else "")
         + hint_line
         + (
             "相邻集连续性参考（只用于承接人物状态和因果，不得把相邻集正文写进本集）：\n"
@@ -482,17 +531,25 @@ async def write_episode(
     best_text = ""        # 最接近目标的一版（模型死活不守规矩时兜底用）
     best_score = None     # 预估时长与目标的差，越小越好
     prompt = user_prompt
-    # 两版上限：第一版创作，第二版只做定向时长修订。过去三次整包非流式重写，
-    # 一集最坏会卡 12 分钟；现在改为流式，持续有增量就继续，只有长时间无数据才超时。
-    for attempt in range(2):
+    # 三版上限：第一版创作，后两版只做定向时长修订。过去整包非流式重写，
+    # 一集最坏会卡数分钟；现在改为流式，持续有增量就继续，只有长时间无数据才超时。
+    # 首轮负责创作，后两轮只做轻量时长剪辑。Spark 关闭深度思考后
+    # 修订轮通常十几秒，第三轮只在前两版仍未过门禁时发生。
+    for attempt in range(3):
         chunks: list[str] = []
         try:
+            active_system_prompt = system_prompt if attempt == 0 else _revision_system_prompt()
             async for event in client.stream(
-                [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
-                temperature=0.7,
-                max_tokens=_script_max_tokens(target_duration_s),
+                [{"role": "system", "content": active_system_prompt}, {"role": "user", "content": prompt}],
+                temperature=0.45 if attempt == 0 else 0.2,
+                max_tokens=(
+                    _script_max_tokens(target_duration_s)
+                    if attempt == 0
+                    else _revision_max_tokens(target_duration_s)
+                ),
                 timeout_s=max(120, settings.llm_timeout_s),
                 label=f"生成第{episode_no}集正文 · 第{attempt + 1}版",
+                extra_body=_script_generation_extra_body(client),
             ):
                 if event.kind == "text":
                     chunks.append(event.text)
@@ -511,7 +568,6 @@ async def write_episode(
                 episode_no, attempt + 1, est, lo, hi,
             )
             prompt = _retry_prompt(
-                user_prompt,
                 previous_text=text,
                 est=est,
                 target_duration_s=target_duration_s,
@@ -538,6 +594,13 @@ async def write_episode(
     if best_text:
         report = evaluate_script(best_text, target_duration_s)
         reason = "；".join(x["message"] for x in report["issues"])
+        if _duration_is_extreme(int(report["est_seconds"]), target_duration_s):
+            return "", "；".join(
+                filter(
+                    None,
+                    [reason, "三版均严重偏离目标时长，已拒绝落库；请重试本集或切换模型"],
+                )
+            )
         log.info(
             "写剧本：第 %s 集多次重试仍未通过，最接近版本 %ss",
             episode_no, report["est_seconds"],

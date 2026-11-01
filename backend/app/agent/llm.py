@@ -194,6 +194,7 @@ class LLMClient:
         stream: bool,
         temperature: float,
         max_tokens: int | None,
+        extra_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.model,
@@ -209,6 +210,8 @@ class LLMClient:
         if stream:
             # 让上游把用量带在最后一个 chunk 里，用于统计消耗
             body["stream_options"] = {"include_usage": True}
+        if extra_body:
+            body.update(extra_body)
         return body
 
     def _raise_for_status(self, status: int, body: str) -> None:
@@ -253,6 +256,7 @@ class LLMClient:
         max_tokens: int | None = None,
         timeout_s: float | None = None,
         label: str = "llm",
+        extra_body: dict[str, Any] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         from app.domain.services import activity_log
 
@@ -286,7 +290,12 @@ class LLMClient:
         output_chars = 0
 
         payload = self._payload(
-            messages, tools, stream=True, temperature=temperature, max_tokens=max_tokens
+            messages,
+            tools,
+            stream=True,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_body=extra_body,
         )
         try:
             async with httpx.AsyncClient(timeout=limit, trust_env=self.trust_env) as client:
