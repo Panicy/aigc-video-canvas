@@ -224,7 +224,21 @@ export default function SceneVideoBlock({
   const videoReady = gen.configured.compshare === true
   const videoUrl = task?.asset_url ?? (seg ? renderUrls[seg.id] : undefined) ?? undefined
 
-  const storyboardAssetId = storyboardTask?.asset_id ?? seg?.storyboard?.asset?.asset_id ?? null
+  const savedStoryboardAsset = seg?.storyboard?.asset
+  const storyboardAssetStale = Boolean(savedStoryboardAsset?.stale && !storyboardTask?.asset_id)
+  const storyboardAssetUnsafe = Boolean(
+    savedStoryboardAsset && !savedStoryboardAsset.stale && savedStoryboardAsset.video_safe === false,
+  )
+  const taskStoryboardAssetId = storyboardTask?.asset_id ?? null
+  const taskStoryboardKnownUnsafe = Boolean(
+    storyboardAssetUnsafe && taskStoryboardAssetId === savedStoryboardAsset?.asset_id,
+  )
+  const storyboardAssetId =
+    (!taskStoryboardKnownUnsafe ? taskStoryboardAssetId : null) ??
+    (!savedStoryboardAsset?.stale && savedStoryboardAsset?.video_safe !== false
+      ? savedStoryboardAsset?.asset_id
+      : null) ??
+    null
   const storyboardUrl =
     storyboardTask?.asset_url ??
     storyboardTask?.thumb_url ??
@@ -232,17 +246,20 @@ export default function SceneVideoBlock({
     seg?.storyboard?.asset?.thumb_url ??
     null
 
-  /** 已锁定的角色、场景、道具资产；生成故事板时先用它们锁定一致性。 */
+  /** 只取本段实际出现的人物和道具，避免无关参考图稀释 H3 注意力。 */
   const settingAssetIds = useMemo(() => {
     if (!plan || !seg) return []
     const ids: string[] = []
+    const corpus = JSON.stringify({ shots: seg.shots, storyboard: seg.storyboard })
     for (const c of plan.subjects.characters) {
+      if (!corpus.includes(c.name) && !corpus.includes(c.anchor)) continue
       const a = plan.assets[c.anchor]
       if (a?.asset_id) ids.push(a.asset_id)
     }
     const sceneAsset = plan.assets[plan.subjects.scene.anchor]
     if (sceneAsset?.asset_id) ids.push(sceneAsset.asset_id)
     for (const p of plan.subjects.props) {
+      if (!corpus.includes(p.name) && !corpus.includes(p.anchor)) continue
       const a = plan.assets[p.anchor]
       if (a?.asset_id) ids.push(a.asset_id)
     }
@@ -802,7 +819,13 @@ export default function SceneVideoBlock({
                 </p>
                 <p className={referenceAssetIds.length > 0 ? 'mt-1 text-ok' : 'mt-1 text-warn'}>
                   当前绑定 {referenceAssetIds.length} 张参考图
-                  {storyboardAssetId ? '，包含本段故事板' : '，本段故事板图尚未生成'}。
+                  {storyboardAssetId
+                    ? '，包含本段故事板'
+                    : storyboardAssetStale
+                      ? '，旧故事板与当前分镜不一致，已自动停用'
+                      : storyboardAssetUnsafe
+                        ? '，故事板含黑场/吞没式面板，仅用于预演，已退出 H3 参考图'
+                      : '，本段故事板图尚未生成'}。
                 </p>
               </div>
             ) : (

@@ -7,9 +7,11 @@ Ref2VA 六段式或 I2VA/FL2VA/L2VA 三字段，并执行 H1~H12 的关键门禁
 from __future__ import annotations
 
 import asyncio
+import ast
 import hashlib
 import json
 import re
+from functools import lru_cache
 from typing import Any
 
 from sqlalchemy import select
@@ -19,7 +21,7 @@ from sqlalchemy.orm import selectinload
 from app.config import settings
 from app.domain import catalog
 from app.domain.models.asset import Asset
-from app.domain.models.script import ScriptScene
+from app.domain.models.script import ScriptEpisode, ScriptScene
 from app.domain.models.storyboard import StoryboardSegment
 from app.errors import AppError, NotFound, ValidationError
 
@@ -48,13 +50,58 @@ LEGAL_RETENTION = (
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _TIMECODE_RE = re.compile(r"At\s+00:(\d{2})\.(\d{3})", re.I)
 _NEGATIVE_RE = re.compile(
-    r"(?:\b(?:do not|don't|without|avoid|forbid(?:den)?|no watermark|no subtitle)\b|不要|禁止|没有|不得)",
+    r"(?:\b(?:do not|don't|without|avoid|forbid(?:den)?|no)\b|不要|禁止|没有|不得)",
+    re.I,
+)
+_WORKFLOW_LEAK_RE = re.compile(
+    r"\b(?:Ref2VA|I2VA|FL2VA|L2VA|feed(?:ing)?|slot-compressed|reference slots?|24\s*FPS)\b|"
+    r"(?:21:9|16:9|9:16|4:3|3:4|1:1)\s*(?:vertical|horizontal|aspect|composition)?",
+    re.I,
+)
+_STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
+    r"全黑|纯黑|黑场|黑暗吞没|吞没一切|(?:full|solid|pure)\s+black|black(?:out|\s+screen)",
     re.I,
 )
 
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
-H3_COMPILE_MAX_TOKENS = 1800
+H3_COMPILE_MAX_TOKENS = 2600
+H3_COMPILER_REVISION = 9
+
+_REF_LABEL_RE = re.compile(r"<(?:Subject|Picture)\s+\d+>")
+_SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
+
+_BLACKOUT_RE = re.compile(
+    r"(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black",
+    re.I,
+)
+_FINAL_FRACTION_BLACKOUT_RE = re.compile(
+    r"(?:final|last)\s+0\.(?:[1-7])\s*(?:seconds?|s)\b.{0,100}"
+    r"(?:(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black)|"
+    r"(?:(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black)"
+    r".{0,100}(?:final|last)\s+0\.(?:[1-7])\s*(?:seconds?|s)\b",
+    re.I | re.S,
+)
+_VISIBLE_AFTER_BLACKOUT_RE = re.compile(
+    r"\b(?:dust|silhouette|figure|body|face|hand|ledger|book|light|shadow)\b.{0,80}"
+    r"\b(?:appears?|rises?|falls?|moves?|settles?|remains?|visible|seen)\b",
+    re.I | re.S,
+)
+
+
+@lru_cache(maxsize=1)
+def _h3_skill_contract() -> str:
+    """Load the installed Lao Li H3 authority instead of impersonating it in one sentence."""
+    path = settings.skills_root / "short-drama-director" / "references" / "h3-adapter.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(f"缺少漫剧老李 H3 权威规范：{path}") from exc
+    start = text.find("## 二、")
+    end = text.find("## 五、")
+    if start < 0 or end <= start:
+        raise RuntimeError("漫剧老李 h3-adapter.md 结构不完整")
+    return text[start:end].strip()
 
 
 def _compile_extra_body(client: Any) -> dict[str, Any] | None:
@@ -86,6 +133,229 @@ def _normalize_dialogue_tags(text: str) -> str:
         return f"<d>{content}</d>"
 
     return re.sub(r"<d>(.*?)</d>", replace, text, flags=re.S | re.I)
+
+
+def _normalize_non_diegetic_music(value: Any) -> str:
+    """H3 requires the music layer even when the segment has no score."""
+    text = str(value or "").strip()
+    if not text or _NEGATIVE_RE.search(text):
+        return "N/A"
+    return text
+
+
+def _normalize_incidental_cjk(text: str) -> str:
+    """Remove tiny bilingual leaks while preserving dialogue and quoted scene text."""
+    parts = re.split(r'(<d>.*?</d>|"[^"\n]*")', text, flags=re.S | re.I)
+    for index in range(0, len(parts), 2):
+        parts[index] = re.sub(
+            r"\s*[（(][^()（）\n]*[\u3400-\u9fff][^()（）\n]*[)）]",
+            "",
+            parts[index],
+        )
+        cjk_count = len(_CJK_RE.findall(parts[index]))
+        latin_count = len(re.findall(r"[A-Za-z]", parts[index]))
+        if 0 < cjk_count <= 12 and latin_count >= 10:
+            parts[index] = re.sub(r"[\u3400-\u9fff]+", "", parts[index])
+            parts[index] = re.sub(r"\band\s*,", ",", parts[index], flags=re.I)
+            parts[index] = re.sub(r"\s+([,.;:])", r"\1", parts[index])
+    return "".join(parts)
+
+
+def _structured_value(value: Any) -> Any:
+    """Recover structured fields from strict JSON or a model's safe Python-literal imitation."""
+    if isinstance(value, (dict, list)):
+        return value
+    text = str(value or "").strip()
+    if not text or text[0] not in "[{":
+        return value
+    for loader in (json.loads, ast.literal_eval):
+        try:
+            parsed = loader(text)
+        except (ValueError, SyntaxError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, (dict, list)):
+            return parsed
+    return value
+
+
+def _default_subject_definition(item: dict[str, str]) -> str:
+    label = item["label"]
+    name = item.get("subject_name") or item.get("name") or "the supplied reference"
+    role = item.get("role") or "reference"
+    if role == "storyboard":
+        return (
+            f"{label} is the storyboard planning reference for the supplied shots, defining "
+            "viewpoint, subject placement, action-phase order, and shot progression."
+        )
+    if role == "character":
+        return f"{label} is {name}, the featured character identity and styling reference."
+    if role == "scene":
+        return f"{label} is {name}, the environment, spatial layout, material, and lighting reference."
+    if role == "prop":
+        return f"{label} is {name}, the prop identity, material, wear, and scale reference."
+    return f"{label} is {name}, the supplied visual reference."
+
+
+def _render_subject_definitions(value: Any, manifest: list[dict[str, str]]) -> str:
+    """Render one official prose line per input label; the model cannot leak dict syntax."""
+    parsed = _structured_value(value)
+    definitions: dict[str, str] = {}
+    if isinstance(parsed, dict):
+        definitions = {str(key): str(val) for key, val in parsed.items()}
+    elif isinstance(parsed, list):
+        for entry in parsed:
+            if not isinstance(entry, dict):
+                continue
+            label = str(entry.get("label") or "").strip()
+            definition = str(entry.get("definition") or entry.get("description") or "").strip()
+            if label and definition:
+                definitions[label] = definition
+    else:
+        for line in str(parsed or "").splitlines():
+            match = _REF_LABEL_RE.search(line)
+            if match:
+                definitions[match.group(0)] = line[match.end() :].strip(" :-")
+
+    lines: list[str] = []
+    for item in manifest:
+        label = item["label"]
+        definition = definitions.get(label, "").strip()
+        definition = re.sub(rf"^{re.escape(label)}\s*(?:is\s+|[:\-]\s*)", "", definition, flags=re.I)
+        visual_age = str(item.get("visual_age") or "").strip()
+        if visual_age:
+            definition = re.sub(
+                r"\b(?:(?:about|around|approximately)\s+|~)?\d{1,3}-year-old\b",
+                f"{visual_age}-year-old",
+                definition,
+                count=1,
+                flags=re.I,
+            )
+        lines.append(f"{label} is {definition}" if definition else _default_subject_definition(item))
+    return "\n".join(lines)
+
+
+def _default_retention_line(item: dict[str, str], shot_count: int) -> str:
+    label = item["label"]
+    scope = ", ".join(f"[Shot {number}]" for number in range(1, shot_count + 1))
+    if item.get("role") == "storyboard":
+        return (
+            f"{label} (guides {scope}): weak_reference - viewpoint, subject placement, "
+            "action-phase order, and shot flow guide the target video."
+        )
+    role = item.get("role") or "reference"
+    retained = {
+        "character": "identity, facial structure, hairstyle, clothing, accessories, and body proportions",
+        "scene": "spatial layout, architecture, materials, practical objects, and lighting direction",
+        "prop": "shape, material, wear, scale, and identifying details",
+    }.get(role, "visible identity and defining attributes")
+    return f"{label} (appears in {scope}): fully_preserved - {retained} are retained."
+
+
+def _render_retention_analysis(value: Any, manifest: list[dict[str, str]], shot_count: int) -> str:
+    # Retention describes which reference attributes survive, not what the subject does. Models
+    # repeatedly placed transient actions here (for example "holding the ledger in both shots"),
+    # which conflicts with the actual state change. Render this section from the real input roles.
+    return "\n".join(_default_retention_line(item, shot_count) for item in manifest)
+
+
+def _normalize_ref_summary(value: Any) -> str:
+    text = str(value or "").strip()
+    text = re.sub(r"^(?:\[?reference generation\]?\s*[:.\-]?\s*)", "", text, flags=re.I)
+    return f"[reference generation] {text}".strip()
+
+
+def _remove_unsupplied_storyboard_claim(summary: str, manifest: list[dict[str, str]]) -> str:
+    if any(item.get("role") == "storyboard" for item in manifest):
+        return summary
+    value = re.sub(
+        r",?\s*(?:while|and)\s+(?:the\s+)?(?:upstream\s+)?storyboard\s+(?:sheet|image|board)s?\b[^.;]*(?=[.;])",
+        "",
+        summary,
+        flags=re.I,
+    )
+    value = re.sub(r"\s+([,.;])", r"\1", value)
+    return value
+
+
+def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> str:
+    """Place storyboard usage in the Ref2VA style opening, where the Lao Li adapter requires it."""
+    missing = [
+        item["label"]
+        for item in manifest
+        if item.get("role") == "storyboard" and item["label"] not in detail
+    ]
+    if not missing:
+        return detail
+    binding = (
+        "Shot progression uses "
+        + ", ".join(missing)
+        + " as weak storyboard guidance for viewpoint, subject placement, action-phase order, and shot flow. "
+    )
+    shot_start = detail.find("[Shot 1]")
+    if shot_start < 0:
+        return binding + detail
+    return detail[:shot_start] + binding + detail[shot_start:]
+
+
+def _clean_workflow_language(text: str) -> str:
+    """Keep reference purpose while removing platform instructions from the render prompt."""
+    value = re.sub(
+        r";?\s*for\s+Ref2VA,?\s+feed\b[^.;]*(?:[.;]|$)",
+        ".",
+        text,
+        flags=re.I,
+    )
+    value = re.sub(r"\b(?:asset|character) plate\b", "character reference", value, flags=re.I)
+    value = re.sub(r"\b(?:nine-grid )?scene plate\b", "scene reference", value, flags=re.I)
+    value = re.sub(r"\bslot-compressed\b", "multi-view", value, flags=re.I)
+    value = re.sub(r"\b24\s*FPS\b\s*(?:with\s*)?", "", value, flags=re.I)
+    value = re.sub(
+        r"\b(?:21:9|16:9|9:16|4:3|3:4|1:1)\s*(?:vertical|horizontal)?\s*(?:aspect|composition)?\s*,?\s*",
+        "",
+        value,
+        flags=re.I,
+    )
+    value = re.sub(r"\s+with no visible event after full black", "", value, flags=re.I)
+    # The render prompt states what is visible/audible. Drop residual negative clauses copied
+    # from an asset-sheet instruction instead of forwarding their forbidden concept roots.
+    value = re.sub(
+        r"(?:,?\s+|^)(?:with\s+)?no\s+[^.;:\n]+[.;]?",
+        "",
+        value,
+        flags=re.I,
+    )
+    value = re.sub(
+        r"(?:,?\s+|^)(?:without|do not|don't|avoid|forbid(?:den)?)\s+[^.;:\n]+[.;]?",
+        "",
+        value,
+        flags=re.I,
+    )
+    value = re.sub(r"\s{2,}", " ", value)
+    return value.strip()
+
+
+def _visual_source_excerpt(value: Any, limit: int = 1800) -> str:
+    """Give the compiler visual facts from asset prompts, excluding image-sheet prohibitions."""
+    text = str(value or "")
+    text = re.sub(r"\([^)]*\bno\b[^)]*\)", "", text, flags=re.I)
+    text = re.sub(r"(?:禁止|不得|不要)[^。\n]*", "", text)
+    text = re.sub(r"不(?:携带|手持|放置|裁|截断|露底|重复|出现|设置)[^。；;\n]*", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def _dedupe_shot_labels(detail: str) -> str:
+    """A timing change inside one shot is not a new shot and must not repeat the label."""
+    seen: set[str] = set()
+
+    def replace(match: re.Match[str]) -> str:
+        label = match.group(0)
+        if label in seen:
+            return ""
+        seen.add(label)
+        return label
+
+    return re.sub(r"\[Shot\s+\d+\]", replace, detail)
 
 
 def _json_object(raw: str) -> dict[str, Any]:
@@ -139,21 +409,101 @@ def validate_fields(fields: dict[str, Any], *, mode: str, duration: int) -> list
         issues.append({"rule": "H2", "severity": "fail", "message": "H3 正文残留七段式栏名或 @ 锚点"})
     if _NEGATIVE_RE.search(body):
         issues.append({"rule": "H8", "severity": "fail", "message": "H3 正文含否定式指导，应改写为正向可见内容"})
+    if _WORKFLOW_LEAK_RE.search(body):
+        issues.append({"rule": "H8", "severity": "fail", "message": "H3 正文泄漏输入模式、投喂操作或载荷参数"})
 
     detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
     detail = str(fields.get(detail_key) or "")
     if "[Shot 1]" not in detail:
         issues.append({"rule": "H12", "severity": "fail", "message": "首镜缺少 [Shot 1] 具名主体锚定"})
+    shot_labels = [int(value) for value in re.findall(r"\[Shot\s+(\d+)\]", detail)]
+    if len(shot_labels) != len(set(shot_labels)) or (
+        shot_labels and sorted(shot_labels) != list(range(1, max(shot_labels) + 1))
+    ):
+        issues.append({"rule": "H2", "severity": "fail", "message": "[Shot N] 镜号重复或不连续"})
     times = [int(sec) + int(ms) / 1000 for sec, ms in _TIMECODE_RE.findall(detail)]
     if any(value > duration for value in times) or times != sorted(times):
         issues.append({"rule": "H2", "severity": "fail", "message": "镜头时间码未递增或超过段时长"})
 
+    blackout = _BLACKOUT_RE.search(detail)
+    if blackout:
+        blackout_times = [
+            int(sec) + int(ms) / 1000
+            for sec, ms in _TIMECODE_RE.findall(detail[: blackout.start()])
+        ]
+        blackout_start = blackout_times[-1] if blackout_times else 0.0
+        # The final-fraction qualifier often appears at the start of a detailed shot sentence,
+        # several hundred characters before its closing "cut to black" phrase.
+        context_start = max(0, blackout.start() - 420)
+        context_end = min(len(detail), blackout.end() + 420)
+        has_final_fraction = bool(
+            _FINAL_FRACTION_BLACKOUT_RE.search(detail[context_start:context_end])
+        )
+        if not has_final_fraction and blackout_start < max(0.0, duration - 0.75):
+            issues.append(
+                {
+                    "rule": "H13",
+                    "severity": "fail",
+                    "message": "纯黑画面出现过早；黑场只能落在结尾最后 0.75 秒内",
+                }
+            )
+        if _VISIBLE_AFTER_BLACKOUT_RE.search(detail[blackout.end() :]):
+            issues.append(
+                {
+                    "rule": "H13",
+                    "severity": "fail",
+                    "message": "纯黑之后仍描述可见人物或物体，画面指令相互冲突",
+                }
+            )
+
     if mode == "refs":
+        definitions = str(fields.get("subject_definitions") or "")
+        summary = str(fields.get("summary") or "")
         retention = str(fields.get("retention_analysis") or "")
+        labels = _REF_LABEL_RE.findall(definitions)
+        definition_lines = [line.strip() for line in definitions.splitlines() if line.strip()]
+        if not labels or any(
+            not _REF_LABEL_RE.match(line) or " is " not in line for line in definition_lines
+        ):
+            issues.append(
+                {
+                    "rule": "H5",
+                    "severity": "fail",
+                    "message": "subject_definitions 必须每行以 <Subject/Picture N> is 定义一个实际输入",
+                }
+            )
+        if definitions.lstrip().startswith(("{", "[")):
+            issues.append({"rule": "H5", "severity": "fail", "message": "subject_definitions 不得使用 JSON/Python 字典样式"})
+        if not _SUMMARY_PREFIX_RE.match(summary):
+            issues.append({"rule": "H5", "severity": "fail", "message": "summary 必须以 [reference generation] 开头"})
         if not any(token in retention for token in LEGAL_RETENTION):
             issues.append({"rule": "H6", "severity": "fail", "message": "retention_analysis 缺少合法保留度标记"})
         if re.search(r"\(S\d+\)", retention):
             issues.append({"rule": "H6", "severity": "fail", "message": "retention_analysis 不得包含说话人编号"})
+        retention_lines = [line.strip() for line in retention.splitlines() if line.strip()]
+        for label in dict.fromkeys(labels):
+            if label not in summary:
+                issues.append({"rule": "H5", "severity": "fail", "message": f"summary 未使用引用标签 {label}"})
+            if label not in detail:
+                issues.append({"rule": "H5", "severity": "fail", "message": f"镜头正文未绑定引用标签 {label}"})
+            matched_lines = [line for line in retention_lines if line.startswith(label)]
+            if len(matched_lines) != 1 or not any(token in matched_lines[0] for token in LEGAL_RETENTION):
+                issues.append({"rule": "H6", "severity": "fail", "message": f"{label} 必须有且仅有一条合法 retention_analysis"})
+
+        style_opening = detail.split("[Shot 1]", 1)[0].strip()
+        if len(style_opening.split()) < 8:
+            issues.append({"rule": "H5", "severity": "fail", "message": "Ref2VA detailed_description 必须在 [Shot 1] 前声明画面风格与引用方式"})
+        detail_words = len(re.findall(r"\b[\w'-]+\b", _strip_allowed_cjk(detail)))
+        detail_min = max(220, round(duration / 15 * 350))
+        detail_max = max(420, round(duration / 15 * 500))
+        if detail_words < detail_min or detail_words > detail_max:
+            issues.append(
+                {
+                    "rule": "H5",
+                    "severity": "fail",
+                    "message": f"detailed_description 需 {detail_min}~{detail_max} 个英文词，当前 {detail_words}",
+                }
+            )
 
     dialogue_tags = re.findall(r"<d>(.*?)</d>", body, flags=re.S | re.I)
     if any(_CJK_RE.search(item) and not item.strip().startswith("[Chinese]") for item in dialogue_tags):
@@ -208,6 +558,29 @@ async def _asset_manifest(
         return []
     rows = list(await session.scalars(select(Asset).where(Asset.id.in_(ids), Asset.project_id == project_id)))
     by_id = {row.id: row for row in rows}
+    # target_id is the stable subject id generated from kind + name. Resolve it back to a
+    # human name so the compiler can map <Subject N> to the correct character/scene/prop.
+    from app.domain.services.subject_prompt_service import subject_id
+
+    subject_names: dict[str, str] = {}
+    episodes = list(await session.scalars(select(ScriptEpisode).where(ScriptEpisode.project_id == project_id)))
+    for episode in episodes:
+        for cast in episode.cast_json or []:
+            if isinstance(cast, dict) and str(cast.get("name") or "").strip():
+                name = str(cast["name"]).strip()
+                subject_names[subject_id("character", name)] = name
+        for prop in episode.props_json or []:
+            if isinstance(prop, dict) and str(prop.get("name") or "").strip():
+                name = str(prop["name"]).strip()
+                subject_names[subject_id("prop", name)] = name
+    scenes = list(
+        await session.scalars(
+            select(ScriptScene).join(ScriptEpisode).where(ScriptEpisode.project_id == project_id)
+        )
+    )
+    for scene in scenes:
+        if scene.location:
+            subject_names[subject_id("scene", scene.location)] = scene.location
     output: list[dict[str, str]] = []
     if mode != "refs":
         for number, asset_id in enumerate([x for x in [first_frame_asset_id, last_frame_asset_id] if x], 1):
@@ -219,13 +592,22 @@ async def _asset_manifest(
         if asset is None:
             continue
         is_storyboard = asset.target_kind == "storyboard"
+        raw_source_prompt = str((asset.meta_json or {}).get("prompt") or "")
+        age_match = re.search(r"(?:约)?(\d{1,3})岁", raw_source_prompt)
         output.append(
             {
+                "asset_id": asset.id,
                 "label": f"<Picture {number}>" if is_storyboard else f"<Subject {number}>",
                 "name": asset.name or asset.anchor_code or asset.role,
                 "role": asset.role,
                 "anchor": asset.anchor_code or "",
                 "use": "weak_reference for action phases and composition" if is_storyboard else "identity, environment, or prop consistency",
+                "subject_name": subject_names.get(str(asset.target_id or ""), ""),
+                "source_description": _visual_source_excerpt(raw_source_prompt),
+                "visual_age": age_match.group(1) if age_match and asset.role == "character" else "",
+                "video_safe": "false"
+                if is_storyboard and _STORYBOARD_REFERENCE_BLACKOUT_RE.search(raw_source_prompt)
+                else "true",
             }
         )
     return output
@@ -316,10 +698,24 @@ async def _compile_h3_prompt(
         last_frame_asset_id=last_frame_asset_id,
         reference_asset_ids=refs,
     )
+    unsafe_storyboards = [
+        item for item in manifest if item.get("role") == "storyboard" and item.get("video_safe") == "false"
+    ]
+    if unsafe_storyboards:
+        raise ValidationError(
+            "当前故事板含黑场或吞没式画面，不适合作为 H3 视觉参考",
+            code="h3_storyboard_reference_unsafe",
+            detail={"asset_ids": [item.get("asset_id") for item in unsafe_storyboards]},
+            hint="故事板仍用于预演；视频生成改用人物、场景、道具设定图与文字分镜",
+        )
+    skill_contract = _h3_skill_contract()
+    skill_revision = hashlib.sha256(skill_contract.encode()).hexdigest()[:16]
     fingerprint_source = json.dumps(
         {
             "mode": mode,
             "model": model or settings.llm_model,
+            "compiler_revision": H3_COMPILER_REVISION,
+            "skill_revision": skill_revision,
             "duration": duration,
             "shots": shots,
             "storyboard": storyboard,
@@ -351,10 +747,19 @@ async def _compile_h3_prompt(
         "entrance_frame": storyboard.get("entrance_frame") or {},
         "exit_frame": storyboard.get("exit_frame") or {},
         "assets_in_request_order": manifest,
+        "upstream_seven_segment_prompt": str(cached.get("compiled_text") or ""),
     }
-    detail_word_min = max(140, round(duration / 15 * 350))
-    detail_word_max = max(detail_word_min + 60, round(duration / 15 * 500))
-    system = f"""You are the compact compiler for the installed Manju Lao Li V7.4.26 MiniMax H3 adapter.
+    detail_word_min = max(220, round(duration / 15 * 350))
+    detail_word_max = max(420, round(duration / 15 * 500))
+    system = f"""You are executing the installed Manju Lao Li V7.4.26 MiniMax H3 adapter.
+The following excerpt is the runtime authority loaded from
+short-drama-director/references/h3-adapter.md. Apply it to the supplied locked storyboard; this is a
+P4 format conversion, so preserve the upstream action phases, performance, continuity, and dialogue.
+
+<installed_skill_contract>
+{skill_contract}
+</installed_skill_contract>
+
 Return one strict JSON object with these keys only, in this order: {json.dumps(required)}.
 
 Hard rules:
@@ -363,11 +768,27 @@ Hard rules:
   [Shot N] At 00:SS.mmm, followed by an official cut phrase such as "the camera cuts to".
 - Keep every cut time increasing and within {duration} seconds. Cover every supplied shot and storyboard
   action phase without adding plot. Target {detail_word_min}-{detail_word_max} words for the visual detail.
-- [Shot 1] starts with one named <Subject N> or <Picture N>. Keep all reference labels exactly as supplied.
-- For Ref2VA, summary starts with "reference generation" and retention_analysis uses only
-  fully_preserved, partially_preserved, attribute_transfer, or weak_reference.
+- For Ref2VA, subject_definitions MUST be a JSON array of objects shaped
+  {{"label":"<Subject 1>","definition":"English prose"}}. Return exactly one object for every
+  supplied label. Define the actual visible identity, appearance, environment, or storyboard purpose.
+- For Ref2VA, summary starts exactly with "[reference generation]", names every supplied reference
+  label, and states how those inputs combine into this target video.
+- For Ref2VA, retention_analysis MUST be a JSON array of objects shaped
+  {{"label":"<Subject 1>","scope":"appears in [Shot 1] and [Shot 2]",
+  "marker":"fully_preserved","detail":"English prose"}}. Return exactly one object per supplied
+  label. marker is only fully_preserved, partially_preserved, attribute_transfer, or weak_reference.
+- For Ref2VA, detailed_description opens with 1-2 English sentences defining the visual style and
+  how the references are used, before [Shot 1]. Each supplied label then appears in the actual shot
+  description where it controls identity, environment, composition, or action-phase planning.
+- [Shot 1] begins with a named <Subject N> and establishes initial composition, body orientation,
+  visible appearance, environment anchors, lighting direction, and the exact starting action state.
+  Every later shot specifies composition, screen direction, action change, camera path and speed,
+  lighting continuity, and precisely timed physical sound. Keep all labels exactly as supplied.
 - A storyboard sheet is weak_reference for action phases and composition, never a literal first frame.
 - Put physical/environment sounds only in overall_soundscape and music only in non_diegetic_music.
+- Always emit non_diegetic_music. Use exactly "N/A" when the segment has no non-diegetic music.
+- Keep readable visible action on screen through the segment. If the source ends on a blackout, place the
+  cut to black only within the final 0.35 seconds and put no visible event after full black; sound may continue.
 - Use positive visible descriptions. Do not emit negative instructions, @ anchors, Chinese workflow labels,
   internal rules, markdown, explanations, or any key outside the required list."""
     user = "Compile this segment. Output strict JSON only:\n" + json.dumps(source, ensure_ascii=False, indent=2)
@@ -375,9 +796,16 @@ Hard rules:
     activity_log.record(
         "storyboard",
         f"H3 原生稿编译 · 段{segment.segment_no}",
-        f"{mode} · {duration}s · {len(manifest)} 个参考素材 · 单次生成后执行 H1~H12 门禁",
+        f"{mode} · {duration}s · {len(manifest)} 个参考素材 · 已载入漫剧老李 H3 权威规范 · 执行 H1~H13 门禁",
         status="pending",
-        meta={"segment_id": segment.id, "mode": mode, "model": client.model, "phase": "h3_compile"},
+        meta={
+            "segment_id": segment.id,
+            "mode": mode,
+            "model": client.model,
+            "phase": "h3_compile",
+            "skill": "short-drama-director/references/h3-adapter.md",
+            "skill_revision": skill_revision,
+        },
         project_id=segment.project_id,
     )
     chunks: list[str] = []
@@ -421,28 +849,36 @@ Hard rules:
     try:
         raw_fields = _json_object("".join(chunks))
         fields = {
-            key: _normalize_dialogue_tags(str(raw_fields.get(key) or "").strip())
+            key: _normalize_incidental_cjk(
+                _normalize_dialogue_tags(str(raw_fields.get(key) or "").strip())
+            )
             for key in required
+            if key not in {"subject_definitions", "summary", "retention_analysis"}
         }
-        if _NEGATIVE_RE.search(fields.get("non_diegetic_music", "")):
-            fields["non_diegetic_music"] = "Silence."
-        detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
-        prompt_body = "\n".join(fields.values())
-        missing_labels = [
-            str(item.get("label") or "")
-            for item in manifest
-            if str(item.get("label") or "") and str(item.get("label") or "") not in prompt_body
-        ]
-        if missing_labels:
-            fields[detail_key] += " Visual continuity follows " + ", ".join(missing_labels) + "."
         if mode == "refs":
-            weak_labels = [
-                str(item.get("label") or "")
-                for item in manifest
-                if item.get("use", "").startswith("weak_reference")
-            ]
-            if weak_labels and "weak_reference" not in fields["retention_analysis"]:
-                fields["retention_analysis"] += " " + ", ".join(weak_labels) + ": weak_reference."
+            fields["subject_definitions"] = _normalize_incidental_cjk(
+                _render_subject_definitions(raw_fields.get("subject_definitions"), manifest)
+            )
+            fields["summary"] = _normalize_incidental_cjk(
+                _remove_unsupplied_storyboard_claim(
+                    _normalize_ref_summary(raw_fields.get("summary")), manifest
+                )
+            )
+            fields["retention_analysis"] = _normalize_incidental_cjk(
+                _render_retention_analysis(raw_fields.get("retention_analysis"), manifest, len(shots))
+            )
+            fields["detailed_description"] = _bind_storyboard_references(
+                fields["detailed_description"], manifest
+            )
+            for key in REF_FIELDS:
+                fields[key] = _clean_workflow_language(fields[key])
+            fields["detailed_description"] = _dedupe_shot_labels(
+                fields["detailed_description"]
+            )
+        fields["non_diegetic_music"] = _normalize_non_diegetic_music(
+            raw_fields.get("non_diegetic_music")
+        )
+        detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
         instruction = _instruction(mode, duration, len(shots))
         if instruction:
             fields["instruction"] = instruction
@@ -492,14 +928,26 @@ Hard rules:
         "fingerprint": fingerprint,
         "cached": False,
     }
-    cache[fingerprint] = result
-    cached["h3_prompt_cache"] = cache
-    segment.seven_seg_json = cached
+    # scene_video_plan recompiles the seven-section intermediate while the UI is open. Merge under
+    # a row lock so that its commit and this cache write cannot overwrite each other's JSON keys.
+    locked_segment = await session.scalar(
+        select(StoryboardSegment)
+        .where(StoryboardSegment.id == segment.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_segment is None:
+        raise NotFound("分镜段不存在", detail={"segment_id": segment.id})
+    latest = dict(locked_segment.seven_seg_json or {})
+    latest_cache = dict(latest.get("h3_prompt_cache") or {})
+    latest_cache[fingerprint] = result
+    latest["h3_prompt_cache"] = latest_cache
+    locked_segment.seven_seg_json = latest
     await session.commit()
     activity_log.record(
         "storyboard",
         f"H3 原生稿通过 · 段{segment.segment_no}",
-        f"{len(text)} 字符 · {len(required)} 字段 · H1~H12 无阻断项",
+        f"{len(text)} 字符 · {len(required)} 字段 · H1~H13 无阻断项",
         status="ok",
         meta={"segment_id": segment.id, "mode": mode, "chars": len(text), "phase": "h3_ready"},
         project_id=segment.project_id,

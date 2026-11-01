@@ -1,21 +1,39 @@
 from app.domain.services.h3_prompt_service import (
     _compile_extra_body,
+    _bind_storyboard_references,
+    _clean_workflow_language,
+    _dedupe_shot_labels,
     _json_object,
     _normalize_dialogue_tags,
+    _normalize_incidental_cjk,
+    _normalize_non_diegetic_music,
+    _remove_unsupplied_storyboard_claim,
+    _render_retention_analysis,
+    _render_subject_definitions,
     format_prompt,
     validate_h3_text,
 )
 
 
 def _valid_ref_fields() -> dict[str, str]:
+    visual_detail = " ".join(
+        [
+            "Cold blue side light defines the concrete depth, restrained contrast, shallow atmospheric haze, and crisp physical textures.",
+            "[Shot 1] <Subject 1> stands beside a rusted metal railing in a medium close composition, her shoulders angled toward the open warehouse depth.",
+        ]
+        + [
+            "Her jacket fabric tightens across the shoulder as controlled body weight shifts backward, while the camera holds stable screen direction and measured focus."
+            for _ in range(9)
+        ]
+        + [
+            "At 00:04.000, the camera cuts to her right hand closing around the worn ledger as the cold side light traces its leather edge."
+        ]
+    )
     return {
         "subject_definitions": "<Subject 1> is a young woman in a dark coat.",
-        "summary": "reference generation. A tense warehouse confrontation.",
-        "retention_analysis": "<Subject 1>: fully_preserved. <Picture 2>: weak_reference.",
-        "detailed_description": (
-            "[Shot 1] <Subject 1> stands beside a metal railing. "
-            "At 00:04.000, the camera cuts to her right hand closing around the ledger."
-        ),
+        "summary": "[reference generation] <Subject 1> performs a tense warehouse action.",
+        "retention_analysis": "<Subject 1> (appears in [Shot 1]): fully_preserved - identity and styling are retained.",
+        "detailed_description": visual_detail,
         "overall_soundscape": "Distant metal impacts and controlled breathing.",
         "non_diegetic_music": "Silence.",
     }
@@ -51,6 +69,29 @@ def test_h3_gate_rejects_timecode_beyond_segment() -> None:
     assert any(item["rule"] == "H2" for item in validate_h3_text(text, mode="refs", duration=5))
 
 
+def test_h3_gate_rejects_early_blackout_and_visible_action_after_black() -> None:
+    fields = _valid_ref_fields()
+    fields["detailed_description"] += (
+        " [Shot 2] At 00:02.500, the camera cuts to solid black. "
+        "A dust cloud rises and remains visible."
+    )
+    issues = validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5)
+    assert [item["rule"] for item in issues].count("H13") == 2
+
+
+def test_h3_gate_allows_blackout_in_final_fraction() -> None:
+    fields = _valid_ref_fields()
+    fields["detailed_description"] += (
+        " [Shot 2] At 00:04.500, the camera cuts to solid black while the impact sound continues."
+    )
+    assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
+
+    fields["detailed_description"] = _valid_ref_fields()["detailed_description"] + (
+        " For the final 0.3 seconds, the frame cuts to solid black while the impact sound continues."
+    )
+    assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
+
+
 def test_h3_compile_disables_hidden_reasoning_only_for_spark() -> None:
     spark = type("Client", (), {"model": "spark-x2.6"})()
     deepseek = type("Client", (), {"model": "deepseek-chat"})()
@@ -68,6 +109,112 @@ def test_h3_compile_adds_language_tag_to_chinese_dialogue() -> None:
     )
 
 
+def test_h3_compile_fills_empty_non_diegetic_music_layer() -> None:
+    assert _normalize_non_diegetic_music(None) == "N/A"
+    assert _normalize_non_diegetic_music("") == "N/A"
+    assert _normalize_non_diegetic_music("Without music.") == "N/A"
+    assert _normalize_non_diegetic_music("Low strings build tension.") == (
+        "Low strings build tension."
+    )
+
+
+def test_h3_compile_removes_cjk_name_gloss_but_preserves_dialogue() -> None:
+    assert _normalize_incidental_cjk(
+        "Lin Yao (林遥) says <d>[Chinese] 账本留下。</d>"
+    ) == "Lin Yao says <d>[Chinese] 账本留下。</d>"
+    assert _normalize_incidental_cjk(
+        "Fabric flaps and抖动, while <d>[Chinese] 账本留下。</d>"
+    ) == "Fabric flaps, while <d>[Chinese] 账本留下。</d>"
+    assert _normalize_incidental_cjk("林遥从平台边缘坠落。") == "林遥从平台边缘坠落。"
+
+
 def test_h3_json_parser_accepts_spark_literal_newline_in_string() -> None:
     value = _json_object('{"detailed_description":"line one\nline two"}')
     assert value["detailed_description"] == "line one\nline two"
+
+
+def test_ref_structured_sections_render_as_official_prose_lines() -> None:
+    manifest = [
+        {"label": "<Picture 1>", "role": "storyboard", "name": "board", "subject_name": ""},
+        {"label": "<Subject 2>", "role": "character", "name": "asset", "subject_name": "Lin Yao"},
+    ]
+    definitions = _render_subject_definitions(
+        [
+            {"label": "<Picture 1>", "definition": "a storyboard reference for the fall"},
+            {"label": "<Subject 2>", "definition": "Lin Yao in a dark work jacket"},
+        ],
+        manifest,
+    )
+    retention = _render_retention_analysis(
+        [
+            {"label": "<Picture 1>", "scope": "guides [Shot 1]", "marker": "weak_reference", "detail": "action phases guide the shot."},
+            {"label": "<Subject 2>", "scope": "appears in [Shot 1]", "marker": "fully_preserved", "detail": "identity is retained."},
+        ],
+        manifest,
+        1,
+    )
+
+    assert definitions.splitlines() == [
+        "<Picture 1> is a storyboard reference for the fall",
+        "<Subject 2> is Lin Yao in a dark work jacket",
+    ]
+    assert retention.splitlines() == [
+        "<Picture 1> (guides [Shot 1]): weak_reference - viewpoint, subject placement, action-phase order, and shot flow guide the target video.",
+        "<Subject 2> (appears in [Shot 1]): fully_preserved - identity, facial structure, hairstyle, clothing, accessories, and body proportions are retained.",
+    ]
+
+
+def test_ref_gate_rejects_dict_sections_and_missing_reference_usage() -> None:
+    fields = _valid_ref_fields()
+    fields["subject_definitions"] = "{'<Subject 1>': 'a young woman'}"
+    fields["summary"] = "reference generation: a tense warehouse action"
+    issues = validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5)
+    messages = "\n".join(item["message"] for item in issues)
+    assert "JSON/Python" in messages
+    assert "[reference generation]" in messages
+
+
+def test_storyboard_reference_is_bound_in_style_opening() -> None:
+    detail = "Cold blue side light and restrained contrast define the visual style. [Shot 1] <Subject 2> falls."
+    bound = _bind_storyboard_references(
+        detail,
+        [{"label": "<Picture 1>", "role": "storyboard"}],
+    )
+    assert "<Picture 1> as weak storyboard guidance" in bound.split("[Shot 1]", 1)[0]
+
+
+def test_compiler_cleans_workflow_terms_and_duplicate_shot_labels() -> None:
+    text = (
+        "9:16 vertical composition, 24 FPS. [Shot 1] <Subject 1> falls. "
+        "[Shot 2] At 00:03.500, the camera cuts to an overhead view. "
+        "[Shot 2] At 00:04.700, the shot switches to solid black with no visible event after full black."
+    )
+    cleaned = _dedupe_shot_labels(_clean_workflow_language(text))
+    assert "9:16" not in cleaned
+    assert "24 FPS" not in cleaned
+    assert "no visible event" not in cleaned
+    assert cleaned.count("[Shot 2]") == 1
+
+
+def test_h3_gate_rejects_workflow_parameters_and_duplicate_shot_numbers() -> None:
+    fields = _valid_ref_fields()
+    fields["detailed_description"] += (
+        " [Shot 2] At 00:04.200, the camera cuts to a 9:16 Ref2VA framing."
+        " [Shot 2] At 00:04.700, the shot switches to solid black."
+    )
+    issues = validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5)
+    rules = {item["rule"] for item in issues}
+    assert {"H2", "H8"}.issubset(rules)
+
+
+def test_summary_drops_storyboard_claim_when_storyboard_image_is_not_supplied() -> None:
+    summary = (
+        "[reference generation] <Subject 1> locks the character, while the upstream storyboard "
+        "sheets act as weak references for action phases; these inputs create the fall."
+    )
+    cleaned = _remove_unsupplied_storyboard_claim(
+        summary,
+        [{"label": "<Subject 1>", "role": "character"}],
+    )
+    assert "storyboard" not in cleaned
+    assert "these inputs create the fall" in cleaned

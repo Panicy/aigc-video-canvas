@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from sqlalchemy import select
@@ -20,6 +21,21 @@ from app.errors import NotFound, ValidationError
 # MiniMax H3 单次生成上限。场次可由多个生成段组成。
 MAX_SEGMENT_SECONDS = 15
 H3_DURATIONS = tuple(range(4, 16))
+
+
+def _prompt_signature(value: Any) -> str:
+    """Compare the authored storyboard prompt with the prompt that produced an image."""
+    return re.sub(r"\s+", "", str(value or "")).strip(" 。；;")
+
+
+def _storyboard_video_safe(value: Any) -> bool:
+    return not bool(
+        re.search(
+            r"全黑|纯黑|黑场|黑暗吞没|吞没一切|(?:full|solid|pure)\s+black|black(?:out|\s+screen)",
+            str(value or ""),
+            flags=re.I,
+        )
+    )
 
 
 # ---------------- 读 ----------------
@@ -751,6 +767,7 @@ async def scene_video_plan(
             "asset_id": asset.id,
             "url": raw_url,
             "thumb_url": thumb_url,
+            "source_prompt": str((asset.meta_json or {}).get("prompt") or ""),
         }
 
     anchors = await script_service.subject_anchors(session, project.id)
@@ -849,6 +866,14 @@ async def scene_video_plan(
         compiled = await compile_segment(session, owner_id, sg.id)
         cached = sg.seven_seg_json or {}
         storyboard = cached.get("storyboard") if isinstance(cached.get("storyboard"), dict) else None
+        storyboard_asset = storyboard_asset_map.get(sg.id)
+        if storyboard_asset and storyboard:
+            current_prompt = str(storyboard.get("clean_grid_prompt") or "")
+            source_prompt = str(storyboard_asset.pop("source_prompt", ""))
+            storyboard_asset["stale"] = not source_prompt or (
+                _prompt_signature(source_prompt) != _prompt_signature(current_prompt)
+            )
+            storyboard_asset["video_safe"] = _storyboard_video_safe(source_prompt)
         segment_plans.append(
             {
                 "id": sg.id,
@@ -869,7 +894,7 @@ async def scene_video_plan(
                         "entrance_frame": storyboard.get("entrance_frame") or {},
                         "exit_frame": storyboard.get("exit_frame") or {},
                         "clean_grid_prompt": str(storyboard.get("clean_grid_prompt") or "")[:7000],
-                        "asset": storyboard_asset_map.get(sg.id),
+                        "asset": storyboard_asset,
                     }
                     if storyboard
                     else None
@@ -1315,12 +1340,26 @@ async def compile_segment(
 
     # 回写缓存：自动锚点不写进 characters/scenes_assets（那两栏留给手填），
     # 只留编译产物 + 版本号，这样剧本改了锚点表能自动跟上。
-    seg.qc_status = payload["qc_status"]
-    keep = {k: v for k, v in cached.items() if auto_v >= 2 or k not in ("characters", "scenes_assets")}
+    locked_seg = await session.scalar(
+        select(StoryboardSegment)
+        .where(StoryboardSegment.id == seg.id)
+        .options(selectinload(StoryboardSegment.shots))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_seg is None:
+        raise NotFound("段不存在", code="segment_not_found")
+    locked_seg.qc_status = payload["qc_status"]
+    latest_cached = dict(locked_seg.seven_seg_json or {})
+    keep = {
+        k: v
+        for k, v in latest_cached.items()
+        if auto_v >= 2 or k not in ("characters", "scenes_assets")
+    }
     keep["auto_anchor_version"] = 2
     keep["compiled_text"] = payload["text"]
     keep["chars"] = payload["chars"]
-    seg.seven_seg_json = keep
+    locked_seg.seven_seg_json = keep
     await session.commit()
 
     return payload

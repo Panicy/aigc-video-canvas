@@ -5,7 +5,10 @@ from app.domain.services.storyboard_writer_service import (
     _duration_plan,
     _route_panel_minimum,
     _scene_route,
+    _validate_blackout_shots,
 )
+from app.domain.services.storyboard_service import _storyboard_video_safe
+import pytest
 
 
 def test_duration_plan_uses_only_h3_durations_and_stays_close() -> None:
@@ -25,3 +28,25 @@ def test_scene_route_selects_drama_combat_and_fantasy_contracts() -> None:
     assert _route_panel_minimum("drama") == 4
     assert _route_panel_minimum("combat") == 6
     assert _route_panel_minimum("fantasy_combat") == 8
+
+
+def test_blackout_must_be_short_final_cue_without_visible_events_afterward() -> None:
+    with pytest.raises(ValueError, match="最后 0.1~0.6 秒"):
+        _validate_blackout_shots(
+            [{"shot_no": 1, "action": "画面急速暗转至全黑，灰尘扬起。"}], 2
+        )
+
+    _validate_blackout_shots(
+        [
+            {
+                "shot_no": 1,
+                "action": "林遥与账本继续下坠，最后0.3秒切入黑场，闷响落在黑场上。",
+            }
+        ],
+        2,
+    )
+
+
+def test_blackout_storyboard_stays_previs_only() -> None:
+    assert _storyboard_video_safe("四格展示起势、过程、反应和出口。")
+    assert not _storyboard_video_safe("第四格：底部黑暗吞没一切。")

@@ -412,7 +412,13 @@ export type SceneVideoPlan = {
       entrance_frame: Record<string, string>
       exit_frame: Record<string, string>
       clean_grid_prompt: string
-      asset: { asset_id: string; url: string | null; thumb_url: string | null } | null
+      asset: {
+        asset_id: string
+        url: string | null
+        thumb_url: string | null
+        stale: boolean
+        video_safe: boolean
+      } | null
     } | null
     p3_checklist: string
     p45_previs_prompt: string

@@ -211,6 +211,36 @@ def _apply_duration_plan(value: dict[str, Any], plan: list[int]) -> list[dict[st
     return repairs
 
 
+_BLACKOUT_CUE_RE = re.compile(r"纯黑|全黑|黑场|暗转至全黑")
+_FINAL_BLACKOUT_RE = re.compile(
+    r"最后\s*0\.(?:[1-6])\s*秒.{0,24}(?:纯黑|全黑|黑场)|"
+    r"(?:纯黑|全黑|黑场).{0,24}最后\s*0\.(?:[1-6])\s*秒"
+)
+_VISIBLE_AFTER_BLACKOUT_RE = re.compile(
+    r"(?:灰尘|人物|剪影|身体|脸|手|账本|道具|光线|影子).{0,40}"
+    r"(?:出现|扬起|落下|移动|可见|看见|显现|停留)"
+)
+
+
+def _validate_blackout_shots(shots: list[dict[str, Any]], segment_no: int) -> None:
+    """黑场是收尾声画点，不能吞掉动作或继续承载可见事件。"""
+    for index, shot in enumerate(shots):
+        action = str(shot.get("action") or "")
+        cue = _BLACKOUT_CUE_RE.search(action)
+        if not cue:
+            continue
+        shot_no = int(shot.get("shot_no") or index + 1)
+        if index != len(shots) - 1:
+            raise ValueError(f"段{segment_no} 镜头{shot_no} 过早进入黑场；黑场只能是本段最后落点")
+        if not _FINAL_BLACKOUT_RE.search(action):
+            raise ValueError(
+                f"段{segment_no} 镜头{shot_no} 未限定黑场长度；必须把黑场写成最后 0.1~0.6 秒，"
+                "其余时长保留可读动作"
+            )
+        if _VISIBLE_AFTER_BLACKOUT_RE.search(action[cue.end() :]):
+            raise ValueError(f"段{segment_no} 镜头{shot_no} 在纯黑后仍安排可见事件，声画逻辑冲突")
+
+
 def _validate_and_normalize(
     value: dict[str, Any],
     *,
@@ -324,6 +354,7 @@ def _validate_and_normalize(
                 f"段{segment_no} 共 {duration} 秒，不是 H3 可提交时长；"
                 f"只能取 {'/'.join(str(value) for value in H3_DURATIONS)} 秒"
             )
+        _validate_blackout_shots(shots, segment_no)
         if len(segment_beats) != len(set(segment_beats)):
             raise ValueError(f"段{segment_no} 内有节拍被多个镜头重复认领")
         camera_issues = camera_rules.validate_shots(shots, duration)
@@ -533,6 +564,7 @@ def _user_prompt(
 7. 每段必须给 clean_grid_prompt，明确 2×2 或相应版式、逐面板画面、统一画风和资产占位，并明确禁止任何文字/字幕/箭头/水印。
 8. 本场路由为 {route}；故事板格数下限为 {_route_panel_minimum(route)}，面板编号必须为 段N-P1...连续编号，每格必须填写 camera。
 9. 多段时，下一段 entrance_frame 六项必须逐字复制上一段 exit_frame 六项，再从该状态继续动作。
+10. 黑场只能作为本段最后 0.1~0.6 秒的收尾声画点，必须写明准确时长；黑场前完成所有可见动作，纯黑后只允许声音，禁止再写灰尘、剪影或人物等可见事件。
 
 本场 H3 工程分段已经由系统计算完成：必须恰好输出 {len(duration_plan)} 段，按顺序每段总时长为
 {json.dumps(duration_plan, ensure_ascii=False)} 秒，总计 {sum(duration_plan)} 秒。镜头内容和切点由你设计，但各段 shots 的 duration_s 相加必须严格等于对应段长。
