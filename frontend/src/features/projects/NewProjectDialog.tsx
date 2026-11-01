@@ -190,7 +190,7 @@ export default function NewProjectDialog({
   }, [onClose, busy])
 
   const picked = templates.find((t) => t.key === template) ?? templates[0]
-  const visibleSteps = contentStart === 'blank' ? ['选起点'] : STEPS
+  const visibleSteps = contentStart === 'idea' ? STEPS : ['选起点']
   const segments = Math.max(1, Math.ceil(target / segment))
   const modelCap = locks.lock_model_version === 'seedance-2.5' ? 30 : 15
   const multi = Boolean(locks.lock_model_version) && target / modelCap > 1
@@ -229,7 +229,9 @@ export default function NewProjectDialog({
   }
 
   const canNext = useMemo(() => {
-    if (step === 0) return Boolean(template) && (contentStart !== 'upload' || Boolean(scriptParse))
+    if (step === 0) {
+      return Boolean(template) && (contentStart !== 'upload' || Boolean(scriptParse && name.trim()))
+    }
     if (step === 1) return name.trim().length > 0
     if (step === 2) {
       const baseReady = Boolean(
@@ -247,7 +249,7 @@ export default function NewProjectDialog({
 
   const goNext = () => {
     if (step === 0) {
-      if (contentStart === 'blank') {
+      if (contentStart !== 'idea') {
         void submit()
         return
       }
@@ -268,7 +270,6 @@ export default function NewProjectDialog({
   const submit = async () => {
     if (contentStart === 'upload' && !name.trim()) {
       setError('项目名不能为空')
-      setStep(1)
       return
     }
     setBusy(true)
@@ -282,10 +283,10 @@ export default function NewProjectDialog({
           target_duration_s: contentStart === 'blank' ? 0 : target,
           episode_count: contentStart === 'blank' ? 0 : episodeCount,
           template: contentStart === 'upload' ? 'storyboard' : template,
-          aspect_ratio: contentStart === 'blank' ? '' : ratio,
-          segment_duration: contentStart === 'blank' ? 5 : segment,
+          aspect_ratio: contentStart === 'idea' ? ratio : '',
+          segment_duration: contentStart === 'idea' ? segment : 5,
           initial_content: contentStart === 'idea' ? 'generate' : contentStart,
-          ...(contentStart === 'blank' ? {} : locks),
+          ...(contentStart === 'idea' ? locks : {}),
         })
         setCreatedProject(created)
       }
@@ -455,15 +456,17 @@ export default function NewProjectDialog({
                 </label>
               )}
 
-              {contentStart === 'blank' ? (
+              {contentStart !== 'idea' ? (
                 <label className="mt-4 block">
                   <span className="mb-1.5 flex items-center gap-2 text-[11.5px] text-ink-dim">
                     项目名
-                    <span className="text-[10px] text-ink-faint">可不填，创建后再改</span>
+                    <span className="text-[10px] text-ink-faint">
+                      {contentStart === 'upload' ? '已按剧本文件自动填写，可修改' : '可不填，创建后再改'}
+                    </span>
                   </span>
                   <input
                     className="field"
-                    placeholder="未命名项目"
+                    placeholder={contentStart === 'upload' ? '选择文件后自动填写' : '未命名项目'}
                     value={name}
                     onChange={(event) => setName(event.target.value)}
                     onKeyDown={(event) => {
@@ -777,7 +780,7 @@ export default function NewProjectDialog({
           <span className="text-[10.5px] text-ink-faint">
             {step === 0
               ? contentStart === 'upload'
-                ? '文件解析完成后才能继续'
+                ? '文件解析完成后直接创建并导入'
                 : contentStart === 'blank'
                   ? '直接创建空白画布'
                   : '从想法建立完整基本盘'
@@ -804,8 +807,8 @@ export default function NewProjectDialog({
             >
               {busy
                 ? contentStart === 'upload' ? '创建并导入中…' : '创建中…'
-                : contentStart === 'blank' && step === 0
-                  ? '创建空白项目'
+                : contentStart !== 'idea' && step === 0
+                  ? contentStart === 'upload' ? '创建并导入剧本' : '创建空白项目'
                   : step === 3 ? '创建项目' : '下一步'}
             </button>
           </div>

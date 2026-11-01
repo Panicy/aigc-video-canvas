@@ -773,7 +773,7 @@ async def create_project(
     )
 
     # 验证并冻结七道锁（设 status=locked）
-    if payload.episode_count > 0:
+    if payload.episode_count > 0 and payload.initial_content != "upload":
         from app.domain.services import lock_service
         await lock_service.set_locks(
             session, user.id, project.id, locks_prefill,
