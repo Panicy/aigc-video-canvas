@@ -9,6 +9,7 @@ from fastapi import APIRouter, Body, File, UploadFile
 
 from app.deps import CurrentUser, SessionDep
 from app.domain import camera_rules, script_parser
+from app.domain.script_file import MAX_SCRIPT_FILE_BYTES, extract_script_text
 from app.domain.schemas.serialize import episode_out, segment_out
 from app.domain.services import project_service, script_service, storyboard_service, subject_prompt_service
 from app.domain.services.script_writer_service import quality_report_from_metrics
@@ -317,6 +318,32 @@ async def parse_script(
     # 归属校验：顺带确认项目存在且是自己的
     await project_service.get_project(session, user.id, project_id)
     return script_parser.full_to_dict(script_parser.parse_script_full(text))
+
+
+@router.post("/projects/{project_id}/script-file-parse")
+async def parse_script_file(
+    project_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Extract and parse an uploaded TXT/Markdown/Fountain/DOCX screenplay.
+
+    The source file is held in memory only. This endpoint never writes episodes; the user still
+    reviews the same structured preview used by pasted text before importing anything.
+    """
+    await project_service.get_project(session, user.id, project_id)
+    raw = await file.read(MAX_SCRIPT_FILE_BYTES + 1)
+    text = extract_script_text(file.filename or "", raw)
+    parsed = script_parser.full_to_dict(script_parser.parse_script_full(text))
+    return {
+        **parsed,
+        "source_file": {
+            "name": file.filename or "未命名剧本",
+            "chars": len(text),
+            "bytes": len(raw),
+        },
+    }
 
 
 @router.post("/projects/{project_id}/episodes/from-parse", status_code=201)

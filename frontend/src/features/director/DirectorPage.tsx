@@ -30,6 +30,7 @@ export default function DirectorPage({
   const [project, setProject] = useState<Project | null>(null)
   const [locks, setLocks] = useState<LockState | null>(null)
   const [view, setView] = useState<View>('reader')
+  const [openImportOnEdit, setOpenImportOnEdit] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
@@ -103,7 +104,8 @@ export default function DirectorPage({
       {view === 'reader' ? (
         <div className="relative min-h-0 flex-1">
           <ScriptReaderPage
-            onEdit={() => setView('edit')}
+            onEdit={() => { setOpenImportOnEdit(false); setView('edit') }}
+            onImport={() => { setOpenImportOnEdit(true); setView('edit') }}
             onAdvanced={() => setView('advanced')}
             onAgent={onAgent}
             active={active}
@@ -111,7 +113,7 @@ export default function DirectorPage({
         </div>
       ) : (
         <main className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-[1400px] px-8 py-6">
+          <div className="mx-auto max-w-[1400px] px-3 py-4 sm:px-8 sm:py-6">
             <div className="mb-5 flex flex-wrap items-center gap-2">
               <button className="btn-ghost" onClick={() => setView('reader')}>
                 ← 返回剧本
@@ -130,7 +132,7 @@ export default function DirectorPage({
             </div>
 
             {view === 'edit' ? (
-              <ScriptPanel projectId={project.id} locks={locks} />
+              <ScriptPanel projectId={project.id} locks={locks} initialImportOpen={openImportOnEdit} />
             ) : (
               <StoryboardPanel projectId={project.id} />
             )}

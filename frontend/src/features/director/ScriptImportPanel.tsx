@@ -34,26 +34,56 @@ export default function ScriptImportPanel({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [parsed, setParsed] = useState<FullParseResult | null>(null)
+  const [uploading, setUploading] = useState(false)
+  const [sourceFile, setSourceFile] = useState<{ name: string; chars: number } | null>(null)
   const [targetS, setTargetS] = useState(locks.target_duration_s || 90)
   const [createdNos, setCreatedNos] = useState<number[]>([])
+  const existingLastNo = Math.max(0, nextEpisodeNo - 1)
+  const [importMode, setImportMode] = useState<'append' | 'replace'>(existingLastNo ? 'append' : 'replace')
+  const base = importMode === 'append' ? existingLastNo : 0
   // 道具勾选态：key=name, value=是否落库
   const [propPicked, setPropPicked] = useState<Record<string, boolean>>({})
+
+  const applyParsed = (data: FullParseResult) => {
+    setParsed(data)
+    const picked: Record<string, boolean> = {}
+    for (const prop of data.props) picked[prop.name] = prop.confidence === 'high'
+    setPropPicked(picked)
+    setCreatedNos([])
+  }
 
   const runParse = async () => {
     setParsing(true)
     setError(null)
     try {
       const d = await api.post<FullParseResult>(`/projects/${projectId}/script-parse`, { text })
-      setParsed(d)
-      // 默认勾选：高置信勾上，量词候选不勾（误报率高，必须人过一眼）
-      const picked: Record<string, boolean> = {}
-      for (const p of d.props) picked[p.name] = p.confidence === 'high'
-      setPropPicked(picked)
-      setCreatedNos([])
+      setSourceFile(null)
+      applyParsed(d)
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '解析失败')
     } finally {
       setParsing(false)
+    }
+  }
+
+  const uploadFile = async (file?: File) => {
+    if (!file) return
+    setUploading(true)
+    setError(null)
+    try {
+      const form = new FormData()
+      form.append('file', file)
+      const data = await api.upload<FullParseResult & { source_file: { name: string; chars: number } }>(
+        `/projects/${projectId}/script-file-parse`,
+        form,
+      )
+      setText('')
+      setSourceFile(data.source_file)
+      applyParsed(data)
+    } catch (err) {
+      setError(err instanceof ApiError ? `${err.message}${err.hint ? ` · ${err.hint}` : ''}` : '文件解析失败')
+    } finally {
+      setUploading(false)
     }
   }
 
@@ -99,7 +129,7 @@ export default function ScriptImportPanel({
         )
         setCreatedNos(next)
         syncDraft(next)
-        onImported(next)
+        onImported(okNos)
       }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : '创建失败')
@@ -112,10 +142,37 @@ export default function ScriptImportPanel({
     return (
       <div className="card p-4">
         <div className="mb-2 flex items-center justify-between">
-          <span className="text-xs font-medium">从剧本文本解析（支持全本多集）</span>
+          <span className="text-xs font-medium">导入现有剧本</span>
           <button onClick={onClose} className="btn-ghost text-[11px]">
             收起
           </button>
+        </div>
+        <label className="mb-3 grid cursor-pointer gap-3 rounded-xl border border-dashed border-accent/35 bg-accent/[0.04] px-4 py-3 transition-colors hover:border-accent/60 hover:bg-accent/[0.07] sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:items-center">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-lg text-accent">↑</span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[12px] font-medium text-ink">
+              {uploading ? '正在读取并解析…' : '选择剧本文件'}
+            </span>
+            <span className="mt-0.5 block text-[10.5px] text-ink-faint">TXT、Markdown、Fountain、DOCX · 最大 10MB</span>
+          </span>
+          <span className="w-full rounded-md border border-border bg-surface px-3 py-1.5 text-center text-[11px] text-ink-dim sm:w-auto">
+            {uploading ? '上传中…' : '上传剧本'}
+          </span>
+          <input
+            type="file"
+            accept=".txt,.md,.markdown,.fountain,.docx,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            className="hidden"
+            disabled={uploading || parsing}
+            onChange={(event) => {
+              void uploadFile(event.target.files?.[0])
+              event.currentTarget.value = ''
+            }}
+          />
+        </label>
+        <div className="mb-2 flex items-center gap-2 text-[10px] text-ink-faint">
+          <span className="h-px flex-1 bg-border" />
+          <span>或粘贴剧本正文</span>
+          <span className="h-px flex-1 bg-border" />
         </div>
         <textarea
           className="field h-40 font-mono text-[12px]"
@@ -126,13 +183,13 @@ export default function ScriptImportPanel({
         <div className="mt-2 flex items-center gap-2">
           <button
             className="btn-primary"
-            disabled={parsing || text.trim().length < 10}
+            disabled={parsing || uploading || text.trim().length < 10}
             onClick={() => void runParse()}
           >
             {parsing ? '解析中…' : '解析'}
           </button>
           <span className="text-[10.5px] text-ink-faint">
-            规则解析，不调 LLM；人物 desc 读「人物小传」段，也能在预览里补
+            上传和粘贴共用同一套规则解析，预览确认前不会写入项目
           </span>
         </div>
         {error && <p className="mt-2 text-[11px] text-bad">{error}</p>}
@@ -143,19 +200,50 @@ export default function ScriptImportPanel({
   const s = parsed.stats
   const total = parsed.episodes.length
   const remaining = total - createdNos.length
-  // 起点：项目已有集往后排（例如已有 2 集时从第 3 集起建）
-  const base = Math.max(0, nextEpisodeNo - 1)
-
   return (
     <div className="card p-4">
       <div className="mb-3 flex items-center justify-between">
         <span className="text-xs font-medium">
-          解析预览 · {total > 1 ? `共 ${total} 集` : '单集'} · 确认后落库
+          解析预览 · {total > 1 ? `共 ${total} 集` : '单集'} · 确认后写入
         </span>
-        <button onClick={() => setParsed(null)} className="btn-ghost text-[11px]">
-          重新粘贴
+        <button onClick={() => { setParsed(null); setSourceFile(null) }} className="btn-ghost text-[11px]">
+          重新导入
         </button>
       </div>
+
+      {sourceFile && (
+        <div className="mb-3 flex items-center gap-2 rounded-lg border border-ok/25 bg-ok/[0.06] px-3 py-2 text-[11px]">
+          <span className="text-ok">文件已读取</span>
+          <span className="min-w-0 truncate text-ink-dim">{sourceFile.name}</span>
+          <span className="ml-auto shrink-0 font-mono text-ink-faint">{sourceFile.chars.toLocaleString()} 字</span>
+        </div>
+      )}
+
+      {existingLastNo > 0 && createdNos.length === 0 && (
+        <div className="mb-3 rounded-lg border border-border p-2.5">
+          <div className="mb-2 text-[10.5px] text-ink-dim">
+            当前项目已有第 1–{existingLastNo} 集，请选择写入位置
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => setImportMode('append')}
+              className={`rounded-lg border px-3 py-2 text-left ${importMode === 'append' ? 'border-accent/55 bg-accent/10' : 'border-border hover:border-white/25'}`}
+            >
+              <span className="block text-[11.5px] font-medium">追加为新集</span>
+              <span className="mt-0.5 block text-[10px] text-ink-faint">从第 {existingLastNo + 1} 集开始，保留已有剧本</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setImportMode('replace')}
+              className={`rounded-lg border px-3 py-2 text-left ${importMode === 'replace' ? 'border-warn/55 bg-warn/10' : 'border-border hover:border-white/25'}`}
+            >
+              <span className="block text-[11.5px] font-medium">覆盖对应集</span>
+              <span className="mt-0.5 block text-[10px] text-ink-faint">从第 1 集写入，覆盖同集号的正文</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 梗概 */}
       <label className="mb-2 block">

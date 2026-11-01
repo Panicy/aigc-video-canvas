@@ -602,12 +602,15 @@ function SettingsOverview({
  */
 export default function ScriptReaderPage({
   onEdit,
+  onImport,
   onAdvanced,
   onAgent,
   active = true,
 }: {
   /** 打开剧本编辑器（ScriptPanel，弹层宿主提供） */
   onEdit?: () => void
+  /** 打开剧本导入（上传文件或粘贴正文） */
+  onImport?: () => void
   /** 打开高级分镜编辑（StoryboardPanel） */
   onAdvanced?: () => void
   /** 打开智能体（没有剧本时让它写） */
@@ -1529,6 +1532,11 @@ export default function ScriptReaderPage({
               <button className="btn-ghost shrink-0" disabled={!onAdvanced} onClick={onAdvanced}>
                 5 分镜故事板
               </button>
+              {onImport && (
+                <button className="btn-secondary ml-auto shrink-0" onClick={onImport}>
+                  上传剧本
+                </button>
+              )}
             </div>
           </div>
         )}

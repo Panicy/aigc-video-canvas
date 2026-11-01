@@ -24,9 +24,11 @@ function estFromDialogue(text: string): number {
 export default function ScriptPanel({
   projectId,
   locks,
+  initialImportOpen = false,
 }: {
   projectId: string
   locks: LockState
+  initialImportOpen?: boolean
 }) {
   const [episodes, setEpisodes] = useState<Episode[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
@@ -36,7 +38,7 @@ export default function ScriptPanel({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [dirty, setDirty] = useState(false)
-  const [importOpen, setImportOpen] = useState(false)
+  const [importOpen, setImportOpen] = useState(initialImportOpen)
   /** 导入完成后要跳到哪一集（等列表刷新后按集号定位） */
   const [pendingFocusNo, setPendingFocusNo] = useState<number | null>(null)
 
@@ -245,7 +247,7 @@ export default function ScriptPanel({
           onClick={() => setImportOpen((v) => !v)}
           className="btn-secondary ml-auto h-7 px-2.5 text-[11.5px]"
         >
-          {importOpen ? '收起解析' : '粘贴剧本解析'}
+          {importOpen ? '收起导入' : '导入剧本'}
         </button>
       </div>
 
