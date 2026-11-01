@@ -48,6 +48,16 @@ function deriveEpisodes(idea: string): number | null {
 
 const STEPS = ['选起点', '基本盘', '七道锁', '确认']
 
+const UPLOAD_DEFAULT_LOCKS = {
+  track: 'domestic',
+  source: 'original',
+  model_version: 'minimax-h3',
+  aspect_ratio: '9:16',
+  delivery: 'both',
+  splice_mode: 'last_frame_hold',
+  style_lock: 'recommend',
+}
+
 type ContentStart = 'idea' | 'upload' | 'blank'
 type UploadedParse = FullParseResult & {
   source_file: { name: string; chars: number; bytes: number }
@@ -294,6 +304,7 @@ export default function NewProjectDialog({
       let importedEpisodes = 0
       if (contentStart === 'upload') {
         if (!scriptParse || !scriptFile) throw new Error('请先选择并解析剧本文件')
+        await api.put(`/projects/${created.id}/locks`, { locks: UPLOAD_DEFAULT_LOCKS })
         const propPicked = Object.fromEntries(
           scriptParse.props.map((prop) => [prop.name, prop.confidence === 'high']),
         )
@@ -428,32 +439,38 @@ export default function NewProjectDialog({
               </div>
 
               {contentStart === 'upload' && (
-                <label className="mt-2.5 grid cursor-pointer grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 rounded-xl border border-dashed border-accent/35 bg-accent/[0.04] px-3.5 py-3 transition-colors hover:border-accent/60">
-                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent/10 text-accent">↑</span>
-                  <span className="min-w-0">
-                    <span className="block truncate text-[11.5px] text-ink">
-                      {fileParsing ? '正在读取并解析…' : scriptParse ? scriptParse.source_file.name : '选择剧本文件'}
+                <div className="mt-2.5 space-y-2">
+                  <label className="grid cursor-pointer grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 rounded-xl border border-dashed border-accent/35 bg-accent/[0.04] px-3.5 py-3 transition-colors hover:border-accent/60">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent/10 text-accent">↑</span>
+                    <span className="min-w-0">
+                      <span className="block truncate text-[11.5px] text-ink">
+                        {fileParsing ? '正在读取并解析…' : scriptParse ? scriptParse.source_file.name : '选择剧本文件'}
+                      </span>
+                      <span className="mt-0.5 block text-[10px] text-ink-faint">
+                        {scriptParse
+                          ? `识别 ${scriptParse.episodes.length} 集 · ${scriptParse.stats.scenes} 场 · ${scriptParse.source_file.chars.toLocaleString()} 字`
+                          : 'TXT、Markdown、Fountain、DOCX · 最大 10MB'}
+                      </span>
                     </span>
-                    <span className="mt-0.5 block text-[10px] text-ink-faint">
-                      {scriptParse
-                        ? `识别 ${scriptParse.episodes.length} 集 · ${scriptParse.stats.scenes} 场 · ${scriptParse.source_file.chars.toLocaleString()} 字`
-                        : 'TXT、Markdown、Fountain、DOCX · 最大 10MB'}
+                    <span className="rounded-md border border-border bg-surface px-2.5 py-1.5 text-[10.5px] text-ink-dim">
+                      {scriptParse ? '重新选择' : '上传'}
                     </span>
-                  </span>
-                  <span className="rounded-md border border-border bg-surface px-2.5 py-1.5 text-[10.5px] text-ink-dim">
-                    {scriptParse ? '重新选择' : '上传'}
-                  </span>
-                  <input
-                    type="file"
-                    accept=".txt,.md,.markdown,.fountain,.docx,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                    className="hidden"
-                    disabled={fileParsing || busy}
-                    onChange={(event) => {
-                      void selectScriptFile(event.target.files?.[0])
-                      event.currentTarget.value = ''
-                    }}
-                  />
-                </label>
+                    <input
+                      type="file"
+                      accept=".txt,.md,.markdown,.fountain,.docx,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                      className="hidden"
+                      disabled={fileParsing || busy}
+                      onChange={(event) => {
+                        void selectScriptFile(event.target.files?.[0])
+                        event.currentTarget.value = ''
+                      }}
+                    />
+                  </label>
+                  <div className="rounded-lg border border-white/[0.06] bg-white/[0.03] px-3 py-2 text-[10.5px] text-ink-dim">
+                    默认生产设置：<span className="text-ink">国内剧 · MiniMax H3 · 9:16 · 末帧承接 · 推荐画风</span>
+                    <span className="ml-1 text-ink-faint">进入项目后可修改</span>
+                  </div>
+                </div>
               )}
 
               {contentStart !== 'idea' ? (
