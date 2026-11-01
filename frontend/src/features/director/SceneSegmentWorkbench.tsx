@@ -89,6 +89,33 @@ function errorText(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback
 }
 
+const STATE_CONFLICT_DIMENSIONS = [
+  ['人物姿态', [
+    ['站立', /站立|站着|站在|站起|起身|直立/],
+    ['坐姿', /坐着|坐在|坐下|坐起|落座/],
+    ['躺倒', /仰躺|躺着|躺在|倒地|倒在|贴地/],
+    ['跪姿', /跪下|跪在|半跪|双膝着地/],
+  ]],
+  ['垂直动作', [
+    ['下坠', /下坠|坠落|坠下|向下掉|往下落|自由落体/],
+    ['上升', /上升|升起|向上移|往上升/],
+  ]],
+  ['屏幕方向', [
+    ['向左', /向左|往左|画面左侧|左移/],
+    ['向右', /向右|往右|画面右侧|右移/],
+  ]],
+] as const
+
+function stateConflictMessages(previousState: string, currentState: string): string[] {
+  return STATE_CONFLICT_DIMENSIONS.flatMap(([dimension, values]) => {
+    const previousValue = values.find(([, pattern]) => pattern.test(previousState))?.[0]
+    const currentValue = values.find(([, pattern]) => pattern.test(currentState))?.[0]
+    return previousValue && currentValue && previousValue !== currentValue
+      ? [`${dimension}冲突：上一镜为“${previousValue}”，下一镜起始为“${currentValue}”`]
+      : []
+  })
+}
+
 async function captureVideoFrames(videoUrl: string, times: number[]): Promise<string[]> {
   const video = document.createElement('video')
   video.crossOrigin = 'anonymous'
@@ -276,8 +303,8 @@ export default function SceneSegmentWorkbench({
       const issues: ShotLinkage['issues'] = []
       if (!shot.state_after || !next.state_before) {
         issues.push({ dimension: 'state', severity: 'warn', message: '缺少终态或起态，无法核对站位、视线、手位和道具' })
-      } else if (shot.state_after.trim() !== next.state_before.trim()) {
-        issues.push({ dimension: 'state', severity: 'warn', message: '上一镜终态与下一镜起态描述不一致' })
+      } else {
+        issues.push(...stateConflictMessages(shot.state_after, next.state_before).map((message) => ({ dimension: 'state', severity: 'warn', message })))
       }
       if (shot.shot_size === next.shot_size && shot.camera_view === next.camera_view) {
         issues.push({ dimension: 'camera', severity: 'warn', message: '景别和机位同时不变，存在无变化硬切风险' })

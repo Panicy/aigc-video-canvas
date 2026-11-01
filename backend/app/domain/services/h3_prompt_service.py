@@ -67,7 +67,7 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 14
+H3_COMPILER_REVISION = 15
 
 _REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video|Audio)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
@@ -544,8 +544,47 @@ def _shot_timeline(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return timeline
 
 
-def _state_key(value: Any) -> str:
-    return re.sub(r"[\W_]+", "", str(value or "").lower(), flags=re.UNICODE)
+_STATE_CONFLICT_DIMENSIONS: tuple[tuple[str, tuple[tuple[str, re.Pattern[str]], ...]], ...] = (
+    (
+        "人物姿态",
+        (
+            ("站立", re.compile(r"站立|站着|站在|站起|起身|直立")),
+            ("坐姿", re.compile(r"坐着|坐在|坐下|坐起|落座")),
+            ("躺倒", re.compile(r"仰躺|躺着|躺在|倒地|倒在|贴地")),
+            ("跪姿", re.compile(r"跪下|跪在|半跪|双膝着地")),
+        ),
+    ),
+    (
+        "垂直动作",
+        (
+            ("下坠", re.compile(r"下坠|坠落|坠下|向下掉|往下落|自由落体")),
+            ("上升", re.compile(r"上升|升起|向上移|往上升")),
+        ),
+    ),
+    (
+        "屏幕方向",
+        (
+            ("向左", re.compile(r"向左|往左|画面左侧|左移")),
+            ("向右", re.compile(r"向右|往右|画面右侧|右移")),
+        ),
+    ),
+)
+
+
+def _state_conflicts(previous_state: str, current_state: str) -> list[str]:
+    """Report only explicit physical contradictions, not harmless wording changes.
+
+    The two state descriptions describe different sides of one cut and are therefore expected to
+    use different sentences. A mismatch is actionable only when both sides declare incompatible
+    values for the same physical dimension.
+    """
+    conflicts: list[str] = []
+    for dimension, values in _STATE_CONFLICT_DIMENSIONS:
+        previous_value = next((label for label, pattern in values if pattern.search(previous_state)), None)
+        current_value = next((label for label, pattern in values if pattern.search(current_state)), None)
+        if previous_value and current_value and previous_value != current_value:
+            conflicts.append(f"{dimension}冲突：上一镜为“{previous_value}”，下一镜起始为“{current_value}”")
+    return conflicts
 
 
 def _shot_linkage_report(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -570,13 +609,14 @@ def _shot_linkage_report(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "message": "缺少上一镜终态或下一镜起态，无法核对站位、视线、手位和道具状态",
                 }
             )
-        elif _state_key(previous_state) != _state_key(current_state):
-            issues.append(
+        else:
+            issues.extend(
                 {
                     "dimension": "state",
                     "severity": "warn",
-                    "message": "上一镜终态与下一镜起态文字不一致，H3 稿必须显式桥接后再进入新动作",
+                    "message": message,
                 }
+                for message in _state_conflicts(previous_state, current_state)
             )
 
         same_size = str(previous.get("shot_size") or "") == str(current.get("shot_size") or "")

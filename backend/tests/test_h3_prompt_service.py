@@ -61,6 +61,15 @@ def test_shot_linkage_reports_state_and_camera_risks() -> None:
     assert {item["dimension"] for item in report[0]["issues"]} == {"state", "camera"}
 
 
+def test_shot_linkage_allows_progressive_wording_for_same_falling_action() -> None:
+    shots = _linked_shots()
+    shots[0]["state_after"] = "账本刚脱手向下旋转，林遥仍在其上方继续下坠。"
+    shots[1]["state_before"] = "账本位于林遥下方，两者都在冷蓝光中继续下坠。"
+    report = _shot_linkage_report(shots)
+    assert report[0]["status"] == "ok"
+    assert report[0]["issues"] == []
+
+
 def test_h3_shot_plan_gate_requires_exact_cut_timeline() -> None:
     shots = _linked_shots()
     valid = (
