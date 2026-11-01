@@ -63,6 +63,9 @@ export type ScriptStatus = {
   current_episode: number | null
   queue_index: number
   queue_total: number
+  /** 当前集是否正在执行自动补跑 */
+  retrying: boolean
+  /** 本轮未通过门禁、等待补跑或仍需手动重试的集号 */
   failed: number[]
 }
 

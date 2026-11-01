@@ -133,4 +133,7 @@ class ScriptStatusOut(BaseModel):
     current_episode: int | None = None
     queue_index: int = 0
     queue_total: int = 0
+    # 当前集是否是首轮失败后的队尾补跑。
+    retrying: bool = False
+    # 本轮未通过门禁、正在等待补跑或两轮后仍失败的集号。
     failed: list[int] = []

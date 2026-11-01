@@ -38,7 +38,9 @@ log = get_logger(__name__)
 _BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
 # 正在写剧本的项目：同一项目不允许两个写入任务并行（会把同一集写两遍）
 _WRITING: set[str] = set()
-# 正文逐集队列的实时位置，供前端准确显示“正在写第几集”。
+# 正文逐集队列的实时位置和最近一次失败集，供前端准确显示
+# “正在写第几集 / 哪几集正在等待补跑”。任务结束后保留最后结果，
+# 下一轮写作开始时再覆盖，避免失败集瞬间退回成看不出原因的普通“大纲”。
 _SCRIPT_PROGRESS: dict[str, dict[str, Any]] = {}
 
 
@@ -484,7 +486,11 @@ async def _auto_produce_script(
 
 
             done: list[str] = []
-            failed: list[int] = []
+            failed: set[int] = set()
+            # 首轮不因单集失败阻塞后续集；失败集统一追加到队尾自动补跑一次。
+            # 这样既不会卡死整批，也不会一路往后跑后留下无人处理的断档。
+            queue = list(plan)
+            attempts: dict[int, int] = {}
 
             def continuity_for(ep_no: int) -> str:
                 """只给相邻集大纲，不把其他集正文塞入当前请求。"""
@@ -497,19 +503,28 @@ async def _auto_produce_script(
                     lines.append(f"下一集《{following[0]}》：{following[1]}")
                 return "\n".join(lines)
 
-            for index, ep_no in enumerate(plan, start=1):
+            index = 0
+            while index < len(queue):
+                ep_no = queue[index]
+                index += 1
+                attempt_no = attempts.get(ep_no, 0) + 1
+                attempts[ep_no] = attempt_no
                 progress = _SCRIPT_PROGRESS[project_id]
                 progress["current_episode"] = ep_no
                 progress["queue_index"] = index
+                progress["queue_total"] = len(queue)
+                progress["retrying"] = attempt_no > 1
                 activity_log.record(
                     "script",
-                    f"单集正文任务 · 第{ep_no}集",
-                    f"队列进度 {index}/{len(plan)} · 当前只发送第 {ep_no} 集 · 目标 {target_duration_s} 秒",
+                    f"单集正文{'补跑' if attempt_no > 1 else '任务'} · 第{ep_no}集",
+                    f"队列进度 {index}/{len(queue)} · 当前只发送第 {ep_no} 集 · "
+                    f"第 {attempt_no}/2 轮 · 目标 {target_duration_s} 秒",
                     status="pending",
                     meta={
                         "episode_no": ep_no,
                         "queue_index": index,
-                        "queue_total": len(plan),
+                        "queue_total": len(queue),
+                        "attempt_no": attempt_no,
                         "mode": "sequential_single_episode",
                         "skill": "sd-script-engine",
                         "target_duration_s": target_duration_s,
@@ -521,7 +536,7 @@ async def _auto_produce_script(
                     convo.id,
                     role="user",
                     content=(
-                        f"【单集任务 {index}/{len(plan)}】只生成第 {ep_no} 集正文。"
+                        f"【单集任务 {index}/{len(queue)} · 第 {attempt_no}/2 轮】只生成第 {ep_no} 集正文。"
                         f"本集目标约 {target_duration_s} 秒，按 sd-script-engine 验收；"
                         "不要生成其他集正文。"
                     ),
@@ -543,17 +558,24 @@ async def _auto_produce_script(
                     operation=operation,
                 )
                 if not text:
-                    failed.append(ep_no)
-                    progress["failed"] = list(failed)
+                    failed.add(ep_no)
+                    scheduled_retry = attempt_no < 2
+                    if scheduled_retry:
+                        queue.append(ep_no)
+                    progress["queue_total"] = len(queue)
+                    progress["failed"] = sorted(failed)
                     activity_log.record(
                         "script",
                         f"单集正文失败 · 第{ep_no}集",
-                        quality_warning or "模型返回空正文",
+                        (quality_warning or "模型返回空正文")
+                        + (" · 已排到队尾自动补跑" if scheduled_retry else " · 两轮均未通过，等待手动重试"),
                         status="fail",
                         meta={
                             "episode_no": ep_no,
                             "queue_index": index,
-                            "queue_total": len(plan),
+                            "queue_total": len(queue),
+                            "attempt_no": attempt_no,
+                            "scheduled_retry": scheduled_retry,
                             "mode": "sequential_single_episode",
                             "skill": "sd-script-engine",
                             "model": selected_model,
@@ -561,7 +583,10 @@ async def _auto_produce_script(
                     )
                     await agent_service._append(
                         s, convo.id, role="assistant",
-                        content=f"第 {ep_no} 集生成失败（{quality_warning or '空回复'}），可点「继续写」补这一集。",
+                        content=(
+                            f"第 {ep_no} 集本轮未通过（{quality_warning or '空回复'}）"
+                            + ("，已排到队尾自动补跑一次。" if scheduled_retry else "，两轮均未通过，可点「继续写」再补这一集。")
+                        ),
                     )
                     await s.commit()
                     continue
@@ -578,8 +603,12 @@ async def _auto_produce_script(
                     logline=old_loglines.get(ep_no, ""),
                 )
                 if not res["ok"]:
-                    failed.append(ep_no)
-                    progress["failed"] = list(failed)
+                    failed.add(ep_no)
+                    scheduled_retry = attempt_no < 2
+                    if scheduled_retry:
+                        queue.append(ep_no)
+                    progress["queue_total"] = len(queue)
+                    progress["failed"] = sorted(failed)
                     log.warning("自动出剧本：第 %s 集落库失败 %s", ep_no, res["error"])
                     activity_log.record(
                         "script",
@@ -589,7 +618,9 @@ async def _auto_produce_script(
                         meta={
                             "episode_no": ep_no,
                             "queue_index": index,
-                            "queue_total": len(plan),
+                            "queue_total": len(queue),
+                            "attempt_no": attempt_no,
+                            "scheduled_retry": scheduled_retry,
                             "mode": "sequential_single_episode",
                             "skill": "sd-script-engine",
                             "model": selected_model,
@@ -597,7 +628,10 @@ async def _auto_produce_script(
                     )
                     await agent_service._append(
                         s, convo.id, role="assistant",
-                        content=f"第 {ep_no} 集生成失败（{res['error']}），可点「继续写」补这一集。",
+                        content=(
+                            f"第 {ep_no} 集落库失败（{res['error']}）"
+                            + ("，已排到队尾自动补跑一次。" if scheduled_retry else "，两轮均未通过，可点「继续写」再补这一集。")
+                        ),
                     )
                     await s.commit()
                     continue
@@ -607,6 +641,8 @@ async def _auto_produce_script(
                 beats = ep["beats"]
                 quality = res.get("quality") or {}
                 ready = bool(quality.get("ok"))
+                failed.discard(ep_no)
+                progress["failed"] = sorted(failed)
                 done.append(
                     f"第{ep_no}集《{ep['title']}》{scenes}场{beats}拍"
                     + ("" if ready else "（待完善）")
@@ -623,7 +659,8 @@ async def _auto_produce_script(
                     meta={
                         "episode_no": ep_no,
                         "queue_index": index,
-                        "queue_total": len(plan),
+                        "queue_total": len(queue),
+                        "attempt_no": attempt_no,
                         "mode": "sequential_single_episode",
                         "skill": "sd-script-engine",
                         "scenes": scenes,
@@ -653,7 +690,7 @@ async def _auto_produce_script(
                 content=(
                     "剧本写完："
                     + ("；".join(done) if done else "无产出，请检查模型配置")
-                    + (f"。未完成集：{failed}" if failed else "")
+                    + (f"。两轮后仍未完成：{sorted(failed)}" if failed else "")
                 ),
             )
             await s.commit()
@@ -663,7 +700,11 @@ async def _auto_produce_script(
     finally:
         activity_log.project_id_var.reset(activity_token)
         _WRITING.discard(project_id)
-        _SCRIPT_PROGRESS.pop(project_id, None)
+        progress = _SCRIPT_PROGRESS.get(project_id)
+        if progress is not None:
+            progress["current_episode"] = None
+            progress["retrying"] = False
+            progress["failed"] = sorted(set(progress.get("failed") or []))
 
 
 @router.get("/workflow-templates")
@@ -846,6 +887,7 @@ async def script_status(
         queue_index=int(progress.get("queue_index") or 0),
         queue_total=int(progress.get("queue_total") or 0),
         failed=list(progress.get("failed") or []),
+        retrying=bool(progress.get("retrying")),
     )
 
 

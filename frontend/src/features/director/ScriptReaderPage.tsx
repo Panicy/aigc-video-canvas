@@ -1025,6 +1025,9 @@ export default function ScriptReaderPage({
   const currentWritingEpisode = status?.current_episode ?? missingList[0] ?? null
   const queueIndex = status?.queue_index ?? 0
   const queueTotal = status?.queue_total ?? 0
+  const failedNos = status?.failed ?? []
+  const failedSet = new Set(failedNos)
+  const retryingNow = status?.retrying === true
 
   /** 续写：把缺的集交给后端后台写，前端靠轮询接 */
   const continueWriting = async () => {
@@ -1252,6 +1255,7 @@ export default function ScriptReaderPage({
             const hasBody = e.status !== 'outline'
             const on = activeNo === e.episode_no
             const generating = writingNow && currentWritingEpisode === e.episode_no
+            const waitingRetry = failedSet.has(e.episode_no)
             // 显示实际估时而不是目标时长：智能体写 25 秒却挂着「目标 90s」，
             // 光看 90s 会以为这一集够了
             const est = details[e.id]?.est_seconds
@@ -1268,7 +1272,17 @@ export default function ScriptReaderPage({
                       ? 'text-ink-dim hover:bg-white/[0.05] hover:text-ink'
                       : 'text-ink-faint hover:bg-white/[0.05] hover:text-ink-dim'
                 } ${generating ? 'border-accent' : 'border-transparent'}`}
-                title={generating ? `正在生成第 ${e.episode_no} 集正文` : hasBody ? '有正文' : '只有大纲，还没写正文'}
+                title={
+                  generating
+                    ? `${retryingNow ? '正在补跑' : '正在生成'}第 ${e.episode_no} 集正文`
+                    : hasBody
+                      ? '有正文'
+                      : waitingRetry
+                        ? writingNow
+                          ? '本轮未通过时长门禁，已排到队尾自动补跑'
+                          : '两轮均未通过时长门禁，可再次补写'
+                        : '只有大纲，还没写正文'
+                }
               >
                 <div className="flex items-baseline gap-1.5">
                   <span className="shrink-0 font-mono text-[10px] text-ink-faint">
@@ -1283,8 +1297,16 @@ export default function ScriptReaderPage({
                       {offTarget && ' ⚠'}
                     </span>
                   ) : (
-                    <span className={generating ? 'text-accent' : 'text-warn/70'}>
-                      {generating ? '生成中…' : '大纲'}
+                    <span className={generating ? 'text-accent' : waitingRetry ? 'text-warn' : 'text-warn/70'}>
+                      {generating
+                        ? retryingNow
+                          ? '补跑中…'
+                          : '生成中…'
+                        : waitingRetry
+                          ? writingNow
+                            ? '待自动补跑'
+                            : '待重试'
+                          : '大纲'}
                     </span>
                   )}
                 </div>
@@ -1530,8 +1552,9 @@ export default function ScriptReaderPage({
                 {/* 缺正文的集明确点出来，别让「39 集 / 计划 40 集」跟下面的正文对不上 */}
                 {missingCount > 0 && (
                   <span className="tag text-warn">
-                    缺正文：第 {missingList.slice(0, 6).join('、')}
-                    {missingCount > 6 ? '…' : ''} 集
+                    {failedNos.length > 0
+                      ? `待${writingNow ? '补跑' : '重试'}：第 ${failedNos.slice(0, 6).join('、')}${failedNos.length > 6 ? '…' : ''} 集`
+                      : `缺正文：第 ${missingList.slice(0, 6).join('、')}${missingCount > 6 ? '…' : ''} 集`}
                   </span>
                 )}
                 {missingCount > 0 && (
@@ -1629,7 +1652,11 @@ export default function ScriptReaderPage({
               writingNow ? null : <div className="mb-6 flex flex-wrap items-center gap-3 rounded-xl border border-accent/40 bg-accent/10 px-4 py-3">
                 <div className="text-[12.5px] leading-relaxed">
                   <span className="font-medium text-accent">
-                    {writtenCount > 0 ? '正文还没写全' : '还没开始写'}
+                    {failedNos.length > 0
+                      ? `上轮有 ${failedNos.length} 集未通过门禁`
+                      : writtenCount > 0
+                        ? '正文还没写全'
+                        : '还没开始写'}
                   </span>
                   <span className="ml-1.5 text-ink-dim">
                     还差 {missingCount} 集
@@ -1707,6 +1734,7 @@ export default function ScriptReaderPage({
                 // 不再重复渲染大标题 + 告警框 + 整批待写清单。
                 if (missing) {
                   const generating = writingNow && currentWritingEpisode === e.episode_no
+                  const waitingRetry = failedSet.has(e.episode_no)
                   return (
                     <section
                       key={e.id}
@@ -1722,7 +1750,15 @@ export default function ScriptReaderPage({
                         </span>
                         <span className="text-[13px] text-ink-dim">{e.title || '未命名'}</span>
                         <span className={`tag ${generating ? 'text-accent' : 'text-warn'}`}>
-                          {generating ? '生成中…' : '待写正文'}
+                          {generating
+                            ? retryingNow
+                              ? '补跑中…'
+                              : '生成中…'
+                            : waitingRetry
+                              ? writingNow
+                                ? '待自动补跑'
+                                : '待重试'
+                              : '待写正文'}
                         </span>
                         {!writingNow && (
                           <button className="btn-ghost ml-auto" onClick={() => void continueWriting()}>
@@ -1811,13 +1847,21 @@ export default function ScriptReaderPage({
             <div className="pointer-events-auto flex w-full max-w-3xl flex-wrap items-center gap-2 rounded-2xl border border-accent/45 bg-[#132329]/95 px-3 py-3 shadow-[0_18px_60px_rgba(0,0,0,0.55)] backdrop-blur-xl sm:gap-3 sm:px-4">
               <div className="min-w-[180px] flex-1 text-[12px] leading-relaxed sm:text-[12.5px]">
                 <span className="font-medium text-accent">
-                  {writingNow ? '后台正在补写正文' : writtenCount > 0 ? '正文还没写全' : '大纲看好了？'}
+                  {writingNow
+                    ? retryingNow
+                      ? '后台正在自动补跑'
+                      : '后台正在补写正文'
+                    : failedNos.length > 0
+                      ? `有 ${failedNos.length} 集等待重试`
+                      : writtenCount > 0
+                        ? '正文还没写全'
+                        : '大纲看好了？'}
                 </span>
                 <span className="ml-1.5 text-ink-dim">
                   {writingNow
                     ? `${currentWritingEpisode ? `正在生成第 ${currentWritingEpisode} 集` : '正在准备下一集'}${
                         queueTotal ? ` · 队列 ${queueIndex}/${queueTotal}` : ''
-                      } · 已落库 ${writtenCount}/${plannedCount} 集`
+                      }${failedNos.length ? ` · ${failedNos.length} 集待补跑` : ''} · 已落库 ${writtenCount}/${plannedCount} 集`
                     : `补写还没正文的 ${missingCount} 集，已有正文自动跳过；每集独立发送，约 ${Math.max(
                         3,
                         Math.ceil(missingCount * 2.5),
@@ -1847,7 +1891,7 @@ export default function ScriptReaderPage({
               >
                 {writingNow
                   ? currentWritingEpisode
-                    ? `第 ${currentWritingEpisode} 集生成中…`
+                    ? `第 ${currentWritingEpisode} 集${retryingNow ? '补跑中' : '生成中'}…`
                     : '生成准备中…'
                   : storyBusy
                     ? '总纲生成中…'
