@@ -107,6 +107,49 @@ async def test_synthesize_uses_custom_voice_and_downloads_wav() -> None:
     assert payloads[0]["emotion_description"] == "克制、警觉"
 
 
+@pytest.mark.asyncio
+async def test_list_presets_and_synthesize_with_preset_source() -> None:
+    generated = _wav(700)
+    payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/audio/v1/voices":
+            assert request.url.params["kind"] == "preset"
+            return httpx.Response(
+                200,
+                json={"items": [{"voice_id": "female-1", "name": "青年女声"}]},
+            )
+        if request.url.path == "/audio/v1/speech/jobs" and request.method == "POST":
+            payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={"task_id": "speech-preset-1"})
+        if request.url.path == "/audio/v1/speech/jobs/speech-preset-1":
+            return httpx.Response(
+                200,
+                json={
+                    "task": {
+                        "status": "succeeded",
+                        "output_url": "https://audio.example/preset.wav",
+                    }
+                },
+            )
+        if request.url.host == "audio.example":
+            return httpx.Response(200, content=generated)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        provider = CompShareSpeech("sk-ml-test", client=http)
+        voices = await provider.list_voices("preset")
+        result = await provider.synthesize(
+            voice_id=voices[0]["voice_id"],
+            voice_source="preset",
+            text="这是试音台词。",
+            poll_interval_s=0,
+        )
+
+    assert result.audio == generated
+    assert payloads[0]["voice"] == {"source": "preset", "voice_id": "female-1"}
+
+
 def test_wav_duration_and_reference_duration_gate() -> None:
     audio = _wav(1250)
     assert wav_duration_ms(audio) == 1250

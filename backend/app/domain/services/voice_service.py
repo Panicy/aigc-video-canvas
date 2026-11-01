@@ -151,6 +151,152 @@ async def clone_character_voice(
     return asset
 
 
+def _pick_preset_voice(
+    items: list[dict[str, Any]], *, target_id: str, gender: str
+) -> dict[str, Any]:
+    if not items:
+        raise ValidationError(
+            "当前语音服务没有可用的预设音色",
+            code="preset_voice_unavailable",
+        )
+    known_gender = {
+        "承泽": "male",
+        "明川": "male",
+        "猴哥": "male",
+        "晚晴": "female",
+        "知夏": "female",
+    }
+    known_matches = [
+        item for item in items if known_gender.get(str(item.get("name") or "")) == gender
+    ]
+    gender_tokens = {
+        "female": ("female", "woman", "girl", "女", "少女"),
+        "male": ("male", "man", "boy", "男", "少年"),
+    }
+    tokens = gender_tokens.get(gender, ())
+    matched = []
+    for item in items:
+        haystack = " ".join(
+            [
+                str(item.get("name") or ""),
+                str(item.get("description") or ""),
+                str(item.get("voice_type") or ""),
+                " ".join(str(value) for value in item.get("style_tags") or []),
+            ]
+        ).lower()
+        if tokens and any(token in haystack for token in tokens):
+            matched.append(item)
+    pool = known_matches or matched or items
+    index = int(hashlib.sha256(target_id.encode()).hexdigest()[:8], 16) % len(pool)
+    return pool[index]
+
+
+async def generate_voice_audition(
+    session: AsyncSession,
+    owner: AppUser,
+    project_id: str,
+    *,
+    character_name: str,
+    anchor_code: str,
+    target_id: str,
+    text: str,
+    gender: str,
+    voice_style: str = "",
+) -> Asset:
+    """Generate a playable preset TTS audition before the user adopts it."""
+    await project_service.get_project(session, owner.id, project_id)
+    sample_text = text.strip()[:2000]
+    if not sample_text:
+        raise ValidationError("试音台词不能为空", code="voice_audition_text_empty")
+    client = await _speech_client(session)
+    try:
+        preset = _pick_preset_voice(
+            await client.list_voices("preset"), target_id=target_id, gender=gender
+        )
+        preset_id = str(preset.get("voice_id") or "")
+        if not preset_id:
+            raise ProviderError_("预设音色缺少 voice_id", body=preset)
+        activity_log.record(
+            "voice",
+            f"生成试音音频 · {character_name}",
+            f"IndexTTS 2.5 · {preset.get('name') or preset_id} · {len(sample_text)} 字",
+            status="pending",
+            project_id=project_id,
+            meta={"character": character_name, "phase": "voice_audio_audition"},
+        )
+        result = await client.synthesize(
+            voice_id=preset_id,
+            voice_source="preset",
+            text=sample_text,
+            emotion_description=voice_style,
+        )
+    except ProviderError_ as exc:
+        activity_log.record(
+            "voice",
+            f"试音音频生成失败 · {character_name}",
+            exc.message,
+            status="fail",
+            project_id=project_id,
+            meta={"character": character_name, "phase": "voice_audio_audition_failed"},
+        )
+        raise _provider_error(exc) from exc
+
+    asset_id = new_id()
+    stored = await object_store.aput_bytes(
+        project_id,
+        asset_id,
+        result.audio,
+        mime="audio/wav",
+        make_thumb=False,
+    )
+    duration_ms = wav_duration_ms(result.audio)
+    asset = Asset(
+        id=asset_id,
+        project_id=project_id,
+        owner_id=owner.id,
+        kind="audio",
+        source="generated",
+        role="voice_audition",
+        name=f"{character_name} · 生成试音音频",
+        mime=stored.mime,
+        ext=stored.ext,
+        bytes=stored.bytes,
+        duration_ms=duration_ms,
+        sha256=stored.sha256,
+        rel_path=stored.rel_path,
+        anchor_code=anchor_code or None,
+        target_kind="voice_audio",
+        target_id=target_id,
+        remote_url=result.output_url[:1024],
+        meta_json={
+            "character_name": character_name,
+            "preset_voice_id": preset_id,
+            "preset_voice_name": str(preset.get("name") or ""),
+            "speech_task_id": result.task_id,
+            "speech_text": sample_text,
+            "gender": gender,
+            "voice_style": voice_style,
+            "point_cost": result.point_cost,
+        },
+    )
+    session.add(asset)
+    await session.commit()
+    await session.refresh(asset)
+    activity_log.record(
+        "voice",
+        f"试音音频已生成 · {character_name}",
+        f"{duration_ms / 1000:.1f}s · 可试听后采用并固定",
+        status="ok",
+        project_id=project_id,
+        meta={
+            "character": character_name,
+            "asset_id": asset.id,
+            "phase": "voice_audio_audition_ready",
+        },
+    )
+    return asset
+
+
 @dataclass(slots=True)
 class VoiceBinding:
     asset: Asset

@@ -12,6 +12,7 @@ function errorText(error: unknown, fallback: string): string {
 }
 
 export type VoiceGender = 'female' | 'male' | 'neutral'
+type VoiceAction = 'upload' | 'generate_audio' | 'adopt_audio' | 'adopt_video' | null
 
 const AGE_LABELS: Record<string, string> = {
   teenage: '少年',
@@ -257,8 +258,10 @@ export default function CharacterVoiceControl({
   }, [visualAsset?.meta])
   const detectedGender = assetProfile.gender ?? inferredGender
   const detectedAgeLabel = assetProfile.ageLabel ?? ageLabel
-  const [busy, setBusy] = useState(false)
+  const [busyAction, setBusyAction] = useState<VoiceAction>(null)
+  const busy = busyAction !== null
   const [error, setError] = useState<string | null>(null)
+  const [generatedAudio, setGeneratedAudio] = useState<Asset | null>(null)
   const [voiceGender, setVoiceGender] = useState<VoiceGender>(detectedGender)
   useEffect(() => setVoiceGender(detectedGender), [detectedGender, name])
   const fingerprint = useMemo(
@@ -277,6 +280,11 @@ export default function CharacterVoiceControl({
   const staleAudition = task?.status === 'succeeded' && !currentVoicePrompt
   const auditionUrl = task?.status === 'succeeded' && currentVoicePrompt ? task.asset_url : null
   const cloned = Boolean(assigned?.meta?.custom_voice_id)
+  const savedAudioAudition = useMemo(
+    () => voiceAssets.find((asset) => asset.role === 'voice_audition' && asset.target_kind === 'voice_audio' && asset.target_id === sid),
+    [sid, voiceAssets],
+  )
+  const audioAudition = generatedAudio ?? savedAudioAudition ?? null
 
   const clearBindings = async (keep = '') => {
     for (const asset of voiceAssets.filter((item) => item.id !== keep && item.role === 'voice' && (item.target_id === sid || item.anchor_code === anchor))) {
@@ -285,12 +293,12 @@ export default function CharacterVoiceControl({
   }
 
   const bind = async (assetId: string) => {
-    setBusy(true); setError(null)
+    setBusyAction('upload'); setError(null)
     try {
       await clearBindings(assetId)
       if (assetId) await api.patch(`/assets/${assetId}/target`, { target_kind: 'character_voice', target_id: sid, role: 'voice', anchor_code: anchor })
       await onChanged()
-    } catch (cause) { setError(errorText(cause, `${name}音色绑定失败`)) } finally { setBusy(false) }
+    } catch (cause) { setError(errorText(cause, `${name}音色绑定失败`)) } finally { setBusyAction(null) }
   }
 
   const cloneVoice = async (file: File) => {
@@ -307,12 +315,38 @@ export default function CharacterVoiceControl({
 
   const upload = async (file?: File) => {
     if (!file) return
-    setBusy(true); setError(null)
+    setBusyAction('upload'); setError(null)
     try {
       const wav = await audioBufferToVoiceWav(await file.arrayBuffer(), name)
       await cloneVoice(wav)
       await onChanged()
-    } catch (cause) { setError(errorText(cause, `${name}自定义音色创建失败`)) } finally { setBusy(false) }
+    } catch (cause) { setError(errorText(cause, `${name}自定义音色创建失败`)) } finally { setBusyAction(null) }
+  }
+
+  const generateAudio = async () => {
+    setBusyAction('generate_audio'); setError(null)
+    try {
+      const asset = await api.post<Asset>(`/projects/${projectId}/voices/auditions`, {
+        character_name: name,
+        anchor_code: anchor,
+        target_id: sid,
+        text: sampleLine,
+        gender: voiceGender,
+        voice_style: [assetProfile.tone, fingerprint.label].filter(Boolean).join('，'),
+      })
+      setGeneratedAudio(asset)
+      await onChanged()
+    } catch (cause) { setError(errorText(cause, `${name}试音音频生成失败`)) } finally { setBusyAction(null) }
+  }
+
+  const adoptAudio = async () => {
+    if (!audioAudition?.url) return
+    setBusyAction('adopt_audio'); setError(null)
+    try {
+      const file = await extractVoiceWav(audioAudition.url, name)
+      await cloneVoice(file)
+      await onChanged()
+    } catch (cause) { setError(errorText(cause, `${name}音频固定失败`)) } finally { setBusyAction(null) }
   }
 
   const generate = async () => {
@@ -328,55 +362,88 @@ export default function CharacterVoiceControl({
     if (!ok) setError('音色样片提交失败，请查看运行日志')
   }
 
-  const adopt = async () => {
+  const adoptVideo = async () => {
     if (!auditionUrl) return
-    setBusy(true); setError(null)
+    setBusyAction('adopt_video'); setError(null)
     try {
       const file = await extractVoiceWav(auditionUrl, name)
       await cloneVoice(file)
       await onChanged()
-    } catch (cause) { setError(errorText(cause, `${name}样片音色创建失败`)) } finally { setBusy(false) }
+    } catch (cause) { setError(errorText(cause, `${name}样片音色创建失败`)) } finally { setBusyAction(null) }
   }
 
   return (
     <div className="mt-2 rounded-lg border border-border-soft bg-canvas/55 p-2.5">
       <div className="flex flex-wrap items-center gap-2">
-        <span className="text-[11px] font-medium text-ink">人物音色</span>
-        <span className={`tag ${assigned ? 'text-ok' : 'text-warn'}`}>{cloned ? '已克隆 · 可复用' : assigned ? '已绑定参考' : '待配置'}</span>
-        <select className="field-sm min-w-[130px] flex-1 text-[10px]" value={assigned?.id || ''} disabled={busy} onChange={(event) => void bind(event.target.value)}>
-          <option value="">未绑定音色</option>
-          {voiceAssets.filter((asset) => asset.role === 'voice').map((asset) => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
-        </select>
-        <label className="cursor-pointer rounded border border-border px-2 py-1 text-[10px] text-ink-dim hover:text-accent">
-          {busy ? '创建音色中…' : '上传并克隆'}
-          <input type="file" accept="audio/mpeg,audio/wav,audio/mp4,.mp3,.wav,.m4a" className="hidden" disabled={busy} onChange={(event) => { void upload(event.target.files?.[0]); event.currentTarget.value = '' }} />
-        </label>
+        <span className="text-[11px] font-medium text-ink">固定人物音色</span>
+        <span className={`tag ${assigned ? 'text-ok' : 'text-warn'}`}>{cloned ? '已固定 · 后续自动复用' : assigned ? '仅参考音频' : '尚未固定'}</span>
+        {assigned && <span className="truncate text-[9px] text-ink-faint">{assigned.name}</span>}
       </div>
       {assigned?.url && <audio src={assigned.url} controls preload="metadata" className="mt-2 h-7 w-full" />}
-      <div className="mt-2 border-t border-border-soft pt-2">
-        <div className="mb-2 flex flex-wrap items-center gap-2">
-          <span className="text-[10px] text-ink-faint">试音画像</span>
-          <select className="field-sm text-[10px]" value={voiceGender} onChange={(event) => setVoiceGender(event.target.value as VoiceGender)}>
+      <p className="mt-2 truncate text-[9px] text-ink-faint" title={sampleLine}>试音台词：{sampleLine}</p>
+
+      <div className="mt-2 grid gap-2 lg:grid-cols-3">
+        <div className="rounded-md border border-border-soft bg-surface/45 p-2">
+          <div className="flex items-center gap-1.5"><span className="font-mono text-[9px] text-accent">1</span><span className="text-[10px] font-medium text-ink">上传音频</span></div>
+          <p className="mt-1 text-[8px] leading-relaxed text-ink-faint">已有干净单人对白时使用，支持 MP3、WAV、M4A。</p>
+          <label className="mt-2 block cursor-pointer rounded border border-border px-2 py-1.5 text-center text-[9px] text-ink-dim hover:border-accent/50 hover:text-accent">
+            {busyAction === 'upload' ? '正在固定音色…' : '选择音频并固定'}
+            <input type="file" accept="audio/mpeg,audio/wav,audio/mp4,.mp3,.wav,.m4a" className="hidden" disabled={busy} onChange={(event) => { void upload(event.target.files?.[0]); event.currentTarget.value = '' }} />
+          </label>
+        </div>
+
+        <div className="rounded-md border border-border-soft bg-surface/45 p-2">
+          <div className="flex items-center gap-1.5"><span className="font-mono text-[9px] text-accent">2</span><span className="text-[10px] font-medium text-ink">生成音频文件</span></div>
+          <p className="mt-1 text-[8px] leading-relaxed text-ink-faint">系统按人物性别和声音画像自动匹配音色，先试听再固定。</p>
+          <button type="button" className="mt-2 w-full rounded border border-border px-2 py-1.5 text-[9px] text-ink-dim hover:border-accent/50 hover:text-accent disabled:opacity-50" disabled={busy} onClick={() => void generateAudio()}>
+            {busyAction === 'generate_audio' ? '正在生成音频…' : audioAudition ? '重新生成音频' : '生成试音音频'}
+          </button>
+          {audioAudition?.url && (
+            <>
+              <audio src={audioAudition.url} controls preload="metadata" className="mt-2 h-7 w-full" />
+              <button type="button" className="mt-1.5 w-full rounded bg-accent/15 px-2 py-1 text-[9px] font-medium text-accent hover:bg-accent/25 disabled:opacity-50" disabled={busy} onClick={() => void adoptAudio()}>
+                {busyAction === 'adopt_audio' ? '正在固定…' : '采用并固定此音色'}
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className="rounded-md border border-border-soft bg-surface/45 p-2">
+          <div className="flex items-center gap-1.5"><span className="font-mono text-[9px] text-accent">3</span><span className="text-[10px] font-medium text-ink">生成视频后提取</span></div>
+          <p className="mt-1 text-[8px] leading-relaxed text-ink-faint">需要连同人物表演一起判断时使用，满意后提取视频音轨。</p>
+          <button type="button" className="mt-2 w-full rounded border border-border px-2 py-1.5 text-[9px] text-ink-dim hover:border-accent/50 hover:text-accent disabled:opacity-50" disabled={busy || !visualAsset?.id || running || submitting} onClick={() => void generate()}>
+            {submitting ? '视频提交中…' : running ? `${generationStatusLabel(task)} ${task?.progress ?? 0}%` : auditionUrl ? '重新生成试音视频' : '生成试音视频'}
+          </button>
+          {!visualAsset?.id && <p className="mt-1 text-[8px] text-warn">需要先生成角色设定图</p>}
+          {staleAudition && <p className="mt-1 text-[8px] text-warn">旧样片已停用，请重新生成。</p>}
+          {auditionUrl && (
+            <>
+              <video src={auditionUrl} controls preload="metadata" className="mt-2 max-h-44 w-full rounded bg-black object-contain" />
+              <button type="button" className="mt-1.5 w-full rounded bg-accent/15 px-2 py-1 text-[9px] font-medium text-accent hover:bg-accent/25 disabled:opacity-50" disabled={busy} onClick={() => void adoptVideo()}>
+                {busyAction === 'adopt_video' ? '正在提取并固定…' : '提取并固定此音色'}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      <details className="mt-2 rounded border border-border-soft px-2 py-1.5">
+        <summary className="cursor-pointer text-[9px] text-ink-faint">音色画像与已保存音色</summary>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <select className="field-sm text-[9px]" value={voiceGender} onChange={(event) => setVoiceGender(event.target.value as VoiceGender)}>
             <option value="female">女声 · {AGE_LABELS[detectedAgeLabel] || detectedAgeLabel}</option>
             <option value="male">男声 · {AGE_LABELS[detectedAgeLabel] || detectedAgeLabel}</option>
-            <option value="neutral">按设定图识别 · {AGE_LABELS[detectedAgeLabel] || detectedAgeLabel}</option>
+            <option value="neutral">按设定识别 · {AGE_LABELS[detectedAgeLabel] || detectedAgeLabel}</option>
           </select>
-          <span className="text-[9px] text-ok">{assetProfile.gender ? '来自人物设定图' : '从正文自动判断'}，可手动修正</span>
+          <select className="field-sm min-w-[150px] flex-1 text-[9px]" value={assigned?.id || ''} disabled={busy} onChange={(event) => void bind(event.target.value)}>
+            <option value="">未绑定音色</option>
+            {voiceAssets.filter((asset) => asset.role === 'voice').map((asset) => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+          </select>
         </div>
-        {assetProfile.tone && <p className="mb-1.5 truncate text-[9px] text-ink-faint" title={assetProfile.tone}>音色标签：{assetProfile.tone}</p>}
-        <p className="mb-1.5 text-[9px] leading-relaxed text-ink-faint" title={fingerprint.label}>声音指纹 {fingerprint.code}：{fingerprint.label}</p>
-        <p className="truncate text-[10px] text-ink-faint" title={sampleLine}>试音台词：{sampleLine}</p>
-        {staleAudition && <p className="mt-1.5 rounded border border-warn/35 bg-warn/5 px-2 py-1.5 text-[9px] text-warn">旧样片没有锁定人物性别与音色，已停用，请按当前画像重新生成。</p>}
-        {auditionUrl && <video src={auditionUrl} controls preload="metadata" className="mt-2 max-h-52 w-full rounded bg-black object-contain" />}
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <button type="button" className="rounded border border-border px-2 py-1 text-[10px] text-ink-dim hover:text-accent disabled:opacity-50" disabled={!visualAsset?.id || running || submitting} onClick={() => void generate()}>
-            {submitting ? '样片提交中…' : running ? `${generationStatusLabel(task)} ${task?.progress ?? 0}%` : staleAudition ? '按新画像重新生成' : auditionUrl ? '重新生成试音视频' : '生成 8 秒试音视频'}
-          </button>
-          {auditionUrl && <button type="button" className="rounded bg-accent/15 px-2 py-1 text-[10px] font-medium text-accent hover:bg-accent/25 disabled:opacity-50" disabled={busy} onClick={() => void adopt()}>{busy ? '提取并创建永久音色…' : '采用并克隆此音色'}</button>}
-          {!visualAsset?.id && <span className="text-[9px] text-warn">先生成角色设定图</span>}
-        </div>
-        <p className="mt-1.5 text-[9px] leading-relaxed text-ink-faint">试听满意后提取干净 WAV，并创建 IndexTTS 2.5 永久人物音色；每个生成段会先用它合成当前台词，再交给 H3 参考。</p>
-      </div>
+        <p className="mt-1.5 text-[8px] leading-relaxed text-ink-faint">声音指纹 {fingerprint.code}：{fingerprint.label}</p>
+        {assetProfile.tone && <p className="mt-1 truncate text-[8px] text-ink-faint" title={assetProfile.tone}>设定标签：{assetProfile.tone}</p>}
+      </details>
+      <p className="mt-2 text-[8px] leading-relaxed text-ink-faint">三种方式最终都会固定为同一个人物音色；后续分段对白自动复用。</p>
       {error && <p className="mt-2 whitespace-pre-line text-[10px] text-bad">{error}</p>}
     </div>
   )

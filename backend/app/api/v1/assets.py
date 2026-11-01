@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, File, Form, Query, UploadFile
+from fastapi import APIRouter, Body, File, Form, Query, UploadFile
 from fastapi.responses import FileResponse
 
 from app.deps import CurrentUser, SessionDep
@@ -17,6 +17,27 @@ from app.errors import NotFound, ValidationError
 from app.storage import object_store
 
 router = APIRouter(tags=["assets"])
+
+
+@router.post("/projects/{project_id}/voices/auditions", status_code=201)
+async def generate_voice_audition(
+    project_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+    payload: dict[str, Any] = Body(...),
+) -> dict[str, Any]:
+    asset = await voice_service.generate_voice_audition(
+        session,
+        user,
+        project_id,
+        character_name=str(payload.get("character_name") or "").strip(),
+        anchor_code=str(payload.get("anchor_code") or "").strip(),
+        target_id=str(payload.get("target_id") or "").strip(),
+        text=str(payload.get("text") or ""),
+        gender=str(payload.get("gender") or "neutral"),
+        voice_style=str(payload.get("voice_style") or ""),
+    )
+    return asset_service.asset_out(asset)
 
 
 @router.post("/projects/{project_id}/voices/clone", status_code=201)

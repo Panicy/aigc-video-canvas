@@ -189,20 +189,30 @@ class CompShareSpeech:
             audio_url=str(voice.get("audio_url") or "") if isinstance(voice, dict) else "",
         )
 
+    async def list_voices(self, kind: str = "preset") -> list[dict[str, Any]]:
+        if kind not in {"preset", "custom"}:
+            raise ProviderError_("音色类型只能是 preset 或 custom")
+        payload = await self._request("GET", f"/audio/v1/voices?kind={kind}")
+        items = payload.get("items")
+        return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
     async def synthesize(
         self,
         *,
         voice_id: str,
+        voice_source: str = "custom",
         text: str,
         speed: float = 1.0,
         emotion_description: str = "",
         timeout_s: float = 150,
         poll_interval_s: float = 3,
     ) -> SpeechResult:
+        if voice_source not in {"preset", "custom"}:
+            raise ProviderError_("语音生成只支持 preset 或 custom 音色")
         payload: dict[str, Any] = {
             "text": text[:2000],
             "language": "ZH",
-            "voice": {"source": "custom", "voice_id": voice_id},
+            "voice": {"source": voice_source, "voice_id": voice_id},
             "speed": max(0.5, min(2.0, speed)),
             "auto_emotion": True,
             "emotion_strength": 0.8,
