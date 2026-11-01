@@ -435,6 +435,7 @@ async def _auto_produce_script(
                 return
 
             client = await agent_service._client_for(s, model)
+            selected_model = client.model
 
             # 技能驱动的系统提示词：sd-script-engine 的原文 + 平台时长口径
             system_prompt = script_writer_service.build_system_prompt(
@@ -500,6 +501,7 @@ async def _auto_produce_script(
                         "mode": "sequential_single_episode",
                         "skill": "sd-script-engine",
                         "target_duration_s": target_duration_s,
+                        "model": selected_model,
                     },
                 )
                 await agent_service._append(
@@ -514,7 +516,7 @@ async def _auto_produce_script(
                 )
                 await s.commit()
 
-                text, err = await script_writer_service.write_episode(
+                text, quality_warning = await script_writer_service.write_episode(
                     s,
                     model=model,
                     episode_no=ep_no,
@@ -528,12 +530,12 @@ async def _auto_produce_script(
                     existing_text=existing_texts.get(ep_no, ""),
                     operation=operation,
                 )
-                if err or not text:
+                if not text:
                     failed.append(ep_no)
                     activity_log.record(
                         "script",
                         f"单集正文失败 · 第{ep_no}集",
-                        err or "模型返回空正文",
+                        quality_warning or "模型返回空正文",
                         status="fail",
                         meta={
                             "episode_no": ep_no,
@@ -541,11 +543,12 @@ async def _auto_produce_script(
                             "queue_total": len(plan),
                             "mode": "sequential_single_episode",
                             "skill": "sd-script-engine",
+                            "model": selected_model,
                         },
                     )
                     await agent_service._append(
                         s, convo.id, role="assistant",
-                        content=f"第 {ep_no} 集生成失败（{err or '空回复'}），可点「继续写」补这一集。",
+                        content=f"第 {ep_no} 集生成失败（{quality_warning or '空回复'}），可点「继续写」补这一集。",
                     )
                     await s.commit()
                     continue
@@ -575,6 +578,7 @@ async def _auto_produce_script(
                             "queue_total": len(plan),
                             "mode": "sequential_single_episode",
                             "skill": "sd-script-engine",
+                            "model": selected_model,
                         },
                     )
                     await agent_service._append(
@@ -587,12 +591,21 @@ async def _auto_produce_script(
                 ep = res["episode"]
                 scenes = ep["scenes"]
                 beats = ep["beats"]
-                done.append(f"第{ep_no}集《{ep['title']}》{scenes}场{beats}拍")
+                quality = res.get("quality") or {}
+                ready = bool(quality.get("ok"))
+                done.append(
+                    f"第{ep_no}集《{ep['title']}》{scenes}场{beats}拍"
+                    + ("" if ready else "（待完善）")
+                )
                 activity_log.record(
                     "script",
-                    f"单集正文完成 · 第{ep_no}集",
-                    f"《{ep['title']}》· {scenes} 场 / {beats} 个节拍 · 下一集将在本集落库后单独发送",
-                    status="ok",
+                    f"单集正文{'完成' if ready else '已保存待完善'} · 第{ep_no}集",
+                    (
+                        f"《{ep['title']}》· {scenes} 场 / {beats} 个节拍"
+                        + (f" · {quality_warning}" if quality_warning else "")
+                        + " · 下一集将在本集落库后单独发送"
+                    ),
+                    status="ok" if ready else "info",
                     meta={
                         "episode_no": ep_no,
                         "queue_index": index,
@@ -601,6 +614,9 @@ async def _auto_produce_script(
                         "skill": "sd-script-engine",
                         "scenes": scenes,
                         "beats": beats,
+                        "model": selected_model,
+                        "quality": quality,
+                        "quality_warning": quality_warning,
                     },
                 )
                 await agent_service._append(
@@ -608,8 +624,9 @@ async def _auto_produce_script(
                     convo.id,
                     role="assistant",
                     content=(
-                        f"第 {ep_no} 集《{ep['title']}》已落库：{scenes} 场 / {beats} 个节拍。\n\n"
-                        f"{text[:1200]}"
+                        f"第 {ep_no} 集《{ep['title']}》已落库：{scenes} 场 / {beats} 个节拍"
+                        + ("，状态为待完善。\n\n" if not ready else "。\n\n")
+                        + f"{text[:1200]}"
                     ),
                 )
                 await s.commit()
@@ -829,6 +846,10 @@ async def write_script(
         raise HTTPException(status_code=409, detail="七道锁没锁完，不能写剧本")
     if not project.story_summary.strip():
         raise HTTPException(status_code=409, detail="请先生成并确认故事总纲，再写分集正文")
+    # 后台任务启动前就验证模型、供应商启用状态和 Key。此前无效模型要等后台
+    # 静默失败后才在日志里出现，用户会误以为切换没有生效。
+    requested_model = payload.model or None
+    await agent_service._client_for(session, requested_model)
 
     rows = await _episode_rows(session, project_id)
     outlined = len(rows)
@@ -892,7 +913,7 @@ async def write_script(
             overwrite=operation in {"improve", "rewrite"},
             selected_nos=selected_nos,
             operation=operation,
-            model=payload.model or None,
+            model=requested_model,
         )
     )
     return ScriptStatusOut(
@@ -920,6 +941,9 @@ async def regenerate_outline(
     if planned <= 0:
         raise HTTPException(status_code=400, detail="项目没设计划集数")
 
+    requested_model = payload.model if payload and payload.model else None
+    await agent_service._client_for(session, requested_model)
+
     if project_id in _WRITING:
         # 正在跑就别再插一脚，免得同一集写两遍
         rows = await _episode_rows(session, project_id)
@@ -945,7 +969,7 @@ async def regenerate_outline(
             project.target_duration_s or 90,
             project.description or "",
             force=True,
-            model=payload.model or None,
+            model=requested_model,
         )
     )
     rows = await _episode_rows(session, project_id)

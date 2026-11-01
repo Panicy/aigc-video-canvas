@@ -258,16 +258,24 @@ def _tool_summary(name: str, payload: dict[str, Any]) -> str:
 
 
 async def _client_for(session: AsyncSession, model: str | None) -> LLMClient:
-    # 优先按模型名反查供应商；未知模型回落到 settings.llm_provider
+    # 模型名决定供应商。禁止把未知模型静默回落到默认模型：用户明明选了
+    # DeepSeek，后台却偷偷跑 Spark，会让“切换模型”看起来完全不生效。
     from app.domain import catalog
 
-    resolved_model = model if model else settings.llm_model
-    llm_info = catalog.llm_model_map().get(resolved_model)
-    provider = (llm_info or {}).get("provider", settings.llm_provider)
-    # 旧会话可能残留 "deepseek-chat" 且当前默认供应商是 xunfei，需要对齐
-    if llm_info is None and model not in catalog.llm_model_map():
-        provider = settings.llm_provider
-        resolved_model = settings.llm_model
+    resolved_model = (model or settings.llm_model).strip()
+    llm_info = catalog.resolve_llm_model(resolved_model)
+    provider = str(llm_info["provider"])
+    provider_state = next(
+        (item for item in await provider_service.list_providers(session) if item["provider"] == provider),
+        None,
+    )
+    if provider_state is not None and not provider_state.get("enabled", True):
+        raise AppError(
+            f"{provider_state.get('label') or provider} 已停用",
+            code="llm_provider_disabled",
+            http_status=503,
+            hint="到管理后台启用该供应商，或切换其他已配置的大脑模型",
+        )
     key = await provider_service.get_api_key(session, provider)
     if not key:
         raise AppError(
@@ -276,7 +284,14 @@ async def _client_for(session: AsyncSession, model: str | None) -> LLMClient:
             http_status=503,
             hint=f"到「管理后台 → 供应商 → {provider}」填入 Key（OpenAI 兼容协议即可）",
         )
-    base = await provider_service.get_base_url(session, provider) or settings.llm_base_url
+    base = await provider_service.get_base_url(session, provider)
+    if not base:
+        raise AppError(
+            f"{provider} 没有配置 base_url",
+            code="llm_base_url_missing",
+            http_status=503,
+            hint="到管理后台填写该供应商的 OpenAI 兼容接口地址",
+        )
     return LLMClient(
         base_url=base,
         api_key=key,

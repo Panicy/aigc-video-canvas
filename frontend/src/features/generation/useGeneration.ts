@@ -82,6 +82,9 @@ export function useGeneration(projectId: string) {
       .then((m) => {
         if (!mounted.current) return
         setCatalog(m)
+        const providerReady = Object.fromEntries(
+          m.providers.map((p) => [p.provider, p.configured && p.enabled]),
+        )
         // 没配 key 时默认落到 mock —— 否则第一次点出图必然 503，体验很差
         const realReady = m.providers.find((p) => p.provider === 'xibapi')?.configured === true
         const pool = realReady
@@ -91,10 +94,21 @@ export function useGeneration(projectId: string) {
           pool.find((x) => x.model === m.catalog.default_model) ?? pool[0] ?? m.catalog.image[0]
         setModel((cur) => cur || preferred?.model || '')
         setVideoModel((cur) => cur || m.catalog.default_video_model || m.catalog.video?.[0]?.model || '')
-        setLlmModel((cur) => cur || m.catalog.default_llm_model || m.catalog.llm?.[0]?.model || '')
+        const availableLlm = m.catalog.llm.filter((item) => providerReady[item.provider])
+        const savedLlm = window.localStorage.getItem(`aidrama:llm-model:${projectId}`) || ''
+        setLlmModel((cur) => {
+          const requested = cur || savedLlm
+          if (requested && availableLlm.some((item) => item.model === requested)) return requested
+          const preferred = availableLlm.find((item) => item.model === m.catalog.default_llm_model)
+          return preferred?.model || availableLlm[0]?.model || m.catalog.default_llm_model || ''
+        })
       })
       .catch(() => setError('模型目录加载失败'))
-  }, [refresh])
+  }, [projectId, refresh])
+
+  useEffect(() => {
+    if (llmModel) window.localStorage.setItem(`aidrama:llm-model:${projectId}`, llmModel)
+  }, [llmModel, projectId])
 
   const hasActive = useMemo(() => tasks.some(isActive), [tasks])
 
@@ -130,7 +144,10 @@ export function useGeneration(projectId: string) {
   const currentModel = models.find((m) => m.model === model)
   const currentVideoModel = videoModels.find((m) => m.model === videoModel)
   const configured = useMemo(
-    () => Object.fromEntries((catalog?.providers ?? []).map((p) => [p.provider, p.configured])),
+    () =>
+      Object.fromEntries(
+        (catalog?.providers ?? []).map((p) => [p.provider, p.configured && p.enabled]),
+      ),
     [catalog],
   )
 

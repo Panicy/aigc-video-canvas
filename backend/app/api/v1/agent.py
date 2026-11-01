@@ -94,12 +94,14 @@ async def _with_heartbeat(
 async def create_session(
     project_id: str, user: CurrentUser, session: SessionDep, payload: dict[str, Any] = Body(default={})
 ) -> dict[str, Any]:
+    requested_model = str(payload.get("model") or "").strip() or None
+    await agent_service._client_for(session, requested_model)
     row = await agent_service.create_session(
         session,
         user,
         project_id,
         title=str(payload.get("title") or ""),
-        model=str(payload.get("model") or "") or None,
+        model=requested_model,
     )
     return {
         "id": row.id,
@@ -170,8 +172,9 @@ async def switch_model(
     model = str(payload.get("model") or "").strip()
     if not model:
         raise ValidationError("model 不能为空")
-    # 校验模型是否在目录中
+    # 同时校验模型目录、供应商启用状态和 Key，成功后才切换会话。
     catalog.resolve_llm_model(model)
+    await agent_service._client_for(session, model)
     row = await agent_service.get_owned_session(session, user, session_id)
     row.model = model
     await session.commit()

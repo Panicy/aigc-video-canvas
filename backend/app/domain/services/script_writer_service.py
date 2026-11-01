@@ -24,7 +24,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 from pathlib import Path
 from typing import Any
@@ -381,6 +380,7 @@ def count_dialogue_chars(text: str) -> int:
 def _retry_prompt(
     user_prompt: str,
     *,
+    previous_text: str,
     est: int,
     target_duration_s: int,
 ) -> str:
@@ -390,17 +390,33 @@ def _retry_prompt(
     差 263 字，大约再多写 9 句」它才知道往哪改。
     """
     lo, hi = duration_bounds(target_duration_s)
+    target_chars = target_chars_for(target_duration_s)
+    dialogue_chars = count_dialogue_chars(previous_text)
+    revision_head = (
+        user_prompt
+        + "\n\n下面是上一版完整正文。请在这一版上定向修订，输出修订后的完整正文；"
+        "不要重新发散剧情，不要解释修改过程。\n\n"
+        + previous_text
+        + "\n\n"
+    )
     if est > hi:
         return (
-            user_prompt
-            + f"\n\n上一版预估 {est} 秒，超出 {lo}~{hi} 秒验收范围。"
-            "请压缩重复信息和不推进剧情的节拍，保留因果、人物关系与结尾钩子。"
+            revision_head
+            + f"上一版预估 {est} 秒、台词 {dialogue_chars} 字，超出 {lo}~{hi} 秒范围。"
+            f"把台词收敛到约 {target_chars} 字，删除重复解释和不推进剧情的节拍；"
+            "保留因果、人物关系、关键证据和结尾钩子。"
         )
     return (
-        user_prompt
-        + f"\n\n上一版预估 {est} 秒，低于 {lo}~{hi} 秒验收范围。"
-        "请补足有戏剧功能的对话、反应和因果动作；保持口语自然，不要把短句机械拉长。"
+        revision_head
+        + f"上一版预估 {est} 秒、台词 {dialogue_chars} 字，低于 {lo}~{hi} 秒范围。"
+        f"把台词补到约 {target_chars} 字，并补足有戏剧功能的反应和因果动作；"
+        "保持口语自然，不要机械拉长原句。"
     )
+
+
+def _script_max_tokens(target_duration_s: int) -> int:
+    """给不同集长留足正文空间，同时阻止模型无上限发散。"""
+    return max(3200, min(7000, int(target_duration_s * 55)))
 
 
 async def write_episode(
@@ -432,7 +448,12 @@ async def write_episode(
 
     hint_line = f"本集大纲：第{episode_no}集《{hint[0]}》｜{hint[1]}\n" if hint else ""
     lo, hi = duration_bounds(target_duration_s)
-    duration_line = f"这一集目标约 {target_duration_s} 秒，生成后必须落在 {lo}~{hi} 秒验收范围。\n"
+    target_chars = target_chars_for(target_duration_s)
+    duration_line = (
+        f"这一集目标约 {target_duration_s} 秒，生成后必须落在 {lo}~{hi} 秒验收范围。"
+        f"台词总量控制在约 {target_chars} 字，动作与反应写 5~8 个有效节拍；"
+        "不要用长篇解释或重复动作填时长。\n"
+    )
     user_prompt = (
         f"{brief}\n\n"
         + (f"分集大纲：\n{outline}\n\n" if outline else "")
@@ -461,18 +482,21 @@ async def write_episode(
     best_text = ""        # 最接近目标的一版（模型死活不守规矩时兜底用）
     best_score = None     # 预估时长与目标的差，越小越好
     prompt = user_prompt
-    for attempt in range(3):
+    # 两版上限：第一版创作，第二版只做定向时长修订。过去三次整包非流式重写，
+    # 一集最坏会卡 12 分钟；现在改为流式，持续有增量就继续，只有长时间无数据才超时。
+    for attempt in range(2):
+        chunks: list[str] = []
         try:
-            r = await client.complete(
-                [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
+            async for event in client.stream(
+                [{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
                 temperature=0.7,
-                timeout_s=max(240, settings.llm_timeout_s),
-                label=f"生成第{episode_no}集正文 · 第{attempt + 1}次",
-            )
-            text = (r.content or "").strip()
+                max_tokens=_script_max_tokens(target_duration_s),
+                timeout_s=max(120, settings.llm_timeout_s),
+                label=f"生成第{episode_no}集正文 · 第{attempt + 1}版",
+            ):
+                if event.kind == "text":
+                    chunks.append(event.text)
+            text = "".join(chunks).strip()
             last_text = text
             report = evaluate_script(text, target_duration_s)
             est = int(report["est_seconds"])
@@ -488,14 +512,29 @@ async def write_episode(
             )
             prompt = _retry_prompt(
                 user_prompt,
+                previous_text=text,
                 est=est,
                 target_duration_s=target_duration_s,
             )
             continue
         except Exception as exc:  # noqa: BLE001
             last = str(exc)
+            # 流式连接在尾部断开时，已收到的正文仍可能完整。先保留并验收，
+            # 避免仅因最后一个 SSE 包丢失就整集作废。
+            partial = "".join(chunks).strip()
+            if partial:
+                last_text = partial
+                report = evaluate_script(partial, target_duration_s)
+                est = int(report["est_seconds"])
+                score = abs(est - target_duration_s) if est else 10**9
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_text = partial
+                if report["ok"]:
+                    return partial, ""
             log.warning("写剧本：第 %s 集生成失败 %s", episode_no, exc)
-    # 三版都没过门：保留最接近的一版供日志诊断，但明确返回失败，调用方不得落成合格正文。
+    # 两版都没过门：返回最接近的一版。调用方仍会落库，但 persist_episode 会把它
+    # 标成 needs_revision，用户能看到并继续完善，不再让一次超时吞掉整集产物。
     if best_text:
         report = evaluate_script(best_text, target_duration_s)
         reason = "；".join(x["message"] for x in report["issues"])

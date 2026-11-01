@@ -251,6 +251,7 @@ class LLMClient:
         *,
         temperature: float = 0.4,
         max_tokens: int | None = None,
+        timeout_s: float | None = None,
         label: str = "llm",
     ) -> AsyncIterator[StreamEvent]:
         from app.domain.services import activity_log
@@ -258,6 +259,9 @@ class LLMClient:
         start = time.monotonic()
         run_id = new_id()
         input_chars = sum(len(str(message.get("content") or "")) for message in messages)
+        # httpx 的流式 timeout 是“相邻数据块最大静默时间”，不是整次生成总时长。
+        # 长正文只要模型持续吐增量，就不会像非流式请求那样在总时长到点后被砍掉。
+        limit = timeout_s or self.timeout_s
         activity_log.record(
             "llm",
             label,
@@ -273,7 +277,7 @@ class LLMClient:
                 "available_tools": len(tools or []),
                 "temperature": temperature,
                 "max_tokens": max_tokens,
-                "timeout_s": self.timeout_s,
+                "timeout_s": limit,
             },
         )
         acc = ToolCallAccumulator()
@@ -285,7 +289,7 @@ class LLMClient:
             messages, tools, stream=True, temperature=temperature, max_tokens=max_tokens
         )
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_s, trust_env=self.trust_env) as client:
+            async with httpx.AsyncClient(timeout=limit, trust_env=self.trust_env) as client:
                 async with client.stream(
                     "POST", self.chat_url, headers=self._headers(), json=payload
                 ) as resp:
@@ -316,7 +320,7 @@ class LLMClient:
             activity_log.record(
                 "llm",
                 label,
-                f"超时（{self.timeout_s}s）",
+                f"流式静默超时（{limit}s）",
                 status="fail",
                 meta={
                     "model": self.model,
@@ -324,17 +328,17 @@ class LLMClient:
                     "event_kind": "fail",
                     "stream": True,
                     "duration_s": round(time.monotonic() - start, 2),
-                    "timeout_s": self.timeout_s,
+                    "timeout_s": limit,
                     "input_chars": input_chars,
                     "output_chars": output_chars,
                     "error_code": "llm_timeout",
                 },
             )
             raise AppError(
-                f"LLM 超时（{self.timeout_s}s）",
+                f"LLM 流式静默超时（{limit}s）",
                 code="llm_timeout",
                 http_status=504,
-                hint="复杂任务可换更快的模型，或拆成更小的步骤",
+                hint="模型长时间没有返回任何增量；可重试本集或切换其他已配置模型",
             ) from exc
         except httpx.HTTPError as exc:
             activity_log.record(

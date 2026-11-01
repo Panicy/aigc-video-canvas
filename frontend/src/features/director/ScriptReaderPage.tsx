@@ -386,9 +386,9 @@ function SettingsOverview({
             title="写剧本 / 出大纲用的大脑模型"
           >
             {gen.llmModels.map((m) => (
-              <option key={m.model} value={m.model}>
+              <option key={m.model} value={m.model} disabled={!gen.configured[m.provider]}>
                 {m.label}
-                {gen.configured[m.provider] ? '' : '（未配Key）'}
+                {gen.configured[m.provider] ? '' : '（不可用）'}
               </option>
             ))}
           </select>
@@ -1140,7 +1140,7 @@ export default function ScriptReaderPage({
     }
   }
 
-  /** 大纲确认了 → 一次性把全部正文写完（后台并发，前端轮询） */
+  /** 大纲确认了 → 后台逐集独立生成，前端轮询接收结果 */
   const writeAll = async () => {
     if (!project?.story_summary?.trim()) {
       setError('请先生成并确认故事总纲，再补写分集正文。')

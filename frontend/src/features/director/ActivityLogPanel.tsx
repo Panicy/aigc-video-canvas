@@ -105,6 +105,8 @@ const META_LABEL: Record<string, string> = {
   coverage_ready: '节拍覆盖通过',
   agent_report_error: '智能体异常',
   chars: '提示词字符数',
+  quality: '正文验收',
+  quality_warning: '质量提示',
   phase: '处理阶段',
 }
 

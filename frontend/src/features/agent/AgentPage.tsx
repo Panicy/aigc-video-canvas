@@ -164,7 +164,7 @@ function ModelChip({
   /** 常驻前缀标签，用来跟周围的技能 pill 区分 */
   tag: string
   value: string
-  options: { value: string; label: string }[]
+  options: { value: string; label: string; disabled?: boolean }[]
   onChange: (v: string) => void
   title: string
 }) {
@@ -195,7 +195,7 @@ function ModelChip({
         aria-label={title}
       >
         {options.map((o) => (
-          <option key={o.value} value={o.value}>
+          <option key={o.value} value={o.value} disabled={o.disabled}>
             {o.label}
           </option>
         ))}
@@ -478,7 +478,18 @@ export default function AgentPage({
       .get<ModelCatalog>('/models')
       .then((m) => {
         setCatalog(m)
-        setLlmModel((cur) => cur || m.catalog?.default_llm_model || m.catalog?.llm?.[0]?.model || '')
+        const availableLlm = (m.catalog?.llm ?? []).filter((item) => {
+          const provider = m.providers.find((candidate) => candidate.provider === item.provider)
+          return provider?.configured && provider?.enabled
+        })
+        setLlmModel(
+          (cur) =>
+            cur ||
+            availableLlm.find((item) => item.model === m.catalog?.default_llm_model)?.model ||
+            availableLlm[0]?.model ||
+            m.catalog?.default_llm_model ||
+            '',
+        )
         setImageModel((cur) => cur || m.catalog?.default_model || m.catalog?.image?.[0]?.model || '')
         setVideoModel(
           (cur) => cur || m.catalog?.default_video_model || m.catalog?.video?.[0]?.model || '',
@@ -513,12 +524,19 @@ export default function AgentPage({
   }, [current, loadMessages])
 
   useEffect(() => {
+    const sessionModel = sessions.find((item) => item.id === current)?.model
+    if (sessionModel) setLlmModel(sessionModel)
+  }, [current, sessions])
+
+  useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
   }, [messages, live])
 
   const createSession = async () => {
     try {
-      const s = await api.post<AgentSession>(`/projects/${projectId}/agent/sessions`, {})
+      const s = await api.post<AgentSession>(`/projects/${projectId}/agent/sessions`, {
+        model: llmModel || undefined,
+      })
       await loadSessions()
       setCurrent(s.id)
       setMessages([])
@@ -560,7 +578,9 @@ export default function AgentPage({
 
     try {
       if (!sid) {
-        const s = await api.post<AgentSession>(`/projects/${projectId}/agent/sessions`, {})
+        const s = await api.post<AgentSession>(`/projects/${projectId}/agent/sessions`, {
+          model: llmModel || undefined,
+        })
         sid = s.id
         setCurrent(sid)
         await loadSessions()
@@ -883,19 +903,30 @@ export default function AgentPage({
                       tag="大脑"
                       value={llmModel}
                       title="大脑模型：决定 Agent 怎么思考、怎么写提示词"
-                      options={catalog.catalog.llm.map((m) => ({ value: m.model, label: m.label }))}
+                      options={catalog.catalog.llm.map((m) => {
+                        const provider = catalog.providers.find((item) => item.provider === m.provider)
+                        const available = Boolean(provider?.configured && provider?.enabled)
+                        return {
+                          value: m.model,
+                          label: `${m.label}${available ? '' : '（不可用）'}`,
+                          disabled: !available,
+                        }
+                      })}
                       onChange={async (newModel) => {
-                        setLlmModel(newModel)
+                        const previousModel = llmModel
                         if (current) {
                           try {
                             await api.patch(`/agent/sessions/${current}/model`, { model: newModel })
+                            setLlmModel(newModel)
                             setNotice(`已切换大脑模型 → ${newModel}`)
                           } catch (e) {
+                            setLlmModel(previousModel)
                             setNotice(
                               `切换模型失败：${e instanceof ApiError ? e.message : '未知错误'}`,
                             )
                           }
                         } else {
+                          setLlmModel(newModel)
                           setNotice(`新会话将使用大脑模型：${newModel}`)
                         }
                       }}
