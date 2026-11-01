@@ -222,6 +222,32 @@ def test_continuity_frame_is_bound_before_first_shot() -> None:
     assert "character positions, facing directions, eyelines, held props, and scene geometry" in opening
 
 
+def test_continuity_video_is_bound_before_first_shot() -> None:
+    detail = "Cold blue light defines the space. [Shot 1] <Subject 1> turns toward the door."
+    bound = _bind_storyboard_references(
+        detail,
+        [{"label": "<Video 1>", "role": "continuity_video"}],
+    )
+
+    assert "<Video 1>" in bound
+    assert "final state enters the first shot" in bound
+    assert bound.index("<Video 1>") < bound.index("[Shot 1] <Subject 1>")
+
+
+def test_h3_gate_accepts_video_reference_label() -> None:
+    fields = _valid_ref_fields()
+    fields["subject_definitions"] += "\n<Video 1> is the previous segment motion reference."
+    fields["summary"] += " <Video 1> supplies the entrance motion."
+    fields["retention_analysis"] += (
+        "\n<Video 1> (controls [Shot 1]): partially_preserved - ending motion is retained."
+    )
+    fields["detailed_description"] = fields["detailed_description"].replace(
+        "[Shot 1]", "<Video 1> supplies the entrance motion. [Shot 1]", 1
+    )
+
+    assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
+
+
 def test_continuity_contract_uses_previous_exit_as_authoritative_entrance() -> None:
     from types import SimpleNamespace
 

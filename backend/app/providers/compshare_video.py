@@ -54,6 +54,8 @@ class VideoRequest:
     last_frame_mime: str = "image/png"
     ref_images: list[bytes] = field(default_factory=list)
     ref_mimes: list[str] = field(default_factory=list)
+    ref_videos: list[bytes] = field(default_factory=list)
+    ref_video_mimes: list[str] = field(default_factory=list)
     mute_audio: bool = False
     watermark: bool = False
 
@@ -92,7 +94,7 @@ def validate(req: VideoRequest) -> None:
         raise ProviderError_("提示词不能为空", code="validation_error")
 
     has_frames = bool(req.first_frame or req.last_frame)
-    has_refs = bool(req.ref_images)
+    has_refs = bool(req.ref_images or req.ref_videos)
     if has_frames and has_refs:
         raise ProviderError_(
             "首尾帧模式不能与参考素材混用",
@@ -102,6 +104,16 @@ def validate(req: VideoRequest) -> None:
     if len(req.ref_images) > MAX_REF_IMAGES:
         raise ProviderError_(
             f"参考图最多 {MAX_REF_IMAGES} 张，当前 {len(req.ref_images)} 张",
+            code="validation_error",
+        )
+    if len(req.ref_videos) > MAX_REF_VIDEOS:
+        raise ProviderError_(
+            f"参考视频最多 {MAX_REF_VIDEOS} 个，当前 {len(req.ref_videos)} 个",
+            code="validation_error",
+        )
+    if len(req.ref_images) + len(req.ref_videos) > MAX_REFS_TOTAL:
+        raise ProviderError_(
+            f"参考素材合计最多 {MAX_REFS_TOTAL} 个，当前 {len(req.ref_images) + len(req.ref_videos)} 个",
             code="validation_error",
         )
 
@@ -154,6 +166,16 @@ class CompshareVideoProvider:
                     "type": "image_url",
                     "image_url": {"url": _data_url(data, mime)},
                     "role": "reference_image",
+                }
+            )
+        for data, mime in zip(
+            req.ref_videos, req.ref_video_mimes or ["video/mp4"] * len(req.ref_videos)
+        ):
+            content.append(
+                {
+                    "type": "video_url",
+                    "video_url": {"url": _data_url(data, mime)},
+                    "role": "reference_video",
                 }
             )
         return content

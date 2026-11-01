@@ -581,11 +581,18 @@ async def _build_video_request(
     if last:
         req.last_frame, req.last_frame_mime = last, last_mime
 
+    reference_video_ids = {
+        str(value) for value in (params.get("reference_video_asset_ids") or []) if value
+    }
     for rid in task.ref_asset_ids or []:
         data, mime = await _load(rid)
         if data:
-            req.ref_images.append(data)
-            req.ref_mimes.append(mime)
+            if rid in reference_video_ids:
+                req.ref_videos.append(data)
+                req.ref_video_mimes.append(mime or "video/mp4")
+            else:
+                req.ref_images.append(data)
+                req.ref_mimes.append(mime)
 
     return req
 

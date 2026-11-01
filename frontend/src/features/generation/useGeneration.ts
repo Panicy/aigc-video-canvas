@@ -216,6 +216,8 @@ export function useGeneration(projectId: string) {
         lastFrameAssetId?: string | null
         /** 参考图（角色/场景/道具设定图），走图生图 */
         referenceAssetIds?: string[]
+        /** H3 参考视频，用于承接上一生成段的末态、运镜和节奏 */
+        referenceVideoAssetIds?: string[]
         force?: boolean
         modelName?: string
       },
@@ -234,6 +236,7 @@ export function useGeneration(projectId: string) {
           first_frame_asset_id: opts.firstFrameAssetId || undefined,
           last_frame_asset_id: opts.lastFrameAssetId || undefined,
           reference_asset_ids: opts.referenceAssetIds ?? [],
+          reference_video_asset_ids: opts.referenceVideoAssetIds ?? [],
           force: opts.force ?? false,
         })
         await refresh()

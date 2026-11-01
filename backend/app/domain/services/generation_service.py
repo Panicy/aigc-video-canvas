@@ -409,6 +409,29 @@ async def _assert_assets(
         )
 
 
+async def _assert_asset_kind(
+    session: AsyncSession,
+    project_id: str,
+    ids: list[str],
+    *,
+    expected: str,
+    field: str,
+) -> None:
+    if not ids:
+        return
+    rows = list(
+        await session.scalars(
+            select(Asset).where(Asset.id.in_(ids), Asset.project_id == project_id)
+        )
+    )
+    wrong = [asset.id for asset in rows if asset.kind != expected]
+    if wrong:
+        raise ValidationError(
+            f"{field} 只能使用{expected}素材",
+            detail={"field": field, "asset_ids": wrong, "expected_kind": expected},
+        )
+
+
 async def submit_video(
     session: AsyncSession,
     owner: AppUser,
@@ -423,6 +446,7 @@ async def submit_video(
     first_frame_asset_id: str | None = None,
     last_frame_asset_id: str | None = None,
     reference_asset_ids: list[str] | None = None,
+    reference_video_asset_ids: list[str] | None = None,
     mute_audio: bool = False,
     watermark: bool = False,
     provider_name: str | None = None,
@@ -467,7 +491,8 @@ async def submit_video(
         )
 
     ref_ids = [i for i in (reference_asset_ids or []) if i]
-    if (first_frame_asset_id or last_frame_asset_id) and ref_ids:
+    ref_video_ids = [i for i in (reference_video_asset_ids or []) if i]
+    if (first_frame_asset_id or last_frame_asset_id) and (ref_ids or ref_video_ids):
         raise ValidationError(
             "首尾帧模式不能与参考素材混用",
             detail={"field": "reference_asset_ids"},
@@ -494,7 +519,7 @@ async def submit_video(
         h3_mode = h3_prompt_service.mode_from_inputs(
             first_frame=first_frame_asset_id,
             last_frame=last_frame_asset_id,
-            reference_ids=ref_ids,
+            reference_ids=[*ref_ids, *ref_video_ids],
         )
         h3_issues = h3_prompt_service.validate_h3_text(prompt, mode=h3_mode, duration=duration)
         h3_failures = [item for item in h3_issues if item["severity"] == "fail"]
@@ -514,6 +539,29 @@ async def submit_video(
             f"参考图最多 9 张，当前 {len(ref_ids)} 张", detail={"field": "reference_asset_ids"}
         )
     await _assert_assets(session, project_id, ref_ids, field="reference_asset_ids")
+    await _assert_asset_kind(
+        session, project_id, ref_ids, expected="image", field="reference_asset_ids"
+    )
+    if len(ref_video_ids) > 3:
+        raise ValidationError(
+            f"参考视频最多 3 个，当前 {len(ref_video_ids)} 个",
+            detail={"field": "reference_video_asset_ids"},
+        )
+    if len(ref_ids) + len(ref_video_ids) > 12:
+        raise ValidationError(
+            f"参考素材合计最多 12 个，当前 {len(ref_ids) + len(ref_video_ids)} 个",
+            detail={"field": "reference_asset_ids"},
+        )
+    await _assert_assets(
+        session, project_id, ref_video_ids, field="reference_video_asset_ids"
+    )
+    await _assert_asset_kind(
+        session,
+        project_id,
+        ref_video_ids,
+        expected="video",
+        field="reference_video_asset_ids",
+    )
 
     api_key = await provider_service.get_api_key(session, provider)
     if not api_key:
@@ -534,7 +582,12 @@ async def submit_video(
         tier=resolution,
         aspect=ratio,
         prompt=prompt,
-        ref_ids=[first_frame_asset_id or "", last_frame_asset_id or "", *ref_ids],
+        ref_ids=[
+            first_frame_asset_id or "",
+            last_frame_asset_id or "",
+            *ref_ids,
+            *ref_video_ids,
+        ],
     ) + f":{duration}s"
     if force:
         key = f"{key}-f{uuid.uuid4().hex[:6]}"
@@ -560,6 +613,7 @@ async def submit_video(
         "tier": resolution,
         "first_frame_asset_id": first_frame_asset_id,
         "last_frame_asset_id": last_frame_asset_id,
+        "reference_video_asset_ids": ref_video_ids,
         "mute_audio": mute_audio,
         "watermark": watermark,
         "platform_points_per_second": catalog.VIDEO_POINTS_PER_SECOND.get(resolution),
@@ -578,7 +632,7 @@ async def submit_video(
         target_id=segment_id,
         prompt=prompt,
         params_json=params,
-        ref_asset_ids=ref_ids or None,
+        ref_asset_ids=[*ref_ids, *ref_video_ids] or None,
         points_estimated=points,
         created_via=created_via,
         # 30s / 4K 的任务也可能跑很久，给足 30 分钟

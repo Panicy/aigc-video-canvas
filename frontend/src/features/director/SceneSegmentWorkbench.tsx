@@ -39,6 +39,7 @@ type H3PromptResult = {
     used_previous_exit: boolean
     entrance_mismatches_repaired: string[]
     continuity_picture_bound: boolean
+    continuity_video_bound: boolean
   }
 }
 
@@ -105,6 +106,7 @@ export default function SceneSegmentWorkbench({
   const [firstFrameAssetId, setFirstFrameAssetId] = useState('')
   const [lastFrameAssetId, setLastFrameAssetId] = useState('')
   const [continuityReference, setContinuityReference] = useState<ContinuityReference | null>(null)
+  const [referenceVideoAssetId, setReferenceVideoAssetId] = useState('')
   const [continuityLoading, setContinuityLoading] = useState(false)
   const [h3Prompt, setH3Prompt] = useState<H3PromptResult | null>(null)
   const [h3Compiling, setH3Compiling] = useState(false)
@@ -237,9 +239,29 @@ export default function SceneSegmentWorkbench({
     [continuityReference?.assetId, storyboardAssetId, settingAssetIds],
   )
 
+  /** 只列出当前段之前已经生成的视频；默认选择紧邻上一段。 */
+  const previousVideoOptions = useMemo(
+    () =>
+      plan.segments
+        .filter(
+          (item) => item.segment_no === seg.segment_no - 1 && item.render_asset_id,
+        )
+        .map((item) => ({
+          assetId: item.render_asset_id as string,
+          segmentNo: item.segment_no,
+          immediate: item.segment_no === seg.segment_no - 1,
+        })),
+    [plan.segments, seg.segment_no],
+  )
+
+  useEffect(() => {
+    const immediate = previousVideoOptions.find((item) => item.immediate)
+    setReferenceVideoAssetId(immediate?.assetId ?? '')
+  }, [seg.id, previousVideoOptions])
+
   useEffect(() => {
     setH3Prompt(null)
-  }, [seg?.id, feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, gen.llmModel])
+  }, [seg?.id, feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, referenceVideoAssetId, gen.llmModel])
 
   useEffect(() => {
     if (!h3Compiling) {
@@ -335,25 +357,27 @@ export default function SceneSegmentWorkbench({
         firstFrameAssetId: firstFrameAssetId || undefined,
         lastFrameAssetId: lastFrameAssetId || undefined,
         referenceAssetIds: [] as string[],
+        referenceVideoAssetIds: [] as string[],
       }
     }
     return {
       firstFrameAssetId: undefined,
       lastFrameAssetId: undefined,
       referenceAssetIds: referenceAssetIds.slice(0, 9),
+      referenceVideoAssetIds: referenceVideoAssetId ? [referenceVideoAssetId] : [],
     }
-  }, [feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds])
+  }, [feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds, referenceVideoAssetId])
 
   const compileH3 = async (): Promise<H3PromptResult | null> => {
     if (!seg || duration === 0 || h3CompilingRef.current) return null
     if (feedMode === 'refs' && seg.segment_no > 1) {
-      if (continuityLoading) {
+      if (continuityLoading && !referenceVideoAssetId) {
         setError('正在检查上一段尾帧，请稍后再试')
         return null
       }
-      if (!continuityReference) {
+      if (!continuityReference && !referenceVideoAssetId) {
         setError(
-          `第 ${seg.segment_no} 段需要先承接上一段真实尾帧\n请先生成第 ${seg.segment_no - 1} 段视频，再到下方“段缝衔接”抽取尾帧`,
+          `第 ${seg.segment_no} 段需要关联上一段视频或真实尾帧\n请先生成第 ${seg.segment_no - 1} 段视频，再选择关联视频`,
         )
         return null
       }
@@ -366,6 +390,7 @@ export default function SceneSegmentWorkbench({
         first_frame_asset_id: feedArgs.firstFrameAssetId,
         last_frame_asset_id: feedArgs.lastFrameAssetId,
         reference_asset_ids: feedArgs.referenceAssetIds,
+        reference_video_asset_ids: feedArgs.referenceVideoAssetIds,
         model: gen.llmModel,
       })
       setH3Prompt(result)
@@ -393,6 +418,7 @@ export default function SceneSegmentWorkbench({
         firstFrameAssetId: feedArgs.firstFrameAssetId,
         lastFrameAssetId: feedArgs.lastFrameAssetId,
         referenceAssetIds: feedArgs.referenceAssetIds,
+        referenceVideoAssetIds: feedArgs.referenceVideoAssetIds,
         force,
       },
       `vid-${seg.id}`,
@@ -546,6 +572,7 @@ export default function SceneSegmentWorkbench({
                 本段使用 {segmentSettingAssets.length} 张设定图
                 {storyboardAssetId ? ' + 故事板' : ''}
                 {continuityReference ? ' + 上段尾帧' : ''}
+                {referenceVideoAssetId ? ' + 上段视频' : ''}
               </span>
             </div>
             {segmentSettingAssets.length > 0 ? (
@@ -588,9 +615,29 @@ export default function SceneSegmentWorkbench({
                   当前绑定 {referenceAssetIds.length} 张参考图。
                   {storyboardAssetId ? ' 已包含本段故事板。' : storyboardAssetStale ? ' 旧故事板已过期并停用。' : storyboardAssetUnsafe ? ' 故事板未通过视频安全检查，仅作预演。' : ' 故事板图尚未生成。'}
                 </p>
+                {seg.segment_no > 1 && (
+                  <label className="block rounded border border-border-soft bg-surface/45 p-1.5">
+                    <span className="mb-1 block text-[9px] font-medium text-ink-dim">关联上一段视频</span>
+                    <select
+                      className="field-sm w-full min-w-0 text-[9px]"
+                      value={referenceVideoAssetId}
+                      onChange={(event) => setReferenceVideoAssetId(event.target.value)}
+                    >
+                      <option value="">不关联视频（使用真实尾帧）</option>
+                      {previousVideoOptions.map((item) => (
+                        <option key={item.assetId} value={item.assetId}>
+                          段 {item.segmentNo} 成片{item.immediate ? ' · 上一段 / 推荐' : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="mt-1 block text-[8px] leading-relaxed text-ink-faint">
+                      H3 只继承所选视频结尾的动作阶段、运镜侧位、节奏和屏幕方向；人物与场景仍由设定图锁定。
+                    </span>
+                  </label>
+                )}
                 {seg.segment_no <= 1 ? (
                   <p className="text-ok">首段按入口状态、人物和场景设定建立空间。</p>
-                ) : continuityLoading ? (
+                ) : continuityLoading && !referenceVideoAssetId ? (
                   <p className="text-accent">正在检查上一段尾帧…</p>
                 ) : continuityReference ? (
                   <div className="flex items-center gap-2 rounded border border-ok/35 bg-ok/5 p-1.5 text-ok">
@@ -605,9 +652,18 @@ export default function SceneSegmentWorkbench({
                       已自动绑定段{continuityReference.previousSegmentNo}真实尾帧，同时锁人物位置、朝向、视线、持物和场景几何。
                     </span>
                   </div>
+                ) : referenceVideoAssetId ? (
+                  <p className="rounded border border-ok/35 bg-ok/5 px-1.5 py-1 text-ok">
+                    本段使用上一段成片承接末态；未额外绑定尾帧图。
+                  </p>
                 ) : (
                   <p className="rounded border border-warn/35 bg-warn/5 px-1.5 py-1 text-warn">
                     尚无上一段真实尾帧；系统会继承出口状态文字，但精确站位仍可能漂移。请在下方“段缝衔接”抽取尾帧后再生成本段。
+                  </p>
+                )}
+                {referenceVideoAssetId && (
+                  <p className="rounded border border-ok/35 bg-ok/5 px-1.5 py-1 text-ok">
+                    已关联上一段成片作为 &lt;Video 1&gt; 连续性参考；新段从其末态继续，不重复上一段内容。
                   </p>
                 )}
                 {h3Prompt?.continuity?.entrance_mismatches_repaired?.length ? (
@@ -666,7 +722,10 @@ export default function SceneSegmentWorkbench({
                   h3Compiling ||
                   duration === 0 ||
                   (feedMode === 'frames' && !firstFrameAssetId && !lastFrameAssetId) ||
-                  (feedMode === 'refs' && seg.segment_no > 1 && (continuityLoading || !continuityReference))
+                  (feedMode === 'refs' &&
+                    seg.segment_no > 1 &&
+                    ((continuityLoading && !referenceVideoAssetId) ||
+                      (!continuityReference && !referenceVideoAssetId)))
                 }
                 className="btn-primary w-full py-1.5 text-[10px] disabled:opacity-50"
               >

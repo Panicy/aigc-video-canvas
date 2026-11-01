@@ -67,9 +67,9 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 11
+H3_COMPILER_REVISION = 12
 
-_REF_LABEL_RE = re.compile(r"<(?:Subject|Picture)\s+\d+>")
+_REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
 
 _BLACKOUT_RE = re.compile(
@@ -244,6 +244,11 @@ def _default_subject_definition(item: dict[str, str]) -> str:
             f"{label} is the previous segment's verified final frame, defining the opening "
             "character positions, facing directions, eyelines, held props, and scene geometry."
         )
+    if role == "continuity_video":
+        return (
+            f"{label} is the previous segment video, defining its final motion phase, camera side "
+            "and path, timing, screen direction, and the physical state that enters the new segment."
+        )
     if role == "character":
         return f"{label} is {name}, the featured character identity and styling reference."
     if role == "scene":
@@ -276,7 +281,7 @@ def _render_subject_definitions(value: Any, manifest: list[dict[str, str]]) -> s
     lines: list[str] = []
     for item in manifest:
         label = item["label"]
-        if item.get("role") == "continuity":
+        if item.get("role") in {"continuity", "continuity_video"}:
             lines.append(_default_subject_definition(item))
             continue
         definition = definitions.get(label, "").strip()
@@ -307,6 +312,11 @@ def _default_retention_line(item: dict[str, str], shot_count: int) -> str:
             f"{label} (controls the entrance of [Shot 1]): partially_preserved - character "
             "positions, facing directions, eyelines, held props, and scene geometry are retained "
             "until the new action visibly changes them."
+        )
+    if item.get("role") == "continuity_video":
+        return (
+            f"{label} (controls the entrance of [Shot 1]): partially_preserved - the final motion "
+            "phase, camera side and path, timing, screen direction, and physical entrance state are retained."
         )
     role = item.get("role") or "reference"
     retained = {
@@ -355,7 +365,12 @@ def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> 
         for item in manifest
         if item.get("role") == "continuity" and item["label"] not in detail
     ]
-    if not missing_storyboards and not missing_continuity:
+    missing_continuity_videos = [
+        item["label"]
+        for item in manifest
+        if item.get("role") == "continuity_video" and item["label"] not in detail
+    ]
+    if not missing_storyboards and not missing_continuity and not missing_continuity_videos:
         return detail
     bindings: list[str] = []
     if missing_continuity:
@@ -363,6 +378,12 @@ def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> 
             "The opening composition uses "
             + ", ".join(missing_continuity)
             + " to retain character positions, facing directions, eyelines, held props, and scene geometry."
+        )
+    if missing_continuity_videos:
+        bindings.append(
+            "The entrance motion, camera side and path, timing, and screen direction continue from "
+            + ", ".join(missing_continuity_videos)
+            + "; its final state enters the first shot, while the new segment advances into the next action."
         )
     if missing_storyboards:
         bindings.append(
@@ -632,8 +653,18 @@ async def _asset_manifest(
     first_frame_asset_id: str | None,
     last_frame_asset_id: str | None,
     reference_asset_ids: list[str],
+    reference_video_asset_ids: list[str],
 ) -> list[dict[str, str]]:
-    ids = [x for x in [first_frame_asset_id, last_frame_asset_id, *reference_asset_ids] if x]
+    ids = [
+        x
+        for x in [
+            first_frame_asset_id,
+            last_frame_asset_id,
+            *reference_asset_ids,
+            *reference_video_asset_ids,
+        ]
+        if x
+    ]
     if not ids:
         return []
     rows = list(await session.scalars(select(Asset).where(Asset.id.in_(ids), Asset.project_id == project_id)))
@@ -697,6 +728,25 @@ async def _asset_manifest(
                 "video_safe": "false"
                 if is_storyboard and _STORYBOARD_REFERENCE_BLACKOUT_RE.search(raw_source_prompt)
                 else "true",
+            }
+        )
+    for number, asset_id in enumerate(reference_video_asset_ids, 1):
+        asset = by_id.get(asset_id)
+        if asset is None:
+            continue
+        output.append(
+            {
+                "asset_id": asset.id,
+                "target_id": str(asset.target_id or ""),
+                "label": f"<Video {number}>",
+                "name": asset.name or "previous segment video",
+                "role": "continuity_video",
+                "anchor": asset.anchor_code or "",
+                "use": "final motion phase, camera path, timing, screen direction, and entrance continuity",
+                "subject_name": "",
+                "source_description": "",
+                "visual_age": "",
+                "video_safe": "true",
             }
         )
     return output
@@ -798,6 +848,7 @@ async def _compile_h3_prompt(
     first_frame_asset_id: str | None = None,
     last_frame_asset_id: str | None = None,
     reference_asset_ids: list[str] | None = None,
+    reference_video_asset_ids: list[str] | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
     from app.domain.services import activity_log, agent_service, project_service
@@ -818,10 +869,11 @@ async def _compile_h3_prompt(
             hint="H3 生成段需为 4–15 秒整数；超出范围时请重新执行智能体拆镜",
         )
     refs = [value for value in (reference_asset_ids or []) if value]
+    video_refs = [value for value in (reference_video_asset_ids or []) if value]
     mode = mode_from_inputs(
         first_frame=first_frame_asset_id,
         last_frame=last_frame_asset_id,
-        reference_ids=refs,
+        reference_ids=[*refs, *video_refs],
     )
     if mode == "text":
         # 无图 T2VA 同属三字段，但产品主流程要求用户明确选择素材；保留服务能力。
@@ -867,13 +919,15 @@ async def _compile_h3_prompt(
         first_frame_asset_id=first_frame_asset_id,
         last_frame_asset_id=last_frame_asset_id,
         reference_asset_ids=refs,
+        reference_video_asset_ids=video_refs,
     )
     if previous_segment is not None and mode == "refs" and not any(
-        item.get("role") == "continuity" and item.get("target_id") == previous_segment.id
+        item.get("role") in {"continuity", "continuity_video"}
+        and item.get("target_id") == previous_segment.id
         for item in manifest
     ):
         raise ValidationError(
-            f"第 {segment.segment_no} 段缺少上一段真实尾帧连续性参考",
+            f"第 {segment.segment_no} 段缺少上一段真实视频或尾帧连续性参考",
             code="h3_continuity_reference_missing",
             detail={
                 "segment_id": segment.id,
@@ -881,8 +935,8 @@ async def _compile_h3_prompt(
                 "previous_segment_no": previous_segment.segment_no,
             },
             hint=(
-                f"先生成第 {previous_segment.segment_no} 段视频并在“段缝衔接”抽取尾帧；"
-                "系统会把尾帧与人物、场景、道具和故事板一起绑定"
+                f"先生成第 {previous_segment.segment_no} 段视频并选择关联该视频；"
+                "也可在“段缝衔接”抽取尾帧后使用尾帧承接"
             ),
         )
     unsafe_storyboards = [
@@ -962,7 +1016,8 @@ Hard rules:
 - Keep every cut time increasing and within {duration} seconds. Cover every supplied shot and storyboard
   action phase without adding plot. Target {detail_word_min}-{detail_generation_max} words for the visual detail.
 - For Ref2VA, subject_definitions MUST be a JSON array of objects shaped
-  {{"label":"<Subject 1>","definition":"English prose"}}. Return exactly one object for every
+  {{"label":"<Subject 1>","definition":"English prose"}}. Labels may be <Subject N>, <Picture N>,
+  or <Video N>. Return exactly one object for every
   supplied label. Define the actual visible identity, appearance, environment, or storyboard purpose.
 - For Ref2VA, summary starts exactly with "[reference generation]", names every supplied reference
   label, and states how those inputs combine into this target video.
@@ -983,6 +1038,10 @@ Hard rules:
   unfinished action, axis side, lighting, and background anchors until the new action visibly changes them.
 - A reference whose role is continuity is the previous segment's verified final frame. Use it in [Shot 1]
   as the opening blocking and scene-geometry reference while character and scene subjects preserve identity.
+- A reference whose role is continuity_video is the previous segment video. Use only its ending motion
+  phase, camera side and path, timing, screen direction, and final physical state to enter [Shot 1].
+  Continue into the new action rather than replaying the previous clip; identity and environment remain
+  controlled by the supplied character and scene references.
 - Keep fixed doors, windows, stairs, railings, furniture, passages, and light sources in one spatial layout.
   Camera angle changes may change visibility and left-right projection, but must not move or duplicate them.
 - Put physical/environment sounds only in overall_soundscape and music only in non_diegetic_music.
@@ -1084,8 +1143,10 @@ Hard rules:
         if instruction:
             fields["instruction"] = instruction
         issues = validate_fields(fields, mode=mode, duration=duration)
-        has_continuity_picture = any(item.get("role") == "continuity" for item in manifest)
-        if continuity.get("has_previous_segment") and not has_continuity_picture:
+        has_continuity_material = any(
+            item.get("role") in {"continuity", "continuity_video"} for item in manifest
+        )
+        if continuity.get("has_previous_segment") and not has_continuity_material:
             issues.append(
                 {
                     "rule": "H14",
@@ -1141,6 +1202,9 @@ Hard rules:
             "used_previous_exit": bool(continuity.get("previous_exit_frame")),
             "entrance_mismatches_repaired": continuity.get("entrance_mismatches_repaired") or [],
             "continuity_picture_bound": any(item.get("role") == "continuity" for item in manifest),
+            "continuity_video_bound": any(
+                item.get("role") == "continuity_video" for item in manifest
+            ),
         },
         "fingerprint": fingerprint,
         "cached": False,
@@ -1180,6 +1244,7 @@ async def compile_h3_prompt(
     first_frame_asset_id: str | None = None,
     last_frame_asset_id: str | None = None,
     reference_asset_ids: list[str] | None = None,
+    reference_video_asset_ids: list[str] | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
     """同一生成段只允许一个 H3 编译任务；重复请求排队后直接命中缓存。"""
@@ -1192,6 +1257,7 @@ async def compile_h3_prompt(
             first_frame_asset_id=first_frame_asset_id,
             last_frame_asset_id=last_frame_asset_id,
             reference_asset_ids=reference_asset_ids,
+            reference_video_asset_ids=reference_video_asset_ids,
             model=model,
         )
 

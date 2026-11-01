@@ -26,6 +26,7 @@ log = get_logger(__name__)
 # 模板全文喂进去要 80 秒上下，重出图时不该再等一遍
 _CACHE: dict[str, tuple[str, str]] = {}
 _CACHE_MAX = 300
+SUBJECT_PROMPT_REVISION = 2
 
 SKILL_NAME = "sd-asset-engine"
 
@@ -50,6 +51,18 @@ _KIND_LABEL = {"character": "角色", "scene": "场景", "prop": "道具"}
 
 # 与前端 nodePresets.subjectAspect 同一口径：角色/场景 16:9，道具 1:1
 SUBJECT_ASPECT = {"character": "16:9", "scene": "16:9", "prop": "1:1"}
+
+# H3 参考资料的场景空间合同。旧 sd-asset-engine 场景模板是 3×3 机位展示，无法可靠
+# 约束真实反打的左右投影，也没有把平面图设为同一空间的权威拓扑。场景出图在这里
+# 收敛成一张 2×2 设定板，并要求先写唯一布局表、再由布局推导四个视角。
+_SCENE_SPATIAL_CONTRACT = """场景设定板只生成一张横向 16:9 的 2×2 四宫格图片，四格等大、边界清楚。
+先根据已知描述建立一份唯一空间布局表：采用局部坐标，平面图下方是主机位所在的前侧，上方是主机位看向的后侧，左、右是这张固定平面的左、右；逐项固定门窗、楼梯、栏杆、主要家具、固定标志物、通道和实际光源的数量、相对位置、占地、朝向与相邻关系。未知的普通位置只做最小设计补全，不新增门窗或影响剧情的设施。
+左上为主视角平视全景：相机在前侧看向后侧，说明可见位置和遮挡。
+右上为同一空间的真实反向平视全景：相机移到后侧看向前侧；平面左侧物体投影到画面右侧，平面右侧物体投影到画面左侧，前后距离反转。只改变摄影机，不水平翻转主视角，不移动或复制门窗、家具、通道和光源；在反打机位身后的物体允许不可见。
+左下为 45°斜俯视全景：沿用主视角朝向，提高机位交代同一布局；可示意性移除遮挡视线的前侧墙体，但实际墙体、开口和陈设保持不变。
+右下为同一空间的正交俯视平面布局图：使用相同轮廓、开口、物体真实占地和朝向，是前三格的正交投影，不是第四个独立设计，不补画前三格没有依据的陈设。
+四格共享同一空间拓扑、建筑结构、材质、昼夜、天气、灯具状态与实际光源。可见数量服从遮挡，实际数量始终相同；光影随相机合理变化。外景沿用同一地块和道路的相对布局，不围成虚构室内空间。
+无人环境空镜，不添加人物、人影、动物、文字标签、水印、尺寸数字或额外分格。整张板只用于空间与材质参考，不画成视频首帧。"""
 
 
 def subject_id(kind: str, name: str) -> str:
@@ -82,10 +95,7 @@ _FALLBACK = {
         "已知外观：{desc}"
     ),
     "scene": (
-        "场景设定图：{name}。3×3 九宫格，同一场景的 9 个机位，逐格不同机位、不重复视角："
-        "室内/室外全景、入口门框、主体陈设特写、人物常站位置、光源方向、地面与墙面材质、"
-        "招牌与价目、空间纵深、俯视全貌。空镜无人物，空间布局与陈设清楚可辨，景深层次分明。"
-        "已知描述：{desc}"
+        "场景设定图：{name}。" + _SCENE_SPATIAL_CONTRACT + "已知描述：{desc}"
     ),
     "prop": (
         "道具设定图：{name}。四格多角度并置：正面、侧面、背面、关键细节特写，同一件器物、比例一致。"
@@ -131,11 +141,13 @@ def skill_dir() -> Path:
 
 def build_brief(kind: str) -> str:
     """拼模板原文；技能没装 / 文件缺失就返回空串（调用方走兜底）。"""
+    if kind == "scene":
+        return _SCENE_SPATIAL_CONTRACT
     root = skill_dir()
     if not root.exists():
         return ""
     parts: list[str] = []
-    limit = 2000 if kind == "scene" else MAX_SECTION_CHARS
+    limit = MAX_SECTION_CHARS
     for rel, headings in _SOURCES.get(kind, []):
         path = root / rel
         try:
@@ -189,7 +201,7 @@ async def generate(
     if not name:
         return "", "builtin", "名字为空"
 
-    key = f"{kind}|{name}|{desc.strip()}|{ratio}"
+    key = f"r{SUBJECT_PROMPT_REVISION}|{kind}|{name}|{desc.strip()}|{ratio}"
     hit = _CACHE.get(key)
     if hit is not None:
         return hit[0], hit[1], ""
@@ -202,7 +214,7 @@ async def generate(
         f"你在执行技能 `{SKILL_NAME}` 的 Step 4「按模板生成提示词」。\n\n"
         f"# 模板原文\n{brief}\n\n"
         "# 执行要求\n"
-        "1. 严格照模板的**结构、段落顺序与措辞**写，不要增删字段、不要改版式、不要另立风格标准；\n"
+        "1. 严格照模板的结构与版式写，不要另立风格标准；场景必须先确定唯一布局，再由同一布局推导四格；\n"
         "2. 模板里所有 `〔…〕` 占位符都要替换成这个的具体值；缺的信息按模板的取值规则合理推断；\n"
         "3. 模板里的 【xx】 小节标题、「必填」「二选一」「模式A / 模式B」「（模式A专用）」"
         "这类写给填表人看的指引，一律不要出现在结果里；结果必须是一段**连贯的提示词正文**，"
@@ -238,8 +250,9 @@ async def generate(
             return fallback_prompt(kind, name, desc, ratio), "skill-skeleton", "模型输出过短"
         if len(_CACHE) >= _CACHE_MAX:
             _CACHE.clear()
-        _CACHE[key] = (text, f"skill:{SKILL_NAME}")
-        return text, f"skill:{SKILL_NAME}", ""
+        source = f"skill:{SKILL_NAME}+h3-spatial-contract" if kind == "scene" else f"skill:{SKILL_NAME}"
+        _CACHE[key] = (text, source)
+        return text, source, ""
     except Exception as exc:  # noqa: BLE001 - 提示词生成失败不能挡住出图
         log.warning("设定图提示词：生成失败，走内置模板（%s）", exc)
         return fallback_prompt(kind, name, desc, ratio), "skill-skeleton", str(exc) or "生成失败"
