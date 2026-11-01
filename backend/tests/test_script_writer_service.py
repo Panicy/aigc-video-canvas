@@ -63,7 +63,7 @@ async def test_write_episode_streams_and_revises_the_previous_draft() -> None:
 
 
 @pytest.mark.asyncio
-async def test_write_episode_returns_closest_parseable_draft_for_revision() -> None:
+async def test_write_episode_rejects_draft_outside_duration_gate() -> None:
     client = FakeStreamClient([_script(30), _script(650)])
     with patch(
         "app.domain.services.agent_service._client_for",
@@ -79,8 +79,9 @@ async def test_write_episode_returns_closest_parseable_draft_for_revision() -> N
             system_prompt="技能规范",
         )
 
-    assert text == _script(650)
+    assert text == ""
     assert "预估 146 秒" in warning
+    assert "拒绝落库" in warning
     assert len(client.calls) == 3
 
 
@@ -102,7 +103,7 @@ async def test_write_episode_rejects_extremely_overlong_draft() -> None:
         )
 
     assert text == ""
-    assert "严重偏离目标时长" in warning
+    assert "未通过时长门禁" in warning
 
 
 @pytest.mark.asyncio

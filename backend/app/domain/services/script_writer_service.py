@@ -84,9 +84,6 @@ ACTION_BEATS_EST = 6
 # “约 X 秒”的平台验收口径。创作规则仍由技能决定；这里仅判断产物是否满足
 # 项目设置的时长目标。90 秒对应 81~99 秒。
 DURATION_TOLERANCE = 0.10
-# 超出这个比例已经不是“待完善”，而是不可用于生产的错版。此类稿件不落库，
-# 避免 90 秒项目出现 4 分钟正文并继续流入分镜。
-EXTREME_DURATION_RATIO = 1.75
 
 # 同一份技能原文喂给模型要 20 秒上下，40 集各喂一次太慢 —— 切一次缓存住
 _BRIEF_CACHE: tuple[str, str] | None = None
@@ -457,15 +454,6 @@ def _script_generation_extra_body(client: Any) -> dict[str, Any] | None:
     return None
 
 
-def _duration_is_extreme(est_seconds: int, target_duration_s: int) -> bool:
-    if est_seconds <= 0 or target_duration_s <= 0:
-        return True
-    return (
-        est_seconds < target_duration_s / EXTREME_DURATION_RATIO
-        or est_seconds > target_duration_s * EXTREME_DURATION_RATIO
-    )
-
-
 async def write_episode(
     session: Any,
     *,
@@ -589,23 +577,17 @@ async def write_episode(
                 if report["ok"]:
                     return partial, ""
             log.warning("写剧本：第 %s 集生成失败 %s", episode_no, exc)
-    # 两版都没过门：返回最接近的一版。调用方仍会落库，但 persist_episode 会把它
-    # 标成 needs_revision，用户能看到并继续完善，不再让一次超时吞掉整集产物。
+    # 项目时长是生产门禁。三版都没过时保留大纲状态，避免过长正文
+    # 被当成已有产物继续流入资产和分镜。返回实测问题供日志与重试使用。
     if best_text:
         report = evaluate_script(best_text, target_duration_s)
         reason = "；".join(x["message"] for x in report["issues"])
-        if _duration_is_extreme(int(report["est_seconds"]), target_duration_s):
-            return "", "；".join(
-                filter(
-                    None,
-                    [reason, "三版均严重偏离目标时长，已拒绝落库；请重试本集或切换模型"],
-                )
+        return "", "；".join(
+            filter(
+                None,
+                [reason, "三版均未通过时长门禁，已拒绝落库；请重试本集或切换模型"],
             )
-        log.info(
-            "写剧本：第 %s 集多次重试仍未通过，最接近版本 %ss",
-            episode_no, report["est_seconds"],
         )
-        return best_text, reason or last or "正文验收未通过"
     return last_text, last
 
 
