@@ -24,7 +24,7 @@ import {
   type SubjectKind,
 } from './subjectImages'
 import SceneVideoBlock from '@/features/director/SceneVideoBlock'
-import CharacterVoiceControl from '@/features/director/CharacterVoiceControl'
+import CharacterVoiceControl, { type VoiceGender } from '@/features/director/CharacterVoiceControl'
 import { ActivityLogPanel } from '@/features/director/ActivityLogPanel'
 import AgentPage from '@/features/agent/AgentPage'
 import { generationStatusLabel, isActive } from '@/features/generation/useGeneration'
@@ -221,6 +221,16 @@ function normalizeCastName(raw: string): string {
   return n
 }
 
+function ageLabelFromCast(cast: CastMember): string {
+  const age = Number((`${cast.desc || ''} ${cast.role || ''}`.match(/(\d{1,2})\s*岁/) || [])[1])
+  if (age > 0 && age < 18) return 'teenage'
+  if (age >= 18 && age <= 35) return 'young adult'
+  if (age > 35 && age <= 58) return 'middle-aged'
+  if (age > 58) return 'elderly'
+  if (/少年|少女|学生/.test(`${cast.desc || ''} ${cast.role || ''}`)) return 'teenage'
+  return 'adult'
+}
+
 /** 全剧设定总览：人物 / 场景 / 道具放到一起预览，每个条目都能直接出设定图 */
 function SettingsOverview({
   projectId,
@@ -240,6 +250,7 @@ function SettingsOverview({
   voiceAssets,
   characterAnchors,
   voiceSamples,
+  voiceProfiles,
   onVoiceAssetsChanged,
   sceneContracts,
 }: {
@@ -266,6 +277,7 @@ function SettingsOverview({
   voiceAssets: Asset[]
   characterAnchors: Record<string, string>
   voiceSamples: Record<string, string>
+  voiceProfiles: Record<string, { gender: VoiceGender; ageLabel: string }>
   onVoiceAssetsChanged: () => Promise<void>
   sceneContracts: Record<string, SceneSpatialContract>
 }) {
@@ -497,6 +509,8 @@ function SettingsOverview({
                   visualAsset={assets[subjectId('character', c.name)]}
                   voiceAssets={voiceAssets}
                   sampleLine={voiceSamples[c.name] || '我知道了。我们现在开始。'}
+                  inferredGender={voiceProfiles[c.name]?.gender ?? 'neutral'}
+                  ageLabel={voiceProfiles[c.name]?.ageLabel ?? 'adult'}
                   gen={gen}
                   onChanged={onVoiceAssetsChanged}
                 />
@@ -1044,6 +1058,36 @@ export default function ScriptReaderPage({
     }
     return samples
   }, [details])
+
+  const voiceProfiles = useMemo(() => {
+    const profiles: Record<string, { gender: VoiceGender; ageLabel: string }> = {}
+    const scriptLines: string[] = []
+    for (const episode of Object.values(details)) {
+      for (const scene of episode.scenes ?? []) {
+        for (const beat of scene.beats ?? []) {
+          scriptLines.push([beat.action, beat.stage_note, beat.dialogue].filter(Boolean).join(' '))
+        }
+      }
+    }
+    for (const cast of overview.cast) {
+      const own = `${cast.role || ''} ${cast.desc || ''}`
+      let femaleScore = /女性|女人|女孩|少女|妻子|母亲|姐姐|妹妹|女儿|新娘|她/.test(own) ? 4 : 0
+      let maleScore = /男性|男人|男孩|少年|丈夫|父亲|哥哥|弟弟|儿子|新郎|他/.test(own) ? 4 : 0
+      const escaped = cast.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const femaleNear = new RegExp(`(?:${escaped}.{0,32}(?:她|女士|女孩|女人)|(?:她|女士|女孩|女人).{0,32}${escaped})`)
+      const maleNear = new RegExp(`(?:${escaped}.{0,32}(?:他|先生|男孩|男人)|(?:他|先生|男孩|男人).{0,32}${escaped})`)
+      for (const line of scriptLines) {
+        if (!line.includes(cast.name)) continue
+        if (femaleNear.test(line)) femaleScore += 1
+        if (maleNear.test(line)) maleScore += 1
+      }
+      profiles[cast.name] = {
+        gender: femaleScore > maleScore ? 'female' : maleScore > femaleScore ? 'male' : 'neutral',
+        ageLabel: ageLabelFromCast(cast),
+      }
+    }
+    return profiles
+  }, [details, overview.cast])
 
   /** 稳定 id → 设定项类型/名字/锚点（生成完成后回写锚点码要用） */
   const subjectMeta = useMemo(() => {
@@ -1832,6 +1876,7 @@ export default function ScriptReaderPage({
               voiceAssets={voiceAssets}
               characterAnchors={anchors?.by_character ?? {}}
               voiceSamples={voiceSamples}
+              voiceProfiles={voiceProfiles}
               onVoiceAssetsChanged={reloadVoiceAssets}
               sceneContracts={sceneContracts}
             />

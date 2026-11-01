@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { api, ApiError } from '@/api/client'
 import type { Asset } from '@/api/types'
@@ -11,19 +11,66 @@ function errorText(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback
 }
 
-function auditionPrompt(name: string, dialogue: string, duration: number): string {
+export type VoiceGender = 'female' | 'male' | 'neutral'
+
+const AGE_LABELS: Record<string, string> = {
+  teenage: '少年',
+  'young adult': '青年',
+  adult: '成年',
+  'middle-aged': '中年',
+  elderly: '老年',
+}
+
+function voiceIdentity(gender: VoiceGender, ageLabel: string): {
+  subject: string
+  delivery: string
+  exclusion: string
+} {
+  if (gender === 'female') {
+    return {
+      subject: `${ageLabel} Chinese woman`,
+      delivery: `natural ${ageLabel} Chinese female voice with a clearly feminine vocal identity, conversational chest-to-head resonance, human breath and no announcer cadence`,
+      exclusion: 'The audible speaker must be female. Do not use a male voice, masculine timbre, baritone, male narrator or gender-ambiguous synthetic voice.',
+    }
+  }
+  if (gender === 'male') {
+    return {
+      subject: `${ageLabel} Chinese man`,
+      delivery: `natural ${ageLabel} Chinese male voice with a clearly masculine vocal identity, conversational resonance, human breath and no announcer cadence`,
+      exclusion: 'The audible speaker must be male. Do not use a female voice, feminine timbre, female narrator or gender-ambiguous synthetic voice.',
+    }
+  }
+  return {
+    subject: `${ageLabel} Chinese person`,
+    delivery: `natural ${ageLabel} Chinese voice whose gender, age and vocal weight match the visible identity in <Picture 1>, with human breath and no announcer cadence`,
+    exclusion: 'Do not fall back to a generic male narrator. The voice must match the visible person in <Picture 1>.',
+  }
+}
+
+function auditionPrompt(
+  name: string,
+  dialogue: string,
+  duration: number,
+  gender: VoiceGender,
+  ageLabel: string,
+  voiceStyle: string,
+): string {
   const safeName = name.replace(/[<>\r\n]/g, '').trim() || 'the character'
   const safeDialogue = dialogue.replace(/<\/?d>/gi, '').replace(/[\r\n]+/g, ' ').trim()
+  const voice = voiceIdentity(gender, ageLabel)
+  const styleDirection = voiceStyle
+    ? ` Follow this character-specific voice direction: ${voiceStyle}.`
+    : ''
   return `subject_definitions:
-<Subject 1> is ${safeName} in <Picture 1>. Preserve the same facial identity, age, hairstyle, body proportions and outfit. The picture is the only visual identity source.
+<Subject 1> is ${safeName}, the ${voice.subject} in <Picture 1>. Preserve the same facial identity, visible gender, age, hairstyle, body proportions and outfit. The picture is the only visual identity source. The speaking voice must match this identity.
 summary:
-[reference generation] Create a ${duration}-second clean voice-and-performance audition of <Subject 1>, using <Picture 1> for identity. This clip will be reviewed for acting and its speech audio may later be used as a voice reference.
+[reference generation] Create a ${duration}-second clean voice-and-performance audition of <Subject 1>, using <Picture 1> for visual, gender and age identity. This clip will be reviewed for acting and its speech audio may later be used as a voice reference. ${voice.exclusion}
 retention_analysis:
-<Subject 1> from <Picture 1> is fully_preserved. Add only restrained facial performance, natural breathing and lip movement. Do not add other people, captions, scene text or identity changes.
+<Subject 1> from <Picture 1> is fully_preserved. The visible gender and age are also preserved in the generated voice. Add only restrained facial performance, natural breathing and lip movement. Do not add other people, captions, scene text or identity changes.
 detailed_description:
-[Shot 1] A stable medium close-up of <Subject 1> against a quiet neutral interior. The character takes a small breath, focuses just off camera, then delivers exactly one line with natural human timing. Keep micro-pauses, breath texture and precise lip sync; avoid announcer cadence, synthetic TTS rhythm, exaggerated mouth movement or theatrical posing. <Subject 1> (S1) says <d>[Chinese] ${safeDialogue}</d>. After the final word, hold a natural silent reaction until the end.
+[Shot 1] A stable medium close-up of <Subject 1> against a quiet neutral interior. The character takes a small breath, focuses just off camera, then delivers exactly one line in a ${voice.delivery}.${styleDirection} ${voice.exclusion} Keep micro-pauses, breath texture and precise lip sync; avoid synthetic TTS rhythm, exaggerated mouth movement or theatrical posing. <Subject 1> (S1) says <d>[Chinese] ${safeDialogue}</d>. After the final word, hold a natural silent reaction until the end.
 overall_soundscape:
-Dry close-miked dialogue from (S1), clean room tone only, no other voices, no echo, no sound effects and no background noise. Prioritize a stable voiceprint, natural breath, articulation and emotional variation.
+Dry close-miked dialogue from (S1) in the specified ${voice.delivery}.${styleDirection} ${voice.exclusion} Clean room tone only, no other voices, no echo, no sound effects and no background noise. Prioritize a stable voiceprint, natural breath, articulation and emotional variation.
 non_diegetic_music:
 none`
 }
@@ -66,6 +113,8 @@ export default function CharacterVoiceControl({
   visualAsset,
   voiceAssets,
   sampleLine,
+  inferredGender,
+  ageLabel,
   gen,
   onChanged,
 }: {
@@ -75,11 +124,44 @@ export default function CharacterVoiceControl({
   visualAsset?: Asset
   voiceAssets: Asset[]
   sampleLine: string
+  inferredGender: VoiceGender
+  ageLabel: string
   gen: ReturnType<typeof useGeneration>
   onChanged: () => Promise<void>
 }) {
+  const assetProfile = useMemo(() => {
+    const prompt = String(visualAsset?.meta?.prompt || '')
+    let gender: VoiceGender | null = null
+    if (/女性|女人|女孩|少女|\bwoman\b|\bfemale\b/i.test(prompt)) gender = 'female'
+    else if (/男性|男人|男孩|少年|\bman\b|\bmale\b/i.test(prompt)) gender = 'male'
+
+    const ageRange = prompt.match(/(\d{1,2})\s*[~～—-]\s*(\d{1,2})\s*岁/)
+    const exactAge = prompt.match(/(?:约|年龄[:：]?)?\s*(\d{1,2})\s*岁/)
+    const age = ageRange
+      ? (Number(ageRange[1]) + Number(ageRange[2])) / 2
+      : Number(exactAge?.[1] || 0)
+    const detectedAge = age > 0 && age < 18
+      ? 'teenage'
+      : age >= 18 && age <= 35
+        ? 'young adult'
+        : age > 35 && age <= 58
+          ? 'middle-aged'
+          : age > 58
+            ? 'elderly'
+            : null
+
+    const toneSource = prompt.split('禁止漏标：').pop() || ''
+    const tone = toneSource === prompt
+      ? ''
+      : toneSource.split(/皮肤质感|\n/)[0].trim().replace(/[。；;]+$/, '').slice(0, 160)
+    return { gender, ageLabel: detectedAge, tone }
+  }, [visualAsset?.meta])
+  const detectedGender = assetProfile.gender ?? inferredGender
+  const detectedAgeLabel = assetProfile.ageLabel ?? ageLabel
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [voiceGender, setVoiceGender] = useState<VoiceGender>(detectedGender)
+  useEffect(() => setVoiceGender(detectedGender), [detectedGender, name])
   const sid = subjectId('character', name)
   const assigned = useMemo(
     () => voiceAssets.find((asset) => asset.role === 'voice' && (asset.target_id === sid || asset.anchor_code === anchor)),
@@ -88,7 +170,9 @@ export default function CharacterVoiceControl({
   const task = gen.tasks.find((item) => item.kind === 'video' && item.target_kind === 'voice_audition' && item.target_id === sid)
   const running = isActive(task)
   const submitting = !!gen.busy[`voice-audition-${sid}`]
-  const auditionUrl = task?.status === 'succeeded' ? task.asset_url : null
+  const currentVoicePrompt = task?.prompt.includes('visible gender and age are also preserved in the generated voice') === true
+  const staleAudition = task?.status === 'succeeded' && !currentVoicePrompt
+  const auditionUrl = task?.status === 'succeeded' && currentVoicePrompt ? task.asset_url : null
 
   const clearBindings = async (keep = '') => {
     for (const asset of voiceAssets.filter((item) => item.id !== keep && item.role === 'voice' && (item.target_id === sid || item.anchor_code === anchor))) {
@@ -124,7 +208,7 @@ export default function CharacterVoiceControl({
     const duration = durations.includes(8) ? 8 : durations.find((value) => value >= 6 && value <= 10) ?? durations[0] ?? 8
     const resolutions = gen.currentVideoModel?.resolutions ?? []
     const ok = await gen.submitVideo({
-      prompt: auditionPrompt(name, sampleLine, duration), targetKind: 'voice_audition', targetId: sid,
+      prompt: auditionPrompt(name, sampleLine, duration, voiceGender, detectedAgeLabel, assetProfile.tone), targetKind: 'voice_audition', targetId: sid,
       resolution: resolutions.includes('480P') ? '480P' : resolutions[0] || '480P', duration, ratio: '9:16',
       referenceAssetIds: [visualAsset.id], force: Boolean(task),
     }, `voice-audition-${sid}`)
@@ -161,11 +245,22 @@ export default function CharacterVoiceControl({
       </div>
       {assigned?.url && <audio src={assigned.url} controls preload="metadata" className="mt-2 h-7 w-full" />}
       <div className="mt-2 border-t border-border-soft pt-2">
+        <div className="mb-2 flex flex-wrap items-center gap-2">
+          <span className="text-[10px] text-ink-faint">试音画像</span>
+          <select className="field-sm text-[10px]" value={voiceGender} onChange={(event) => setVoiceGender(event.target.value as VoiceGender)}>
+            <option value="female">女声 · {AGE_LABELS[detectedAgeLabel] || detectedAgeLabel}</option>
+            <option value="male">男声 · {AGE_LABELS[detectedAgeLabel] || detectedAgeLabel}</option>
+            <option value="neutral">按设定图识别 · {AGE_LABELS[detectedAgeLabel] || detectedAgeLabel}</option>
+          </select>
+          <span className="text-[9px] text-ok">{assetProfile.gender ? '来自人物设定图' : '从正文自动判断'}，可手动修正</span>
+        </div>
+        {assetProfile.tone && <p className="mb-1.5 truncate text-[9px] text-ink-faint" title={assetProfile.tone}>音色标签：{assetProfile.tone}</p>}
         <p className="truncate text-[10px] text-ink-faint" title={sampleLine}>试音台词：{sampleLine}</p>
+        {staleAudition && <p className="mt-1.5 rounded border border-warn/35 bg-warn/5 px-2 py-1.5 text-[9px] text-warn">旧样片没有锁定人物性别与音色，已停用，请按当前画像重新生成。</p>}
         {auditionUrl && <video src={auditionUrl} controls preload="metadata" className="mt-2 max-h-52 w-full rounded bg-black object-contain" />}
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <button type="button" className="rounded border border-border px-2 py-1 text-[10px] text-ink-dim hover:text-accent disabled:opacity-50" disabled={!visualAsset?.id || running || submitting} onClick={() => void generate()}>
-            {submitting ? '样片提交中…' : running ? `${generationStatusLabel(task)} ${task?.progress ?? 0}%` : auditionUrl ? '重新生成试音视频' : '生成 8 秒试音视频'}
+            {submitting ? '样片提交中…' : running ? `${generationStatusLabel(task)} ${task?.progress ?? 0}%` : staleAudition ? '按新画像重新生成' : auditionUrl ? '重新生成试音视频' : '生成 8 秒试音视频'}
           </button>
           {auditionUrl && <button type="button" className="rounded bg-accent/15 px-2 py-1 text-[10px] font-medium text-accent hover:bg-accent/25 disabled:opacity-50" disabled={busy} onClick={() => void adopt()}>{busy ? '提取音轨中…' : '采用此音色'}</button>}
           {!visualAsset?.id && <span className="text-[9px] text-warn">先生成角色设定图</span>}
