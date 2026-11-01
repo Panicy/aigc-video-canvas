@@ -46,6 +46,8 @@ class ProjectCreateIn(BaseModel):
     lock_style_lock: str = Field(default="", max_length=16)
     # 大脑模型：建项目时选好，之后出大纲/写正文都用它
     model: str = Field(default="", max_length=64)
+    # 新建内容起点：generate 保留旧客户端行为；blank/upload 均不自动生成大纲
+    initial_content: Literal["generate", "blank", "upload"] = "generate"
 
 
 class ProjectListOut(BaseModel):

@@ -346,6 +346,26 @@ async def parse_script_file(
     }
 
 
+@router.post("/script-file-parse")
+async def parse_script_file_before_project(
+    user: CurrentUser,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Validate and preview a screenplay before its project is created."""
+    del user  # 只需认证；解析过程不读取或写入用户项目
+    raw = await file.read(MAX_SCRIPT_FILE_BYTES + 1)
+    text = extract_script_text(file.filename or "", raw)
+    parsed = script_parser.full_to_dict(script_parser.parse_script_full(text))
+    return {
+        **parsed,
+        "source_file": {
+            "name": file.filename or "未命名剧本",
+            "chars": len(text),
+            "bytes": len(raw),
+        },
+    }
+
+
 @router.post("/projects/{project_id}/episodes/from-parse", status_code=201)
 async def create_episode_from_parse(
     project_id: str, user: CurrentUser, session: SessionDep, payload: dict[str, Any] = Body(...)

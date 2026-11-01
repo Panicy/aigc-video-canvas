@@ -803,7 +803,7 @@ async def create_project(
 
     # 建完项目先只出大纲（全部集数的一句话钩子），正文等用户确认了再写 ——
     # 「先对方向，再花时间」；40 集正文一次写要半小时以上，方向错了就白烧
-    if payload.episode_count > 0:
+    if payload.episode_count > 0 and payload.initial_content == "generate":
         _spawn(
             _generate_outline(
                 user.id,

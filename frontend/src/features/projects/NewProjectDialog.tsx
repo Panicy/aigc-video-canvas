@@ -10,7 +10,8 @@
 import { useEffect, useMemo, useState } from 'react'
 
 import { ApiError, api } from '@/api/client'
-import type { Project, WorkflowTemplate } from '@/api/types'
+import type { FullParseResult, Project, WorkflowTemplate } from '@/api/types'
+import { createEpisodesRange, type ParseDraft } from '@/features/director/parseDraft'
 
 const RATIOS: { value: string; label: string; box: string }[] = [
   { value: '9:16', label: '9:16 竖屏', box: 'h-7 w-[15px]' },
@@ -23,14 +24,6 @@ const TARGETS = [15, 60, 90, 180]
 /** 计划集数快捷档：单集 → 短剧标配 → 长篇；框不住的直接手输 */
 const EPISODES = [1, 3, 6, 12, 24, 40, 60, 100]
 
-const TEMPLATE_ICON: Record<string, string> = {
-  storyboard: 'M4 4h16v10H4zM8 18h8M12 14v4M7 7h4',
-  image2video: 'M3.5 6h10.5v12H3.5zM14 10l6-3v10l-6-3',
-  character: 'M12 4a3.6 3.6 0 1 1 0 7.2 3.6 3.6 0 0 1 0-7.2ZM5 20a7 7 0 0 1 14 0',
-  blank: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
-  agent: 'M4 5h16v10H9l-5 4zM8.5 10h.01M12 10h.01M15.5 10h.01',
-}
-
 const FALLBACK_TEMPLATES: WorkflowTemplate[] = [
   { key: 'storyboard', label: '竖屏短剧三段链', hint: '剧本 → 分镜图 → H3 视频', desc: '', node_count: 3 },
   { key: 'image2video', label: '图生视频', hint: '一张首帧 → 一段视频', desc: '', node_count: 2 },
@@ -38,23 +31,6 @@ const FALLBACK_TEMPLATES: WorkflowTemplate[] = [
   { key: 'blank', label: '空白画布', hint: '什么也不铺，从零开始', desc: '', node_count: 0 },
   { key: 'agent', label: '让智能体搭', hint: '说一句需求，它把节点铺好', desc: '', node_count: 0 },
 ]
-
-function Glyph({ d, className = 'h-4 w-4' }: { d: string; className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.5"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden
-    >
-      <path d={d} />
-    </svg>
-  )
-}
 
 /** 从一句话想法里抠出项目名：取第一句，去掉标点与序号，最多 16 字 */
 function deriveName(idea: string): string {
@@ -71,6 +47,11 @@ function deriveEpisodes(idea: string): number | null {
 }
 
 const STEPS = ['选起点', '基本盘', '七道锁', '确认']
+
+type ContentStart = 'blank' | 'upload'
+type UploadedParse = FullParseResult & {
+  source_file: { name: string; chars: number; bytes: number }
+}
 
 type Opt = { value: string; label: string; note?: string }
 
@@ -155,15 +136,20 @@ const LOCK_GROUPS: {
 export default function NewProjectDialog({
   onClose,
   onCreated,
-  initialTemplate = 'storyboard',
+  initialTemplate = 'blank',
   initialIdea = '',
 }: {
   onClose: () => void
-  onCreated: (p: Project, meta: { idea: string }) => void
+  onCreated: (p: Project, meta: { idea: string; importedEpisodes: number }) => void
   initialTemplate?: string
   initialIdea?: string
 }) {
   const [step, setStep] = useState(0)
+  const [contentStart, setContentStart] = useState<ContentStart>('blank')
+  const [scriptFile, setScriptFile] = useState<File | null>(null)
+  const [scriptParse, setScriptParse] = useState<UploadedParse | null>(null)
+  const [fileParsing, setFileParsing] = useState(false)
+  const [createdProject, setCreatedProject] = useState<Project | null>(null)
   const [templates, setTemplates] = useState<WorkflowTemplate[]>(FALLBACK_TEMPLATES)
   const [template, setTemplate] = useState(initialTemplate)
   const [idea, setIdea] = useState(initialIdea)
@@ -216,8 +202,33 @@ export default function NewProjectDialog({
     if (n !== null) setEpisodeCount(n)
   }
 
+  const selectScriptFile = async (file?: File) => {
+    if (!file) return
+    setFileParsing(true)
+    setError(null)
+    setScriptFile(file)
+    setScriptParse(null)
+    try {
+      const form = new FormData()
+      form.append('file', file)
+      const parsed = await api.upload<UploadedParse>('/script-file-parse', form)
+      setScriptParse(parsed)
+      setEpisodeCount(parsed.episodes.length)
+      setEpisodeTouched(true)
+      if (!name.trim()) {
+        const filename = file.name.replace(/\.(txt|md|markdown|fountain|docx)$/i, '').trim()
+        setName((parsed.title || filename || '未命名项目').slice(0, 128))
+      }
+      if (!idea.trim() && parsed.logline) setIdea(parsed.logline)
+    } catch (err) {
+      setError(err instanceof ApiError ? `${err.message}${err.hint ? ` · ${err.hint}` : ''}` : '剧本文件解析失败')
+    } finally {
+      setFileParsing(false)
+    }
+  }
+
   const canNext = useMemo(() => {
-    if (step === 0) return Boolean(template)
+    if (step === 0) return Boolean(template) && (contentStart === 'blank' || Boolean(scriptParse))
     if (step === 1) return name.trim().length > 0
     if (step === 2) {
       const baseReady = Boolean(
@@ -231,7 +242,7 @@ export default function NewProjectDialog({
       return baseReady && (!multi || Boolean(locks.lock_splice_mode))
     }
     return true
-  }, [step, template, name, locks, ratio, multi])
+  }, [step, template, name, locks, ratio, multi, contentStart, scriptParse])
 
   const goNext = () => {
     if (step === 0) {
@@ -258,19 +269,48 @@ export default function NewProjectDialog({
     setBusy(true)
     setError(null)
     try {
-      const created = await api.post<Project>('/projects', {
-        name: name.trim(),
-        description: idea.trim(),
-        target_duration_s: target,
-        episode_count: episodeCount,
-        template,
-        aspect_ratio: ratio,
-        segment_duration: segment,
-        ...locks,
-      })
-      onCreated(created, { idea: idea.trim() })
+      let created = createdProject
+      if (!created) {
+        created = await api.post<Project>('/projects', {
+          name: name.trim(),
+          description: idea.trim(),
+          target_duration_s: target,
+          episode_count: episodeCount,
+          template,
+          aspect_ratio: ratio,
+          segment_duration: segment,
+          initial_content: contentStart,
+          ...locks,
+        })
+        setCreatedProject(created)
+      }
+
+      let importedEpisodes = 0
+      if (contentStart === 'upload') {
+        if (!scriptParse || !scriptFile) throw new Error('请先选择并解析剧本文件')
+        const propPicked = Object.fromEntries(
+          scriptParse.props.map((prop) => [prop.name, prop.confidence === 'high']),
+        )
+        const draft: ParseDraft = {
+          title: scriptParse.title,
+          logline: scriptParse.logline || '',
+          targetS: target,
+          propPicked,
+          createdNos: [],
+          base: 0,
+          episodes: scriptParse.episodes,
+          cast: scriptParse.cast,
+          savedAt: Date.now(),
+        }
+        const result = await createEpisodesRange(created.id, draft, 1, scriptParse.episodes.length)
+        if (result.failed.length) {
+          throw new Error(`项目已创建，但有分集导入失败：${result.failed.slice(0, 3).join('；')}`)
+        }
+        importedEpisodes = result.okNos.length
+      }
+      onCreated(created, { idea: idea.trim(), importedEpisodes })
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '创建失败')
+      setError(err instanceof ApiError ? err.message : err instanceof Error ? err.message : '创建失败')
       setBusy(false)
     }
   }
@@ -333,46 +373,68 @@ export default function NewProjectDialog({
             <div className="anim-fade">
               <h2 className="text-[15px] font-medium">从哪个起点开始？</h2>
               <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
-                起点决定画布上先铺哪些节点。选错了也不要紧，节点随时能加能删。
+                先决定项目有没有现成剧本；上传的文件会先解析，创建后直接写入分集。
               </p>
 
               <div className="mt-4 grid grid-cols-2 gap-2">
-                {templates.map((t) => {
-                  const on = t.key === template
-                  return (
-                    <button
-                      key={t.key}
-                      onClick={() => setTemplate(t.key)}
-                      className={`group flex items-start gap-3 rounded-xl px-3 py-3 text-left transition-colors ${
-                        on
-                          ? 'bg-accent/[0.1] ring-1 ring-inset ring-accent/60'
-                          : 'bg-white/[0.04] hover:bg-white/[0.07]'
-                      } ${t.key === 'agent' ? 'col-span-2' : ''}`}
-                    >
-                      <span
-                        className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
-                          on ? 'bg-accent/15 text-accent' : 'bg-white/[0.06] text-ink-dim'
-                        }`}
-                      >
-                        <Glyph d={TEMPLATE_ICON[t.key] ?? TEMPLATE_ICON.blank} />
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        <span className="flex items-center gap-1.5">
-                          <span className="truncate text-[12.5px] text-ink">{t.label}</span>
-                          {t.node_count > 0 && (
-                            <span className="shrink-0 rounded bg-white/[0.08] px-1 py-px font-mono text-[9px] text-ink-faint">
-                              {t.node_count} 节点
-                            </span>
-                          )}
-                        </span>
-                        <span className="mt-0.5 block text-[11px] leading-relaxed text-ink-faint">
-                          {t.hint}
-                        </span>
-                      </span>
-                    </button>
-                  )
-                })}
+                <button
+                  type="button"
+                  onClick={() => { setContentStart('blank'); setTemplate('blank') }}
+                  className={`rounded-xl px-3.5 py-3 text-left transition-colors ${
+                    contentStart === 'blank'
+                      ? 'bg-accent/[0.1] ring-1 ring-inset ring-accent/60'
+                      : 'bg-white/[0.04] hover:bg-white/[0.07]'
+                  }`}
+                >
+                  <span className="block text-[12.5px] text-ink">空白项目</span>
+                  <span className="mt-1 block text-[10.5px] leading-relaxed text-ink-faint">
+                    只建立项目与画布，不自动生成大纲
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setContentStart('upload'); setTemplate('storyboard') }}
+                  className={`rounded-xl px-3.5 py-3 text-left transition-colors ${
+                    contentStart === 'upload'
+                      ? 'bg-accent/[0.1] ring-1 ring-inset ring-accent/60'
+                      : 'bg-white/[0.04] hover:bg-white/[0.07]'
+                  }`}
+                >
+                  <span className="block text-[12.5px] text-ink">上传剧本</span>
+                  <span className="mt-1 block text-[10.5px] leading-relaxed text-ink-faint">
+                    解析分集、人物和场次后直接导入
+                  </span>
+                </button>
               </div>
+
+              {contentStart === 'upload' && (
+                <label className="mt-2.5 grid cursor-pointer grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 rounded-xl border border-dashed border-accent/35 bg-accent/[0.04] px-3.5 py-3 transition-colors hover:border-accent/60">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-accent/10 text-accent">↑</span>
+                  <span className="min-w-0">
+                    <span className="block truncate text-[11.5px] text-ink">
+                      {fileParsing ? '正在读取并解析…' : scriptParse ? scriptParse.source_file.name : '选择剧本文件'}
+                    </span>
+                    <span className="mt-0.5 block text-[10px] text-ink-faint">
+                      {scriptParse
+                        ? `识别 ${scriptParse.episodes.length} 集 · ${scriptParse.stats.scenes} 场 · ${scriptParse.source_file.chars.toLocaleString()} 字`
+                        : 'TXT、Markdown、Fountain、DOCX · 最大 10MB'}
+                    </span>
+                  </span>
+                  <span className="rounded-md border border-border bg-surface px-2.5 py-1.5 text-[10.5px] text-ink-dim">
+                    {scriptParse ? '重新选择' : '上传'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".txt,.md,.markdown,.fountain,.docx,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                    className="hidden"
+                    disabled={fileParsing || busy}
+                    onChange={(event) => {
+                      void selectScriptFile(event.target.files?.[0])
+                      event.currentTarget.value = ''
+                    }}
+                  />
+                </label>
+              )}
 
               <label className="mt-4 block">
                 <span className="mb-1.5 flex items-center gap-2 text-[11.5px] text-ink-dim">
@@ -394,7 +456,9 @@ export default function NewProjectDialog({
             <div className="anim-fade">
               <h2 className="text-[15px] font-medium">基本盘</h2>
               <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
-                填计划集数：建完项目后智能体会自动写出这么多集剧本。画幅在下一步锁里选。
+                {contentStart === 'upload'
+                  ? '集数已从上传文件识别；这里确认项目名与制作时长。'
+                  : '设置空白项目的计划集数与制作时长；画幅在下一步锁里选。'}
               </p>
 
               <div className="mt-4 space-y-4">
@@ -469,41 +533,50 @@ export default function NewProjectDialog({
 
                 <div>
                   <span className="mb-1.5 flex items-baseline gap-2 text-[11.5px] text-ink-dim">
-                    计划集数
-                    <span className="text-[10px] text-ink-faint">想法里写「40 集」会自动带上</span>
+                    {contentStart === 'upload' ? '识别集数' : '计划集数'}
+                    <span className="text-[10px] text-ink-faint">
+                      {contentStart === 'upload' ? '由上传剧本确定' : '只用于排产，不自动生成内容'}
+                    </span>
                   </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {EPISODES.map((n) => (
-                      <button
-                        key={n}
-                        onClick={() => {
-                          setEpisodeCount(n)
+                  {contentStart === 'upload' ? (
+                    <div className="flex items-center gap-2 rounded-lg bg-white/[0.04] px-3 py-2">
+                      <span className="font-mono text-[12px] text-accent">{episodeCount} 集</span>
+                      <span className="truncate text-[10.5px] text-ink-faint">{scriptParse?.source_file.name}</span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {EPISODES.map((n) => (
+                        <button
+                          key={n}
+                          onClick={() => {
+                            setEpisodeCount(n)
+                            setEpisodeTouched(true)
+                          }}
+                          className={`h-8 rounded-full px-3.5 font-mono text-[11.5px] transition-colors ${
+                            episodeCount === n
+                              ? 'bg-accent text-black'
+                              : 'bg-white/[0.06] text-ink-dim hover:bg-white/[0.1] hover:text-ink'
+                          }`}
+                        >
+                          {n} 集
+                        </button>
+                      ))}
+                      <input
+                        className="field h-8 w-[76px] !rounded-full text-center font-mono text-[11.5px]"
+                        type="number"
+                        min={0}
+                        max={999}
+                        value={episodeCount}
+                        onChange={(e) => {
+                          setEpisodeCount(Math.max(0, Math.min(999, Number(e.target.value) || 0)))
                           setEpisodeTouched(true)
                         }}
-                        className={`h-8 rounded-full px-3.5 font-mono text-[11.5px] transition-colors ${
-                          episodeCount === n
-                            ? 'bg-accent text-black'
-                            : 'bg-white/[0.06] text-ink-dim hover:bg-white/[0.1] hover:text-ink'
-                        }`}
-                      >
-                        {n} 集
-                      </button>
-                    ))}
-                    <input
-                      className="field h-8 w-[76px] !rounded-full text-center font-mono text-[11.5px]"
-                      type="number"
-                      min={0}
-                      max={999}
-                      value={episodeCount}
-                      onChange={(e) => {
-                        setEpisodeCount(Math.max(0, Math.min(999, Number(e.target.value) || 0)))
-                        setEpisodeTouched(true)
-                      }}
-                    />
-                    <span className="text-[10.5px] text-ink-faint">
-                      {episodeCount > 0 ? `共 ${episodeCount} 集，建完自动出剧本` : '不自动出剧本'}
-                    </span>
-                  </div>
+                      />
+                      <span className="text-[10.5px] text-ink-faint">
+                        {episodeCount > 0 ? `计划 ${episodeCount} 集` : '集数未定'}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -513,7 +586,7 @@ export default function NewProjectDialog({
             <div className="anim-fade">
               <h2 className="text-[15px] font-medium">七道锁</h2>
               <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
-                锁是硬门：锁不全不能进剧本层。这里一次选完，建完项目智能体直接开写。
+                锁是硬门：锁不全不能进入后续生产。这里一次选完，创建后即可拆镜和出图。
               </p>
 
               <div className="mt-4 space-y-3.5">
@@ -607,15 +680,14 @@ export default function NewProjectDialog({
             <div className="anim-fade">
               <h2 className="text-[15px] font-medium">确认一下</h2>
               <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
-                {episodeCount > 0 && idea.trim()
-                  ? `建完会立刻调智能体写 ${episodeCount} 集剧本，你在「剧本」页能看到进度。`
-                  : episodeCount > 0
-                    ? `建完会立刻调智能体写 ${episodeCount} 集剧本（没写想法时它按题材自拟）。`
-                    : '建完是 locked 状态。想自动出剧本，回到上一步填计划集数。'}
+                {contentStart === 'upload'
+                  ? `创建后直接导入 ${episodeCount} 集剧本，并打开剧本页检查内容。`
+                  : '创建后保持空白，不自动生成大纲或正文。'}
               </p>
 
               <div className="mt-4 overflow-hidden rounded-xl bg-white/[0.04]">
                 {[
+                  ['内容起点', contentStart === 'upload' ? '上传剧本' : '空白项目'],
                   ['起点', picked.label],
                   ['项目名', name || '未命名项目'],
                   ['集数', episodeCount > 0 ? `${episodeCount} 集` : '未设定'],
@@ -636,6 +708,9 @@ export default function NewProjectDialog({
                   ],
                   ['画风', LOCK_GROUPS[5].options.find((o) => o.value === locks.lock_style_lock)?.label],
                   ['说明', idea.trim() || '—'],
+                  ...(contentStart === 'upload' && scriptParse
+                    ? [['剧本文件', `${scriptParse.source_file.name} · ${scriptParse.source_file.chars.toLocaleString()} 字`]]
+                    : []),
                 ].map(([k, v], i) => (
                   <div
                     key={k}
@@ -662,9 +737,9 @@ export default function NewProjectDialog({
         <div className="flex shrink-0 items-center gap-2 px-5 py-4">
           <span className="text-[10.5px] text-ink-faint">
             {step === 0
-              ? '选好起点后随时可改'
+              ? contentStart === 'upload' ? '文件解析完成后才能继续' : '空白项目不会自动写内容'
               : step === 1
-                ? '集数决定智能体写几集'
+                ? contentStart === 'upload' ? '集数来自上传文件' : '集数只用于排产'
                 : step === 2
                   ? '锁随创建一起冻结'
                   : '创建后可继续调整'}
