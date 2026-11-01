@@ -59,6 +59,11 @@ export type ScriptStatus = {
   planned: number
   /** 还缺哪几集正文（后端最多列 20 个） */
   missing: number[]
+  /** 正在生成的真实集号；项目存在跳号正文时不能用 written + 1 推算 */
+  current_episode: number | null
+  queue_index: number
+  queue_total: number
+  failed: number[]
 }
 
 export type PointBalance = {

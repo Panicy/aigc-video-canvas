@@ -129,3 +129,8 @@ class ScriptStatusOut(BaseModel):
     planned: int
     # 还缺哪几集正文（最多列 20 个，够前端排按钮文案）
     missing: list[int] = []
+    # 后台逐集队列的真实位置。不能用 written + 1 猜：项目可能已有跳号正文。
+    current_episode: int | None = None
+    queue_index: int = 0
+    queue_total: int = 0
+    failed: list[int] = []

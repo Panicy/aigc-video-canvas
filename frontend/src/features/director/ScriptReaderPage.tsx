@@ -1030,6 +1030,9 @@ export default function ScriptReaderPage({
   const writingNow = status?.running === true
   const missingCount = Math.max(0, plannedCount - writtenCount)
   const missingList = status?.missing ?? []
+  const currentWritingEpisode = status?.current_episode ?? missingList[0] ?? null
+  const queueIndex = status?.queue_index ?? 0
+  const queueTotal = status?.queue_total ?? 0
 
   /** 续写：把缺的集交给后端后台写，前端靠轮询接 */
   const continueWriting = async () => {
@@ -1256,6 +1259,7 @@ export default function ScriptReaderPage({
           {episodes.map((e) => {
             const hasBody = e.status !== 'outline'
             const on = activeNo === e.episode_no
+            const generating = writingNow && currentWritingEpisode === e.episode_no
             // 显示实际估时而不是目标时长：智能体写 25 秒却挂着「目标 90s」，
             // 光看 90s 会以为这一集够了
             const est = details[e.id]?.est_seconds
@@ -1266,13 +1270,15 @@ export default function ScriptReaderPage({
                 key={e.id}
                 onClick={() => (hasBody ? jumpTo(e.episode_no) : jumpToOutline(e.episode_no))}
                 className={`mb-1 w-full rounded-lg px-3 py-2 text-left transition-colors ${
-                  on
+                  generating
+                    ? 'bg-accent/10 text-ink ring-1 ring-inset ring-accent/45'
+                    : on
                     ? 'bg-white/[0.1] text-ink'
                     : hasBody
                       ? 'text-ink-dim hover:bg-white/[0.05] hover:text-ink'
                       : 'text-ink-faint hover:bg-white/[0.05] hover:text-ink-dim'
                 }`}
-                title={hasBody ? '有正文' : '只有大纲，还没写正文'}
+                title={generating ? `正在生成第 ${e.episode_no} 集正文` : hasBody ? '有正文' : '只有大纲，还没写正文'}
               >
                 <div className="flex items-baseline gap-1.5">
                   <span className="shrink-0 font-mono text-[10px] text-ink-faint">
@@ -1287,7 +1293,9 @@ export default function ScriptReaderPage({
                       {offTarget && ' ⚠'}
                     </span>
                   ) : (
-                    <span className="text-warn/70">大纲</span>
+                    <span className={generating ? 'text-accent' : 'text-warn/70'}>
+                      {generating ? '生成中…' : '大纲'}
+                    </span>
                   )}
                 </div>
               </button>
@@ -1538,8 +1546,10 @@ export default function ScriptReaderPage({
                 )}
                 {writingNow && (
                   <span className="flex items-center gap-1.5 text-[11px] text-accent">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />第{' '}
-                    {written + 1} 集生成中…
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" />
+                    {currentWritingEpisode
+                      ? `第 ${currentWritingEpisode} 集生成中${queueTotal ? ` · 队列 ${queueIndex}/${queueTotal}` : '…'}`
+                      : '正在准备下一集…'}
                   </span>
                 )}
                 {missingCount > 0 && (
@@ -1891,7 +1901,9 @@ export default function ScriptReaderPage({
                 </span>
                 <span className="ml-1.5 text-ink-dim">
                   {writingNow
-                    ? `已完成 ${writtenCount}/${plannedCount} 集，当前按集独立生成并逐集落库`
+                    ? `${currentWritingEpisode ? `正在生成第 ${currentWritingEpisode} 集` : '正在准备下一集'}${
+                        queueTotal ? ` · 队列 ${queueIndex}/${queueTotal}` : ''
+                      } · 已落库 ${writtenCount}/${plannedCount} 集`
                     : `补写还没正文的 ${missingCount} 集，已有正文自动跳过；每集独立发送，约 ${Math.max(
                         3,
                         Math.ceil(missingCount * 2.5),
@@ -1920,7 +1932,9 @@ export default function ScriptReaderPage({
                 }
               >
                 {writingNow
-                  ? `生成中 ${writtenCount}/${plannedCount}`
+                  ? currentWritingEpisode
+                    ? `第 ${currentWritingEpisode} 集生成中…`
+                    : '生成准备中…'
                   : storyBusy
                     ? '总纲生成中…'
                     : !project?.story_summary

@@ -38,6 +38,8 @@ log = get_logger(__name__)
 _BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
 # 正在写剧本的项目：同一项目不允许两个写入任务并行（会把同一集写两遍）
 _WRITING: set[str] = set()
+# 正文逐集队列的实时位置，供前端准确显示“正在写第几集”。
+_SCRIPT_PROGRESS: dict[str, dict[str, Any]] = {}
 
 
 def _spawn(coro: Any) -> None:
@@ -434,6 +436,13 @@ async def _auto_produce_script(
                 await s.commit()
                 return
 
+            _SCRIPT_PROGRESS[project_id] = {
+                "current_episode": plan[0],
+                "queue_index": 0,
+                "queue_total": len(plan),
+                "failed": [],
+            }
+
             client = await agent_service._client_for(s, model)
             selected_model = client.model
 
@@ -489,6 +498,9 @@ async def _auto_produce_script(
                 return "\n".join(lines)
 
             for index, ep_no in enumerate(plan, start=1):
+                progress = _SCRIPT_PROGRESS[project_id]
+                progress["current_episode"] = ep_no
+                progress["queue_index"] = index
                 activity_log.record(
                     "script",
                     f"单集正文任务 · 第{ep_no}集",
@@ -532,6 +544,7 @@ async def _auto_produce_script(
                 )
                 if not text:
                     failed.append(ep_no)
+                    progress["failed"] = list(failed)
                     activity_log.record(
                         "script",
                         f"单集正文失败 · 第{ep_no}集",
@@ -566,6 +579,7 @@ async def _auto_produce_script(
                 )
                 if not res["ok"]:
                     failed.append(ep_no)
+                    progress["failed"] = list(failed)
                     log.warning("自动出剧本：第 %s 集落库失败 %s", ep_no, res["error"])
                     activity_log.record(
                         "script",
@@ -649,6 +663,7 @@ async def _auto_produce_script(
     finally:
         activity_log.project_id_var.reset(activity_token)
         _WRITING.discard(project_id)
+        _SCRIPT_PROGRESS.pop(project_id, None)
 
 
 @router.get("/workflow-templates")
@@ -818,6 +833,7 @@ async def script_status(
     ready_nos = {no for no, st in rows if st not in {"outline", "needs_revision"}}
     planned = project.episode_count or 0
     missing = [n for n in range(1, planned + 1) if n not in written_nos]
+    progress = _SCRIPT_PROGRESS.get(project_id, {})
     return ScriptStatusOut(
         running=project_id in _WRITING,
         outlined=len(rows),
@@ -826,6 +842,10 @@ async def script_status(
         needs_revision=revision_nos,
         planned=planned,
         missing=missing[:20],
+        current_episode=progress.get("current_episode"),
+        queue_index=int(progress.get("queue_index") or 0),
+        queue_total=int(progress.get("queue_total") or 0),
+        failed=list(progress.get("failed") or []),
     )
 
 
@@ -865,6 +885,10 @@ async def write_script(
     selected_nos: list[int] | None = None
     if operation == "improve":
         selected_nos = revision_nos
+    if operation == "missing":
+        # 缺集可能不连续，例如已有 1、2、3、13 集。直接传完整缺集清单，
+        # 不能用“首个缺集 + 缺集数量”拼区间，否则会漏掉末尾集数。
+        selected_nos = missing
     if operation == "rewrite":
         selected_nos = list(
             range(payload.from_episode or 1, min(planned, (payload.from_episode or 1) + (payload.count or planned) - 1) + 1)
@@ -920,6 +944,9 @@ async def write_script(
         running=True, outlined=outlined, written=len(written_nos),
         ready=len(ready_nos), needs_revision=revision_nos,
         planned=planned, missing=missing[:20],
+        current_episode=selected_nos[0] if selected_nos else start_no,
+        queue_index=1,
+        queue_total=len(selected_nos) if selected_nos else count,
     )
 
 
