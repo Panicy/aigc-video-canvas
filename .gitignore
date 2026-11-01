@@ -1,0 +1,25 @@
+# 环境与密钥
+.env
+.env.local
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# 运行数据（资产、上传、临时）
+backend/data/
+.run/
+.workbuddy/
+
+# 系统
+.DS_Store
+*.log

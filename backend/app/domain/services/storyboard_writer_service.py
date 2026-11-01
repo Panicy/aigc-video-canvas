@@ -1,0 +1,428 @@
+"""漫剧老李技能驱动的文字分镜与故事板规划。
+
+本服务只负责把一场已验收的正文交给 ``sd-storyboard-engine`` 设计，并把
+总控要求的 H3 生成段、文字分镜和 CLEAN_GRID 面板链整理成可落库结构。
+本地代码只校验技能合同，不再用“一拍一镜”的规则替导演做决定。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from app.config import settings
+from app.domain import camera_rules
+from app.errors import ValidationError
+from app.logging import get_logger
+
+log = get_logger(__name__)
+
+SKILL_NAME = "sd-storyboard-engine"
+SKILL_VERSION = "7.4.26"
+MAX_SEGMENT_SECONDS = 15
+H3_DURATIONS = (4, 5, 6, 8, 10, 12, 15)
+MAX_SKILL_BRIEF_CHARS = 21000
+
+_BRIEF_CACHE: str | None = None
+
+
+def _section(text: str, start: str, end: str = "", limit: int = 12000) -> str:
+    pos = text.find(start)
+    if pos < 0:
+        return ""
+    tail = text[pos:]
+    if end:
+        stop = tail.find(end, len(start))
+        if stop > 0:
+            tail = tail[:stop]
+    return tail[:limit].strip()
+
+
+def build_skill_brief() -> str:
+    """读取已安装的系统技能原文，避免代码内再造一套分镜标准。"""
+    global _BRIEF_CACHE
+    if _BRIEF_CACHE is not None:
+        return _BRIEF_CACHE
+
+    root = Path(settings.skills_root) / SKILL_NAME
+    try:
+        skill = (root / "SKILL.md").read_text(encoding="utf-8")
+        sheet = (root / "references/storyboard-sheet-template.md").read_text(encoding="utf-8")
+        acting = (root / "references/shot-economy-and-acting.md").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValidationError(
+            "漫剧老李分镜技能未安装完整，不能生成正式分镜",
+            code="storyboard_skill_missing",
+            detail=str(exc),
+            hint="检查 backend/data/skills/sd-storyboard-engine 及 references",
+        ) from exc
+
+    parts = [
+        _section(skill, "## 四、工作流程", "## 八、", 12500),
+        _section(sheet, "## 一、六条硬规则", "## 七、", 6000),
+        _section(acting, "## 五", "## 六", 4500),
+    ]
+    _BRIEF_CACHE = "\n\n".join(x for x in parts if x)[:MAX_SKILL_BRIEF_CHARS]
+    return _BRIEF_CACHE
+
+
+def _json_object(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*```$", "", text)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("回复里没有 JSON 对象")
+    value = json.loads(text[start : end + 1])
+    if not isinstance(value, dict):
+        raise ValueError("顶层必须是 JSON 对象")
+    return value
+
+
+def _text(value: Any, limit: int = 4000) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def _int(value: Any, default: int = 0) -> int:
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _validate_and_normalize(
+    value: dict[str, Any],
+    *,
+    beat_numbers: list[int],
+    source_dialogues: list[str],
+    source_duration_s: int,
+    scene_id: str,
+    locks: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """校验技能产物并转换为 ``upsert_segment`` 的输入。"""
+    raw_segments = value.get("segments")
+    if not isinstance(raw_segments, list) or not raw_segments:
+        raise ValueError("segments 必须是非空数组")
+
+    scene_plan = value.get("scene_plan") if isinstance(value.get("scene_plan"), dict) else {}
+    expected = sorted(beat_numbers)
+    covered: list[int] = []
+    payloads: list[dict[str, Any]] = []
+    output_dialogues: list[str] = []
+    previous_exit: dict[str, Any] | None = None
+
+    for segment_no, raw_seg in enumerate(raw_segments, start=1):
+        if not isinstance(raw_seg, dict):
+            raise ValueError(f"段{segment_no} 不是对象")
+        raw_shots = raw_seg.get("shots")
+        if not isinstance(raw_shots, list) or not raw_shots:
+            raise ValueError(f"段{segment_no} 没有 shots")
+
+        shots: list[dict[str, Any]] = []
+        segment_beats: list[int] = []
+        duration = 0
+        for shot_no, raw_shot in enumerate(raw_shots, start=1):
+            if not isinstance(raw_shot, dict):
+                raise ValueError(f"段{segment_no} 镜头{shot_no} 不是对象")
+            beat_start = _int(raw_shot.get("beat_start"))
+            beat_end = _int(raw_shot.get("beat_end"), beat_start)
+            if beat_start <= 0 or beat_end < beat_start:
+                raise ValueError(f"段{segment_no} 镜头{shot_no} 的节拍区间无效")
+            segment_beats.extend(range(beat_start, beat_end + 1))
+
+            seconds = _int(raw_shot.get("duration_s"))
+            if seconds <= 0 or seconds > MAX_SEGMENT_SECONDS:
+                raise ValueError(f"段{segment_no} 镜头{shot_no} 时长必须为 1~15 秒整数")
+            duration += seconds
+
+            size = _text(raw_shot.get("shot_size"), 32)
+            view = _text(raw_shot.get("camera_view"), 32)
+            move = _text(raw_shot.get("camera_move"), 32)
+            if size not in camera_rules.SHOT_SIZE:
+                raise ValueError(f"段{segment_no} 镜头{shot_no} 景别「{size}」不合法")
+            if view not in camera_rules.CAMERA_VIEW:
+                raise ValueError(f"段{segment_no} 镜头{shot_no} 视角「{view}」不合法")
+            if move not in camera_rules.CAMERA_MOVE:
+                raise ValueError(f"段{segment_no} 镜头{shot_no} 运镜「{move}」不合法")
+
+            action = _text(raw_shot.get("action"))
+            narrative = _text(raw_shot.get("narrative_function"), 500)
+            expression = _text(raw_shot.get("expression"), 500)
+            dialogue = _text(raw_shot.get("dialogue"))
+            if dialogue:
+                output_dialogues.append(dialogue)
+            if not narrative or not action or not expression:
+                raise ValueError(
+                    f"段{segment_no} 镜头{shot_no} 缺少叙事功能、可见动作或具体表情"
+                )
+            if dialogue and not _text(raw_shot.get("emphasis"), 64):
+                raise ValueError(f"段{segment_no} 镜头{shot_no} 有台词但没有重音")
+
+            shots.append(
+                {
+                    "shot_no": shot_no,
+                    "beat_start": beat_start,
+                    "beat_end": beat_end,
+                    "duration_s": seconds,
+                    "shot_size": size,
+                    "camera_view": view,
+                    "camera_move": move,
+                    "anchor_character": _text(raw_shot.get("anchor_character"), 64),
+                    "action": action,
+                    "dialogue": dialogue,
+                    "tone": _text(raw_shot.get("tone"), 32),
+                    "sound": _text(raw_shot.get("sound")),
+                    "light": _text(raw_shot.get("light")),
+                }
+            )
+
+        if duration > MAX_SEGMENT_SECONDS:
+            raise ValueError(f"段{segment_no} 共 {duration} 秒，超过 H3 15 秒上限")
+        if duration not in H3_DURATIONS:
+            raise ValueError(
+                f"段{segment_no} 共 {duration} 秒，不是 H3 可提交时长；"
+                f"只能取 {'/'.join(str(value) for value in H3_DURATIONS)} 秒"
+            )
+        if len(segment_beats) != len(set(segment_beats)):
+            raise ValueError(f"段{segment_no} 内有节拍被多个镜头重复认领")
+        camera_issues = camera_rules.validate_shots(shots, duration)
+        camera_fails = [item.message for item in camera_issues if item.severity == "fail"]
+        if camera_fails:
+            raise ValueError(f"段{segment_no} 机位质检失败：{'；'.join(camera_fails)}")
+        covered.extend(segment_beats)
+
+        raw_storyboard = raw_seg.get("storyboard")
+        if not isinstance(raw_storyboard, dict):
+            raise ValueError(f"段{segment_no} 缺少 storyboard 面板链")
+        storyboard = dict(raw_storyboard)
+        panels = storyboard.get("panels")
+        if not isinstance(panels, list) or len(panels) < 4:
+            raise ValueError(f"段{segment_no} 的文戏故事板至少要 4 格")
+        phases = [_text(p.get("phase"), 16) for p in panels if isinstance(p, dict)]
+        if len(phases) != len(panels) or phases[0] != "起始" or phases[-1] != "出口":
+            raise ValueError(f"段{segment_no} 面板链必须从「起始」到「出口」")
+        if _int(storyboard.get("panel_count")) != len(panels):
+            raise ValueError(f"段{segment_no} 的 panel_count 与 panels 数量不一致")
+        for panel_no, panel in enumerate(panels, start=1):
+            if not isinstance(panel, dict):
+                raise ValueError(f"段{segment_no} 面板{panel_no} 不是对象")
+            required = ("panel_id", "phase", "shot_no", "description", "blocking_and_gaze", "asset_refs")
+            if any(not panel.get(key) for key in required):
+                raise ValueError(f"段{segment_no} 面板{panel_no} 缺少动作相位、镜头、站位或资产引用")
+        clean_prompt = _text(storyboard.get("clean_grid_prompt"), 7000)
+        if not clean_prompt:
+            raise ValueError(f"段{segment_no} 缺少可生图的 CLEAN_GRID 提示词")
+        # “画面无字”与“无文字”语义相同，不值得让模型整场重写。平台统一补齐
+        # 生图负向约束，保证下游拿到的提示词使用固定口径。
+        if "无文字" not in clean_prompt:
+            clean_prompt += "；全图无文字、无字幕、无箭头、无水印、无界面标注"
+        storyboard["clean_grid_prompt"] = clean_prompt
+        exit_frame = storyboard.get("exit_frame")
+        if not isinstance(exit_frame, dict):
+            raise ValueError(f"段{segment_no} 缺少出口帧六项")
+        exit_keys = ("characters", "hands", "props", "light", "axis", "unfinished_action")
+        if any(not _text(exit_frame.get(key), 500) for key in exit_keys):
+            raise ValueError(f"段{segment_no} 的出口帧六项未写全")
+
+        entrance = storyboard.get("entrance_frame")
+        payloads.append(
+            {
+                "scene_id": scene_id,
+                "segment_no": segment_no,
+                "beat_start": min(segment_beats),
+                "beat_end": max(segment_beats),
+                "target_duration_s": duration,
+                "splice_mode": _text(locks.get("splice_mode"), 32) or "creative",
+                "model": _text(locks.get("model_version"), 32),
+                "ratio": _text(locks.get("aspect_ratio"), 16) or "9:16",
+                "shots": shots,
+                "seven_seg": {
+                    "skill": SKILL_NAME,
+                    "skill_version": SKILL_VERSION,
+                    "material_mode": "M1",
+                    "space_type": _text(scene_plan.get("space_type"), 64),
+                    "dramatic_goal": _text(scene_plan.get("dramatic_goal")),
+                    "axis": _text(scene_plan.get("axis")),
+                    "blocking": _text(scene_plan.get("blocking")),
+                    "sound_design": _text(scene_plan.get("sound_design")),
+                    "color_plan": _text(scene_plan.get("color_plan")),
+                    "storyboard": storyboard,
+                    "clean_grid_prompt": clean_prompt,
+                    "entrance_frame": entrance if isinstance(entrance, dict) else {},
+                    "exit_frame": exit_frame,
+                    "previous_exit_frame": previous_exit or {},
+                },
+            }
+        )
+        previous_exit = exit_frame
+
+    if sorted(covered) != expected or len(covered) != len(expected):
+        missing = sorted(set(expected) - set(covered))
+        duplicate = sorted({n for n in covered if covered.count(n) > 1})
+        extra = sorted(set(covered) - set(expected))
+        raise ValueError(f"节拍覆盖不完整：缺少{missing}，重复{duplicate}，越界{extra}")
+    joined_dialogue = "\n".join(output_dialogues)
+    missing_dialogues = [line for line in source_dialogues if line.strip() and line.strip() not in joined_dialogue]
+    if missing_dialogues:
+        raise ValueError(f"原剧本台词未逐字承接：{missing_dialogues[:3]}")
+    actual_duration = sum(int(payload["target_duration_s"]) for payload in payloads)
+    tolerance = max(2, round(source_duration_s * 0.1))
+    if source_duration_s > 0 and abs(actual_duration - source_duration_s) > tolerance:
+        raise ValueError(
+            f"全场镜头共 {actual_duration} 秒，与剧本节拍 {source_duration_s} 秒偏差超过 {tolerance} 秒"
+        )
+    return payloads
+
+
+def _source_payload(project: Any, episode: Any, scene: Any, beats: list[Any]) -> str:
+    locks = project.locks_json or {}
+    source = {
+        "project": {
+            "name": project.name,
+            "story_summary": project.story_summary,
+            "style_lock": locks.get("style_lock"),
+            "aspect_ratio": locks.get("aspect_ratio"),
+            "model_version": locks.get("model_version"),
+            "splice_mode": locks.get("splice_mode"),
+        },
+        "episode": {
+            "episode_no": episode.episode_no,
+            "title": episode.title,
+            "logline": episode.logline,
+        },
+        "scene": {
+            "scene_no": scene.scene_no,
+            "location": scene.location,
+            "time_of_day": scene.time_of_day,
+            "int_ext": scene.int_ext,
+            "dramatic_goal": scene.dramatic_goal,
+            "power_geometry": scene.power_geometry,
+            "characters": scene.characters_json or [],
+            "background_anchors": scene.bg_anchor_json or [],
+        },
+        "beats": [
+            {
+                "beat_no": b.beat_no,
+                "kind": b.kind,
+                "characters": b.characters_json or [],
+                "dialogue": b.dialogue,
+                "action": b.action,
+                "stage_note": b.stage_note,
+                "tone": b.tone,
+                "est_seconds": b.est_seconds,
+            }
+            for b in beats
+        ],
+    }
+    return json.dumps(source, ensure_ascii=False, indent=2)
+
+
+def _system_prompt() -> str:
+    return f"""你是漫剧老李 V{SKILL_VERSION} 总控下的分镜执行器。下面的技能原文是唯一创作标准：
+
+{build_skill_brief()}
+
+本应用负责 H3 投喂，因此在完整文字分镜设计之后，还要把镜头归入不超过 15 秒的生成段。
+生成段边界不是剪辑点；故事板面板是动作相位，也不是剪辑点。
+不得机械一拍一镜。一次镜头可承接连续节拍，只有叙事、关系、视线、动作或情绪需要时才切镜。
+不得删改任何原剧本台词。每个镜头必须同时有 narrative_function、具体可见 action、具体 expression。
+只输出严格 JSON，不要 Markdown，不要解释。"""
+
+
+def _user_prompt(project: Any, episode: Any, scene: Any, beats: list[Any]) -> str:
+    return f"""请按漫剧老李技能为这一场设计完整文字分镜、H3 生成段和逐段故事板面板链。
+
+源数据：
+{_source_payload(project, episode, scene, beats)}
+
+硬性数据合同：
+1. 所有 beat_no 必须按原顺序被且仅被一个镜头认领，允许一个镜头覆盖连续多个节拍；禁止一拍一镜式机械拆分。
+2. 所有原台词逐字进入某个镜头的 dialogue，不得概括、删减或改写。
+3. 每镜 duration_s 为 1~15 秒整数；每个生成段镜头时长合计必须取 4/5/6/8/10/12/15 秒之一，绝不超过 15 秒；全场合计应贴合源节拍 est_seconds。
+4. 枚举只能取：shot_size={json.dumps(camera_rules.SHOT_SIZE, ensure_ascii=False)}；camera_view={json.dumps(camera_rules.CAMERA_VIEW, ensure_ascii=False)}；camera_move={json.dumps(camera_rules.CAMERA_MOVE, ensure_ascii=False)}。
+5. 每镜必须写 narrative_function、action、expression、anchor_character、状态前后、光影、色调、声音；有台词必须写 emphasis 重音。
+6. 每段 storyboard 至少 4 格，起始→过程→反应→出口；复杂动作按七态增加。出口帧写全人物、手位、道具状态、光影、轴线、未完成动作。
+7. 每段必须给 clean_grid_prompt，明确 2×2 或相应版式、逐面板画面、统一画风和资产占位，并明确禁止任何文字/字幕/箭头/水印。
+
+JSON 结构：
+{{
+  "scene_plan": {{"space_type":"S1-S4/O1-O2/X", "dramatic_goal":"", "axis":"", "blocking":"", "sound_design":"", "color_plan":""}},
+  "segments": [{{
+    "shots": [{{"beat_start":1,"beat_end":2,"duration_s":5,"shot_size":"中景","camera_view":"斜角30-60°","camera_move":"固定","anchor_character":"角色名","narrative_function":"本镜推进的信息/关系/决策","action":"具体可见动作并含状态前→后","expression":"具体面部肌肉/眼神/呼吸","dialogue":"原文台词或空串","emphasis":"重音或空串","tone":"","sound":"环境音/动作音/人声，不写BGM","light":"光源与色调"}}],
+    "storyboard": {{
+      "layout":"2×2", "panel_count":4,
+      "panels":[{{"panel_id":"段1-P1","phase":"起始","shot_no":1,"camera":"","description":"","blocking_and_gaze":"","asset_refs":["图CHR-待绑定","图SCN-待绑定"]}}],
+      "entrance_frame":{{"characters":"","hands":"","props":"","light":"","axis":"","unfinished_action":""}},
+      "exit_frame":{{"characters":"","hands":"","props":"","light":"","axis":"","unfinished_action":""}},
+      "clean_grid_prompt":"完整可直接生图的 CLEAN_GRID 提示词，画面无文字"
+    }}
+  }}]
+}}"""
+
+
+async def design_scene(
+    session: Any,
+    *,
+    model: str | None,
+    project: Any,
+    episode: Any,
+    scene: Any,
+    beats: list[Any],
+) -> list[dict[str, Any]]:
+    """调用智能体模型设计一场；失败时携带具体合同错误修复一次。"""
+    from app.domain.services import agent_service
+
+    client = await agent_service._client_for(session, model)
+    base_prompt = _user_prompt(project, episode, scene, beats)
+    prompt = base_prompt
+    last_error = ""
+    for attempt in range(2):
+        # 分镜 JSON 较长。非流式请求要等模型完整输出才回首字节，很容易在
+        # 240 秒处被代理切断；流式读取会持续收到增量，同时日志能显示真实进度。
+        chunks: list[str] = []
+        async for event in client.stream(
+            [
+                {"role": "system", "content": _system_prompt()},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.45,
+            max_tokens=10000,
+            label=f"漫剧老李拆分镜 · 第{episode.episode_no}集第{scene.scene_no}场 · 第{attempt + 1}次",
+        ):
+            if event.kind == "text":
+                chunks.append(event.text)
+        raw = "".join(chunks)
+        try:
+            parsed = _json_object(raw)
+            return _validate_and_normalize(
+                parsed,
+                beat_numbers=[int(b.beat_no) for b in beats],
+                source_dialogues=[str(b.dialogue or "") for b in beats if str(b.dialogue or "").strip()],
+                source_duration_s=sum(max(1, int(b.est_seconds or 0) or 2) for b in beats),
+                scene_id=scene.id,
+                locks=project.locks_json or {},
+            )
+        except (ValueError, json.JSONDecodeError) as exc:
+            last_error = str(exc)
+            log.warning(
+                "老李分镜合同校验失败 episode=%s scene=%s attempt=%s: %s",
+                episode.episode_no,
+                scene.scene_no,
+                attempt + 1,
+                last_error,
+            )
+            prompt = (
+                base_prompt
+                + "\n\n上一版未通过合同校验："
+                + last_error
+                + "。请从源数据重新输出完整 JSON，修复该问题，不要解释。"
+            )
+
+    raise ValidationError(
+        "漫剧老李分镜结果未通过结构与连续性验收，未写入项目",
+        code="storyboard_skill_validation_failed",
+        detail=last_error,
+        hint="可重试本场；运行日志会显示具体失败字段",
+    )

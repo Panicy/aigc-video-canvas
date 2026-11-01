@@ -1,0 +1,1303 @@
+"""分镜服务：段 / 镜读写、节拍覆盖率、七段式编译、机位质检。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.domain import bg_anchors as bg_anchors_mod
+from app.domain import camera_rules, seam_rules, seven_seg, splice_modes
+from app.domain.models.asset import Asset
+from app.domain.models.project import Project
+from app.domain.models.script import ScriptBeat, ScriptEpisode, ScriptScene
+from app.domain.models.storyboard import StoryboardSegment, StoryboardShot
+from app.domain.services import asset_service, project_service, script_service, script_writer_service
+from app.errors import NotFound, ValidationError
+
+# MiniMax H3 单次生成上限。场次可由多个生成段组成。
+MAX_SEGMENT_SECONDS = 15
+
+
+# ---------------- 读 ----------------
+
+
+async def list_segments(session: AsyncSession, scene_id: str) -> list[StoryboardSegment]:
+    rows = await session.scalars(
+        select(StoryboardSegment)
+        .where(StoryboardSegment.scene_id == scene_id)
+        .order_by(StoryboardSegment.segment_no)
+        .options(selectinload(StoryboardSegment.shots))
+    )
+    return list(rows)
+
+
+async def get_segment(session: AsyncSession, segment_id: str) -> StoryboardSegment:
+    seg = await session.scalar(
+        select(StoryboardSegment)
+        .where(StoryboardSegment.id == segment_id)
+        .options(selectinload(StoryboardSegment.shots))
+    )
+    if seg is None:
+        raise NotFound("段不存在", code="segment_not_found")
+    return seg
+
+
+async def list_segments_by_episode(
+    session: AsyncSession, episode_id: str
+) -> list[StoryboardSegment]:
+    scene_ids = await session.scalars(
+        select(ScriptScene.id).where(ScriptScene.episode_id == episode_id)
+    )
+    ids = list(scene_ids)
+    if not ids:
+        return []
+    rows = await session.scalars(
+        select(StoryboardSegment)
+        .where(StoryboardSegment.scene_id.in_(ids))
+        .order_by(StoryboardSegment.segment_no)
+        .options(selectinload(StoryboardSegment.shots))
+    )
+    return list(rows)
+
+
+# ---------------- 写 ----------------
+
+
+def _num(v: Any, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _shot_payload_issues(payload: dict[str, Any], shot_no: int) -> None:
+    """把枚举错误做成可修复提示 —— Agent 一轮就能改对。"""
+    for field_name, pool, label in (
+        ("shot_size", camera_rules.SHOT_SIZE, "景别"),
+        ("camera_view", camera_rules.CAMERA_VIEW, "视角"),
+        ("camera_move", camera_rules.CAMERA_MOVE, "运镜"),
+    ):
+        value = str(payload.get(field_name) or "").strip()
+        if value and value not in pool:
+            raise ValidationError(
+                f"镜头{shot_no} 的{label}「{value}」不在枚举内",
+                detail={
+                    "shot_no": shot_no,
+                    "field": field_name,
+                    "valid_values": pool,
+                },
+                hint=f"{label}只能是：{' / '.join(pool)}",
+            )
+
+
+def _apply_shot(shot: StoryboardShot, payload: dict[str, Any]) -> None:
+    _shot_payload_issues(payload, shot.shot_no)
+    shot.beat_start = int(_num(payload.get("beat_start"), 1))
+    shot.beat_end = int(_num(payload.get("beat_end"), shot.beat_start))
+    shot.duration_s = _num(payload.get("duration_s"), 2)
+    shot.shot_size = str(payload.get("shot_size") or shot.shot_size).strip()
+    shot.camera_view = str(payload.get("camera_view") or shot.camera_view).strip()
+    shot.camera_move = str(payload.get("camera_move") or shot.camera_move).strip()
+    shot.anchor_character = str(payload.get("anchor_character") or "")[:64]
+    shot.action = str(payload.get("action") or "")
+    shot.sound = str(payload.get("sound") or "")
+    shot.dialogue = str(payload.get("dialogue") or "")
+    shot.tone = str(payload.get("tone") or "")[:32]
+    shot.light = str(payload.get("light") or "")
+
+
+async def upsert_segment(
+    session: AsyncSession,
+    owner_id: str,
+    project_id: str,
+    payload: dict[str, Any],
+) -> StoryboardSegment:
+    """整段批量写入：段头 + 全部镜头一次落库。"""
+    scene_id = str(payload.get("scene_id") or "")
+    if not scene_id:
+        raise ValidationError("缺少 scene_id")
+
+    scene = await session.get(ScriptScene, scene_id)
+    if scene is None:
+        raise NotFound("场不存在", code="scene_not_found")
+
+    # 校验场确实属于该项目，防止跨项目写入
+    from app.domain.models.script import ScriptEpisode
+
+    episode = await session.get(ScriptEpisode, scene.episode_id)
+    if episode is None or episode.project_id != project_id:
+        raise NotFound("场不属于该项目", code="scene_not_in_project")
+
+    segment_no = int(_num(payload.get("segment_no"), 0))
+    if segment_no <= 0:
+        raise ValidationError("segment_no 必须从 1 开始")
+
+    project = await project_service.get_project(session, owner_id, project_id)
+    if project.status != "locked":
+        raise ValidationError(
+            "项目七道前置锁未锁完，不能切分镜",
+            code="project_not_locked",
+            hint="先提交七锁",
+        )
+
+    seg = await session.scalar(
+        select(StoryboardSegment).where(
+            StoryboardSegment.scene_id == scene_id,
+            StoryboardSegment.segment_no == segment_no,
+        )
+    )
+    if seg is None:
+        seg = StoryboardSegment(
+            scene_id=scene_id, project_id=project_id, segment_no=segment_no
+        )
+        session.add(seg)
+
+    locks = project.locks_json or {}
+    seg.beat_start = int(_num(payload.get("beat_start"), 1))
+    seg.beat_end = int(_num(payload.get("beat_end"), seg.beat_start))
+    seg.target_duration_s = int(_num(payload.get("target_duration_s"), 0))
+    seg.splice_mode = str(payload.get("splice_mode") or locks.get("splice_mode") or "")[:32]
+    seg.model = str(payload.get("model") or locks.get("model_version") or "")[:32]
+    seg.resolution = str(payload.get("resolution") or "")[:16]
+    seg.ratio = str(payload.get("ratio") or locks.get("aspect_ratio") or "")[:16]
+    if payload.get("node_ref"):
+        seg.node_ref = str(payload["node_ref"])[:64]
+
+    # 七段式的补充信息：站位声明 / 音效 / 手填角色锚点 / 场景道具锚点
+    if payload.get("seven_seg") is not None:
+        if not isinstance(payload["seven_seg"], dict):
+            raise ValidationError("seven_seg 必须是对象")
+        seg.seven_seg_json = {**(seg.seven_seg_json or {}), **payload["seven_seg"]}
+
+    await session.flush()
+
+    shots_payload = payload.get("shots")
+    if shots_payload is not None:
+        if not isinstance(shots_payload, list):
+            raise ValidationError("shots 必须是数组")
+        kept: set[int] = set()
+        for sp in shots_payload:
+            shot_no = int(_num(sp.get("shot_no"), 0))
+            if shot_no <= 0:
+                raise ValidationError("镜头的 shot_no 必须从 1 开始")
+            shot = await session.scalar(
+                select(StoryboardShot).where(
+                    StoryboardShot.segment_id == seg.id,
+                    StoryboardShot.shot_no == shot_no,
+                )
+            )
+            if shot is None:
+                shot = StoryboardShot(segment_id=seg.id, shot_no=shot_no)
+                session.add(shot)
+                await session.flush()
+            _apply_shot(shot, sp)
+            kept.add(shot_no)
+
+        stale = await session.scalars(
+            select(StoryboardShot).where(StoryboardShot.segment_id == seg.id)
+        )
+        for s in stale:
+            if s.shot_no not in kept:
+                await session.delete(s)
+
+    await session.commit()
+    return await get_segment(session, seg.id)
+
+
+async def delete_segment(session: AsyncSession, segment_id: str) -> None:
+    seg = await get_segment(session, segment_id)
+    await session.delete(seg)
+    await session.commit()
+
+
+async def set_shot_camera(
+    session: AsyncSession,
+    shot_id: str,
+    *,
+    shot_size: str | None = None,
+    camera_view: str | None = None,
+    camera_move: str | None = None,
+) -> dict[str, Any]:
+    """单镜机位修正。非法值直接返回合法枚举，Agent 一轮改对。"""
+    shot = await session.get(StoryboardShot, shot_id)
+    if shot is None:
+        raise NotFound("镜头不存在", code="shot_not_found")
+
+    payload = {
+        "shot_size": shot_size if shot_size is not None else shot.shot_size,
+        "camera_view": camera_view if camera_view is not None else shot.camera_view,
+        "camera_move": camera_move if camera_move is not None else shot.camera_move,
+    }
+    _shot_payload_issues(payload, shot.shot_no)
+
+    shot.shot_size = payload["shot_size"]
+    shot.camera_view = payload["camera_view"]
+    shot.camera_move = payload["camera_move"]
+    await session.commit()
+
+    # 改完立刻回一份段级质检，让 Agent 马上看到有没有新问题
+    seg = await get_segment(session, shot.segment_id)
+    issues = camera_rules.validate_shots(seg.shots, float(seg.target_duration_s))
+    return {
+        "shot": {
+            "id": shot.id,
+            "shot_no": shot.shot_no,
+            "shot_size": shot.shot_size,
+            "camera_view": shot.camera_view,
+            "camera_move": shot.camera_move,
+        },
+        "segment_qc_status": camera_rules.worst_severity(issues),
+        "segment_issues": [i.to_dict() for i in issues],
+    }
+
+
+# ---------------- 节拍覆盖率 ----------------
+
+
+async def beat_coverage(session: AsyncSession, episode_id: str) -> dict[str, Any]:
+    """对账：每个节拍是否被恰好一个镜头认领。"""
+    scenes = list(
+        await session.scalars(
+            select(ScriptScene)
+            .where(ScriptScene.episode_id == episode_id)
+            .options(selectinload(ScriptScene.beats))
+            .order_by(ScriptScene.scene_no)
+        )
+    )
+
+    result: list[dict[str, Any]] = []
+    all_ready = True
+
+    for sc in scenes:
+        segments = await list_segments(session, sc.id)
+        beat_nos = [b.beat_no for b in sc.beats]
+        claims: dict[int, list[str]] = {n: [] for n in beat_nos}
+
+        for seg in segments:
+            for shot in seg.shots:
+                for n in range(shot.beat_start, shot.beat_end + 1):
+                    claims.setdefault(n, []).append(f"S{seg.segment_no}-镜{shot.shot_no}")
+
+        missing = [n for n in beat_nos if not claims.get(n)]
+        conflicts = [
+            {"beat_no": n, "claimed_by": v}
+            for n, v in claims.items()
+            if len(v) > 1
+        ]
+        # 段跨度必须落在该场节拍范围内
+        out_of_range = [
+            f"S{seg.segment_no}({seg.beat_start}-{seg.beat_end})"
+            for seg in segments
+            if beat_nos and (seg.beat_start < beat_nos[0] or seg.beat_end > beat_nos[-1])
+        ]
+
+        ready = not missing and not conflicts and not out_of_range and len(segments) > 0
+        all_ready = all_ready and ready
+
+        result.append(
+            {
+                "scene_id": sc.id,
+                "scene_no": sc.scene_no,
+                "location": sc.location,
+                "beat_total": len(beat_nos),
+                "segment_count": len(segments),
+                "missing": missing,
+                "conflicts": conflicts,
+                "out_of_range": out_of_range,
+                "ready": ready,
+            }
+        )
+
+    return {"episode_id": episode_id, "scenes": result, "ready": all_ready}
+
+
+# ---------------- 场次成片：技能拆镜 + 方案组装 ----------------
+
+
+async def design_storyboard_scene_with_skill(
+    session: AsyncSession, owner_id: str, scene_id: str
+) -> dict[str, Any]:
+    """专业拆镜工具：按老李技能设计并落库，供 Agent 调用。"""
+    scene = await session.get(ScriptScene, scene_id)
+    if scene is None:
+        raise NotFound("场不存在", code="scene_not_found")
+    episode = await session.get(ScriptEpisode, scene.episode_id)
+    if episode is None:
+        raise NotFound("集不存在", code="episode_not_found")
+    episode_scenes = list(
+        await session.scalars(
+            select(ScriptScene)
+            .where(ScriptScene.episode_id == episode.id)
+            .options(selectinload(ScriptScene.beats))
+        )
+    )
+    episode_beats = [beat for item in episode_scenes for beat in item.beats]
+    quality = script_writer_service.quality_report_from_metrics(
+        est_seconds=sum(int(beat.est_seconds or 0) for beat in episode_beats),
+        target_duration_s=int(episode.target_duration_s or 0),
+        scene_count=len(episode_scenes),
+        beat_count=len(episode_beats),
+        dialogue_chars=sum(
+            len(beat.dialogue or "") for beat in episode_beats if beat.kind == "dialogue"
+        ),
+    )
+    if episode.status == "needs_revision" or not quality["ok"]:
+        raise ValidationError(
+            "本集正文尚未通过时长与结构验收，不能生成正式分镜",
+            code="script_needs_revision",
+            hint="先在剧本工作区执行“检查并完善”，通过后再生成分镜",
+        )
+    project = await project_service.get_project(session, owner_id, episode.project_id)
+    if project.status != "locked":
+        raise ValidationError(
+            "项目七道前置锁未锁完，不能切分镜",
+            code="project_not_locked",
+            hint="先提交七锁",
+        )
+
+    existing = await list_segments(session, scene_id)
+    if existing:
+        seg = existing[0]
+        return {
+            "created": False,
+            "scene_id": scene_id,
+            "segment_id": seg.id,
+            "shots": len(seg.shots),
+            "duration_s": seg.target_duration_s,
+            "reason": "该场已有分镜段，未覆盖",
+        }
+
+    beats = list(
+        await session.scalars(
+            select(ScriptBeat)
+            .where(ScriptBeat.scene_id == scene_id)
+            .order_by(ScriptBeat.beat_no)
+        )
+    )
+    if not beats:
+        raise ValidationError(
+            "这一场还没有节拍，先有剧本才有镜头",
+            code="scene_no_beats",
+            hint="去导演台把这场戏写出来，或让智能体补上",
+        )
+
+    from app.domain.services import activity_log, storyboard_writer_service
+
+    activity_log.record(
+        "storyboard",
+        f"专业拆镜工具 · 第{episode.episode_no}集第{scene.scene_no}场",
+        f"接收 {len(beats)} 个剧本节拍，执行 sd-storyboard-engine V7.4.26 合同",
+        status="pending",
+        meta={
+            "episode_no": episode.episode_no,
+            "scene_no": scene.scene_no,
+            "scene_id": scene.id,
+            "beat_count": len(beats),
+            "skill": "sd-storyboard-engine",
+            "phase": "design",
+        },
+    )
+    payloads = await storyboard_writer_service.design_scene(
+        session,
+        model=None,
+        project=project,
+        episode=episode,
+        scene=scene,
+        beats=beats,
+    )
+    seg_ids: list[str] = []
+    for payload in payloads:
+        seg = await upsert_segment(session, owner_id, project.id, payload)
+        seg_ids.append(seg.id)
+
+    shot_count = sum(len(payload["shots"]) for payload in payloads)
+    total = sum(int(payload["target_duration_s"]) for payload in payloads)
+    activity_log.record(
+        "storyboard",
+        f"专业拆镜工具完成 · 第{episode.episode_no}集第{scene.scene_no}场",
+        f"{len(payloads)} 个 H3 生成段 · {shot_count} 个真实镜头 · {total} 秒 · 每段含 CLEAN_GRID 提示词",
+        status="ok",
+        meta={
+            "episode_no": episode.episode_no,
+            "scene_no": scene.scene_no,
+            "scene_id": scene.id,
+            "segments": len(payloads),
+            "shots": shot_count,
+            "duration_s": total,
+            "skill": "sd-storyboard-engine",
+            "skill_version": "7.4.26",
+            "material_mode": "M1",
+            "phase": "persisted",
+        },
+    )
+
+    return {
+        "created": True,
+        "scene_id": scene_id,
+        "segment_id": seg_ids[0],
+        "segment_ids": seg_ids,
+        "segments": len(seg_ids),
+        "shots": shot_count,
+        "duration_s": total,
+        "over_limit": False,
+        "limit_s": storyboard_writer_service.MAX_SEGMENT_SECONDS,
+        "engine": storyboard_writer_service.SKILL_NAME,
+        "skill_version": storyboard_writer_service.SKILL_VERSION,
+    }
+
+
+async def auto_storyboard_scene(
+    session: AsyncSession, owner_id: str, scene_id: str
+) -> dict[str, Any]:
+    """创建真实 AgentSession，由智能体读技能、调用拆镜工具并复核产物。"""
+    scene = await session.get(ScriptScene, scene_id)
+    if scene is None:
+        raise NotFound("场不存在", code="scene_not_found")
+    episode = await session.get(ScriptEpisode, scene.episode_id)
+    if episode is None:
+        raise NotFound("集不存在", code="episode_not_found")
+    project = await project_service.get_project(session, owner_id, episode.project_id)
+
+    existing = await list_segments(session, scene_id)
+    if existing:
+        first = existing[0]
+        return {
+            "created": False,
+            "scene_id": scene_id,
+            "segment_id": first.id,
+            "segment_ids": [item.id for item in existing],
+            "segments": len(existing),
+            "shots": sum(len(item.shots) for item in existing),
+            "duration_s": sum(float(item.target_duration_s or 0) for item in existing),
+            "reason": "该场已有分镜段，未覆盖",
+        }
+
+    from app.domain.models.skill import Skill
+    from app.domain.models.user import AppUser
+    from app.domain.services import activity_log, agent_service, skill_service
+
+    # 场次按钮就是系统技能入口。若子技能已安装但项目还未单独绑定，自动补上绑定，
+    # 让 Agent 能通过 read_skill_file 真实读取，而不是把规则暗塞进提示词。
+    skill = await session.scalar(
+        select(Skill).where(Skill.name == "sd-storyboard-engine", Skill.enabled.is_(True))
+    )
+    if skill is None:
+        raise ValidationError(
+            "系统未安装 sd-storyboard-engine，不能启动智能体拆镜",
+            code="storyboard_skill_missing",
+            hint="到技能管理安装或重新导入漫剧老李套装",
+        )
+    await skill_service.bind(
+        session,
+        project.id,
+        skill.id,
+        bound_by=owner_id,
+        priority=20,
+    )
+
+    user = await session.get(AppUser, owner_id)
+    if user is None:
+        raise NotFound("用户不存在", code="user_not_found")
+    convo = await agent_service.create_session(
+        session,
+        user,
+        project.id,
+        title=f"智能体拆镜 · 第{episode.episode_no}集第{scene.scene_no}场",
+    )
+    activity_log.record(
+        "storyboard",
+        f"启动拆镜智能体 · 第{episode.episode_no}集第{scene.scene_no}场",
+        "创建独立 AgentSession，准备读取技能、分析剧本、调用专业工具和质检",
+        status="pending",
+        meta={
+            "agent_session_id": convo.id,
+            "episode_id": episode.id,
+            "episode_no": episode.episode_no,
+            "scene_id": scene.id,
+            "scene_no": scene.scene_no,
+            "workflow": [
+                "读取分镜技能",
+                "读取故事板模板",
+                "分析场次与机位枚举",
+                "调用专业拆镜工具",
+                "节拍覆盖与机位质检",
+            ],
+        },
+        project_id=project.id,
+    )
+
+    prompt = f"""执行第{episode.episode_no}集第{scene.scene_no}场的正式技能拆镜。
+
+这是执行任务，不要只在聊天里给建议。必须按顺序使用工具：
+1. 调用 get_project，确认七锁与视频模型。
+2. 调用 get_episode(episode_id='{episode.id}')，只分析 scene_id='{scene.id}' 的原剧本节拍和台词。
+3. 调用 get_camera_enums，取得合法景别、视角和运镜。
+4. 调用 read_skill_file(skill='sd-storyboard-engine', section='四、工作流程')。
+5. 调用 read_skill_file(skill='sd-storyboard-engine', path='references/storyboard-sheet-template.md')。
+6. 调用 design_storyboard_scene(scene_id='{scene.id}')，让专业执行器生成并保存分镜、每段不超过15秒的 H3 生成段、CLEAN_GRID 故事板和出口帧。
+7. 查看工具返回的节拍覆盖与逐段质检。若失败，依据错误修正；成功后用 list_segments(scene_id='{scene.id}') 复核数量。
+
+禁止绕过 design_storyboard_scene 自己在聊天里虚构完成结果；禁止改写原剧本台词。最后仅汇报技能读取文件、生成段数、镜头数、总时长、节拍覆盖和质检结论。"""
+
+    agent_error: dict[str, Any] | None = None
+    tool_result: dict[str, Any] | None = None
+    done_event: dict[str, Any] | None = None
+    async for event in agent_service.chat_stream(
+        session,
+        user,
+        convo.id,
+        prompt,
+    ):
+        if event.get("type") == "error":
+            agent_error = event
+        elif (
+            event.get("type") == "tool_end"
+            and event.get("name") == "design_storyboard_scene"
+            and event.get("ok")
+        ):
+            value = event.get("result")
+            tool_result = value if isinstance(value, dict) else None
+        elif event.get("type") == "done":
+            done_event = event
+
+    rows = await list_segments(session, scene_id)
+    if agent_error is not None and (not rows or tool_result is None):
+        raise ValidationError(
+            "拆镜智能体执行失败，未生成正式分镜",
+            code=str(agent_error.get("code") or "storyboard_agent_failed"),
+            detail=str(agent_error.get("message") or "未知错误"),
+            hint=str(agent_error.get("hint") or "查看右侧运行日志后重试本场"),
+        )
+    if not rows or tool_result is None:
+        raise ValidationError(
+            "拆镜智能体没有调用专业拆镜工具，未写入任何分镜",
+            code="storyboard_agent_no_output",
+            hint="查看智能体会话中的工具调用记录后重试本场",
+        )
+
+    bad_storyboards = [
+        item.segment_no
+        for item in rows
+        if not isinstance((item.seven_seg_json or {}).get("storyboard"), dict)
+        or not (item.seven_seg_json or {}).get("clean_grid_prompt")
+    ]
+    invalid_durations = [
+        item.segment_no
+        for item in rows
+        if int(item.target_duration_s or 0) not in (4, 5, 6, 8, 10, 12, 15)
+    ]
+    qc_failures: list[dict[str, Any]] = []
+    for item in rows:
+        report = await qc_segment(session, item.id)
+        if report.get("qc_status") == "fail":
+            qc_failures.append(
+                {
+                    "segment_no": item.segment_no,
+                    "issues": report.get("issues") or [],
+                }
+            )
+    coverage = await beat_coverage(session, episode.id)
+    current_coverage = next(
+        (
+            item
+            for item in coverage.get("scenes", [])
+            if item.get("scene_id") == scene_id
+        ),
+        None,
+    )
+    coverage_ready = bool(current_coverage and current_coverage.get("ready"))
+    if bad_storyboards or invalid_durations or qc_failures or not coverage_ready:
+        raise ValidationError(
+            "拆镜智能体产物未通过最终门禁",
+            code="storyboard_agent_output_invalid",
+            detail={
+                "missing_storyboard_segments": bad_storyboards,
+                "invalid_duration_segments": invalid_durations,
+                "qc_failures": qc_failures,
+                "coverage": current_coverage,
+            },
+            hint="运行日志保留了智能体会话和专业工具结果，可据此重试",
+        )
+
+    shots = sum(len(item.shots) for item in rows)
+    duration = sum(int(item.target_duration_s or 0) for item in rows)
+    activity_log.record(
+        "storyboard",
+        f"拆镜智能体完成 · 第{episode.episode_no}集第{scene.scene_no}场",
+        f"{len(rows)} 个 H3 生成段 · {shots} 个镜头 · {duration} 秒 · 已保存故事板提示词",
+        status="ok",
+        meta={
+            "agent_session_id": convo.id,
+            "loaded_files": (done_event or {}).get("loaded_files") or [],
+            "tool_calls": (done_event or {}).get("tool_calls"),
+            "segments": len(rows),
+            "shots": shots,
+            "duration_s": duration,
+            "coverage_ready": coverage_ready,
+            "agent_report_error": agent_error,
+        },
+        project_id=project.id,
+    )
+    return {
+        "created": True,
+        "scene_id": scene_id,
+        "agent_session_id": convo.id,
+        "segment_id": rows[0].id,
+        "segment_ids": [item.id for item in rows],
+        "segments": len(rows),
+        "shots": shots,
+        "duration_s": duration,
+        "coverage_ready": coverage_ready,
+        "engine": "agent+sd-storyboard-engine",
+        "skill_version": "7.4.26",
+        "loaded_files": (done_event or {}).get("loaded_files") or [],
+    }
+
+
+async def scene_video_plan(
+    session: AsyncSession, owner_id: str, scene_id: str
+) -> dict[str, Any]:
+    """场次成片方案：把这一场的人物 / 场景 / 道具 / 机位串成一份七段式投喂稿。
+
+    返回：段与镜头、编译后的七段式文本、机位质检、以及三类设定各自的锚点与设定图。
+    """
+    scene = await session.get(ScriptScene, scene_id)
+    if scene is None:
+        raise NotFound("场不存在", code="scene_not_found")
+    episode = await session.get(ScriptEpisode, scene.episode_id)
+    if episode is None:
+        raise NotFound("集不存在", code="episode_not_found")
+    project = await project_service.get_project(session, owner_id, episode.project_id)
+
+    # 没拆镜就只报「需要拆镜」，不擅自建段 —— 建段是写操作，交给明确的「自动拆镜」动作
+    segs = await list_segments(session, scene_id)
+    if not segs:
+        return {
+            "scene_id": scene_id,
+            "scene_no": scene.scene_no,
+            "episode_id": episode.id,
+            "segment": None,
+            "segments": [],
+            "shots": [],
+            "plan": None,
+            "need_storyboard": True,
+            "subjects": {
+                "characters": [],
+                "scene": {
+                    "location": str(scene.location or ""),
+                    "int_ext": str(scene.int_ext or ""),
+                    "time_of_day": str(scene.time_of_day or ""),
+                    "anchor": "@SCN-001",
+                },
+                "props": [],
+            },
+            "assets": {},
+            "limits": {"max_segment_seconds": MAX_SEGMENT_SECONDS},
+        }
+    seg = segs[0]
+
+    # 故事板图按“生成段”挂载：一段一张 CLEAN_GRID，多面板只表示动作相位。
+    # 它是 H3 Ref2VA 参考图，不是首帧；首帧要用单独的起始画面。
+    storyboard_asset_map: dict[str, dict[str, Any]] = {}
+    seg_ids = [item.id for item in segs]
+    storyboard_assets = await session.scalars(
+        select(Asset)
+        .where(
+            Asset.project_id == project.id,
+            Asset.target_kind == "storyboard",
+            Asset.target_id.in_(seg_ids),
+            Asset.status == "ready",
+        )
+        .order_by(Asset.created_at.desc())
+    )
+    for asset in storyboard_assets:
+        if not asset.target_id or asset.target_id in storyboard_asset_map:
+            continue
+        raw_url, thumb_url = asset_service.signed_urls(asset)
+        storyboard_asset_map[asset.target_id] = {
+            "asset_id": asset.id,
+            "url": raw_url,
+            "thumb_url": thumb_url,
+        }
+
+    anchors = await script_service.subject_anchors(session, project.id)
+
+    # 本场用到的三类设定 + 各自的设定图资产
+    cast_by_name = {c["name"]: c for c in anchors["characters"]}
+    scene_anchor = anchors["by_scene"].get(str(scene.location or ""), "@SCN-001")
+
+    characters_out = []
+    for name in list(scene.characters_json or []):
+        nm = str(name).strip()
+        if not nm:
+            continue
+        c = cast_by_name.get(nm) or {}
+        characters_out.append(
+            {
+                "name": nm,
+                "anchor": c.get("anchor", ""),
+                "desc": c.get("desc", ""),
+                "role": c.get("role", ""),
+            }
+        )
+
+    props_out = []
+    for p in anchors["props"]:
+        if int(p.get("scene_no") or 0) != int(scene.scene_no or 0):
+            continue
+        props_out.append(
+            {"name": p["name"], "anchor": p["anchor"], "desc": p.get("desc", "")}
+        )
+
+    scene_out = {
+        "location": str(scene.location or ""),
+        "int_ext": str(scene.int_ext or ""),
+        "time_of_day": str(scene.time_of_day or ""),
+        "anchor": scene_anchor,
+    }
+
+    # 设定图：按锚点码找同项目下的资产
+    wanted = [c["anchor"] for c in characters_out if c["anchor"]]
+    wanted += [p["anchor"] for p in props_out if p["anchor"]]
+    if scene_anchor:
+        wanted.append(scene_anchor)
+    asset_map: dict[str, dict[str, Any]] = {}
+    if wanted:
+        rows = await session.scalars(
+            select(Asset)
+            .where(
+                Asset.project_id == project.id,
+                Asset.anchor_code.in_(wanted),
+                Asset.status == "ready",
+            )
+            .order_by(Asset.created_at.desc())
+        )
+        for a in rows:
+            if a.anchor_code and a.anchor_code not in asset_map:
+                asset_map[a.anchor_code] = {
+                    "asset_id": a.id,
+                    "url": None,
+                    "thumb_url": None,
+                }
+
+    from app.domain.services import asset_service
+
+    for code in list(asset_map):
+        a = await asset_service.get_asset(session, asset_map[code]["asset_id"])
+        urls = asset_service.signed_urls(a)
+        asset_map[code] = {
+            "asset_id": a.id,
+            "url": urls[0],
+            "thumb_url": urls[1],
+        }
+
+    def _shot_out(x: Any) -> dict[str, Any]:
+        return {
+            "shot_no": x.shot_no,
+            "beat_start": x.beat_start,
+            "beat_end": x.beat_end,
+            "duration_s": x.duration_s,
+            "shot_size": x.shot_size,
+            "camera_view": x.camera_view,
+            "camera_move": x.camera_move,
+            "anchor_character": x.anchor_character,
+            "action": x.action,
+            "dialogue": x.dialogue,
+            "tone": x.tone,
+            "keyframe_asset_id": x.keyframe_asset_id,
+        }
+
+    # 一场可能拆成多段（单段上限 15 秒），每段各自一份七段式、各自一条视频
+    segment_plans: list[dict[str, Any]] = []
+    for sg in segs:
+        compiled = await compile_segment(session, owner_id, sg.id)
+        cached = sg.seven_seg_json or {}
+        storyboard = cached.get("storyboard") if isinstance(cached.get("storyboard"), dict) else None
+        segment_plans.append(
+            {
+                "id": sg.id,
+                "segment_no": sg.segment_no,
+                "beat_start": sg.beat_start,
+                "beat_end": sg.beat_end,
+                "target_duration_s": sg.target_duration_s,
+                "ratio": sg.ratio,
+                "model": sg.model,
+                "render_asset_id": sg.render_asset_id,
+                "shots": [_shot_out(x) for x in sorted(sg.shots, key=lambda y: y.shot_no)],
+                "storyboard": (
+                    {
+                        "layout": str(storyboard.get("layout") or ""),
+                        "panel_count": int(storyboard.get("panel_count") or 0),
+                        "panels": storyboard.get("panels") or [],
+                        "entrance_frame": storyboard.get("entrance_frame") or {},
+                        "exit_frame": storyboard.get("exit_frame") or {},
+                        "clean_grid_prompt": str(storyboard.get("clean_grid_prompt") or "")[:7000],
+                        "asset": storyboard_asset_map.get(sg.id),
+                    }
+                    if storyboard
+                    else None
+                ),
+                "plan": {
+                    "text": compiled.get("text", ""),
+                    "chars": compiled.get("chars", 0),
+                    "sections": compiled.get("sections", []),
+                    "issues": compiled.get("issues", []),
+                    "shape_issues": compiled.get("shape_issues", []),
+                    "qc_status": compiled.get("qc_status", "warn"),
+                },
+            }
+        )
+
+    return {
+        "scene_id": scene_id,
+        "scene_no": scene.scene_no,
+        "episode_id": episode.id,
+        "segment": {
+            "id": seg.id,
+            "segment_no": seg.segment_no,
+            "beat_start": seg.beat_start,
+            "beat_end": seg.beat_end,
+            "target_duration_s": seg.target_duration_s,
+            "ratio": seg.ratio,
+            "model": seg.model,
+            "render_asset_id": seg.render_asset_id,
+        },
+        "segments": segment_plans,
+        "shots": segment_plans[0]["shots"],
+        "plan": segment_plans[0]["plan"],
+        "subjects": {
+            "characters": characters_out,
+            "scene": scene_out,
+            "props": props_out,
+        },
+        "assets": asset_map,
+        "limits": {"max_segment_seconds": MAX_SEGMENT_SECONDS},
+    }
+
+
+# ---------------- 段缝衔接（尾帧锚定法） ----------------
+
+
+def _shot_view(x: Any) -> seam_rules.SegmentShotView:
+    return seam_rules.SegmentShotView(
+        shot_no=int(x.shot_no or 0),
+        shot_size=str(x.shot_size or ""),
+        camera_view=str(x.camera_view or ""),
+        camera_move=str(x.camera_move or ""),
+        duration_s=float(x.duration_s or 0),
+        action=str(x.action or ""),
+        dialogue=str(x.dialogue or ""),
+        anchor_character=str(x.anchor_character or ""),
+    )
+
+
+def _seg_bg_anchors(scene: ScriptScene, seg_chars: list[str]) -> dict[str, str]:
+    """按场推导每名人物的背景锚点，返回 {人名: 锚点描述}。
+
+    与 compile_segment 同口径（bg_anchors.derive_for_scene），保证段缝报告
+    与编译产物一致。seg_chars 是该段在场人物（节拍角色优先）。
+    """
+    manual = list(scene.bg_anchor_json or []) or []
+    names = seg_chars or [str(c).strip() for c in (scene.characters_json or [])]
+    rows = bg_anchors_mod.derive_for_scene(
+        location=str(scene.location or ""),
+        int_ext=str(scene.int_ext or ""),
+        time_of_day=str(scene.time_of_day or ""),
+        character_names=[str(c).strip() for c in names if str(c).strip()],
+        manual=manual,
+    )
+    return {r["name"]: r["anchor"] for r in rows if r.get("name") and r.get("anchor")}
+
+
+def _compiled_last_shot_action(seg: StoryboardSegment) -> str:
+    """取该段编译缓存（seven_seg_json）里的末镜 action。
+
+    编译产物会往末镜 action 追加「背景锚点锁定」与「D 锁收束+定格」，
+    但库里的 StoryboardShot.action 字段没有被回写 —— 段缝报告若直接读
+    shot.action 会永远看不到锚点锁定，S5b 就误报。
+    """
+    cached = seg.seven_seg_json or {}
+    text = cached.get("compiled_text") or ""
+    if not text:
+        return ""
+    # 从七段式文本里抓最后一行 [镜头N]
+    for line in reversed(text.splitlines()):
+        if line.startswith("[镜头"):
+            return line
+    return ""
+
+
+async def scene_seam_report(
+    session: AsyncSession, owner_id: str, scene_id: str
+) -> dict[str, Any]:
+    """一场之内的段缝衔接报告。
+
+    返回相邻段的接缝关系：末镜终点景别 → 首镜起点景别、落差级数、
+    接缝式别、尾帧（SEAM）登记状态、段缝质检问题。
+    """
+    scene = await session.get(ScriptScene, scene_id)
+    if scene is None:
+        raise NotFound("场次不存在", code="scene_not_found")
+    episode = await session.get(ScriptEpisode, scene.episode_id)
+    if episode is None:
+        raise NotFound("剧集不存在", code="episode_not_found")
+    project = await project_service.get_project(session, owner_id, episode.project_id)
+    locks = project.locks_json or {}
+    splice_mode = str(locks.get("splice_mode") or "hard_cut")
+
+    segs = await list_segments(session, scene_id)
+    if not segs:
+        return {
+            "scene_id": scene_id,
+            "scene_no": scene.scene_no,
+            "splice_mode": splice_mode,
+            "seams": [],
+            "segments": [],
+        }
+
+    # 各段的在场人物（取该段覆盖节拍里出现过的角色）
+    beats = await session.scalars(
+        select(ScriptBeat).where(ScriptBeat.scene_id == scene_id)
+    )
+    beat_chars: dict[int, list[str]] = {}
+    for b in beats:
+        beat_chars[int(b.beat_no)] = [str(c) for c in (b.characters_json or [])]
+
+    def seg_chars(sg: StoryboardSegment) -> list[str]:
+        out: list[str] = []
+        for sh in sg.shots:
+            for n in range(int(sh.beat_start or 0), int(sh.beat_end or 0) + 1):
+                for c in beat_chars.get(n, []):
+                    if c and c not in out:
+                        out.append(c)
+        if not out:
+            out = [str(c) for c in (scene.characters_json or []) if str(c).strip()]
+        return out
+
+    # 已登记的尾帧截帧（SEAM）：target_kind='seam'，target_id=段 id
+    seam_rows, _ = await asset_service.list_assets(
+        session,
+        project.id,
+        target_kind="seam",
+        limit=100,
+    )
+    seam_assets = {a.target_id: a for a in seam_rows if a.target_id}
+
+    seg_out: list[dict[str, Any]] = []
+    for sg in segs:
+        asset = seam_assets.get(sg.id)
+        seg_out.append(
+            {
+                "id": sg.id,
+                "segment_no": sg.segment_no,
+                "beat_start": sg.beat_start,
+                "beat_end": sg.beat_end,
+                "target_duration_s": sg.target_duration_s,
+                "ratio": sg.ratio,
+                "render_asset_id": sg.render_asset_id,
+                "shot_count": len(sg.shots),
+                "characters": seg_chars(sg),
+                "bg_anchors": _seg_bg_anchors(scene, seg_chars(sg)),
+                "seam_asset_id": asset.id if asset else None,
+                "seam_thumb_url": asset_service.signed_urls(asset)[1] if asset else None,
+            }
+        )
+
+    # 相邻段接缝
+    seams: list[dict[str, Any]] = []
+    for i in range(len(segs) - 1):
+        prev_sg = segs[i]
+        next_sg = segs[i + 1]
+        prev_shots = sorted(prev_sg.shots, key=lambda x: x.shot_no)
+        next_shots = sorted(next_sg.shots, key=lambda x: x.shot_no)
+        if not prev_shots or not next_shots:
+            continue
+        prev_chars = seg_chars(prev_sg)
+        next_chars = seg_chars(next_sg)
+        prev_bg = _seg_bg_anchors(scene, prev_chars)
+        next_bg = _seg_bg_anchors(scene, next_chars)
+        # 末镜行文本：优先取编译缓存（含锚点锁定 + D 锁后缀），库里 action 没这些
+        prev_last_action = _compiled_last_shot_action(prev_sg)
+        seam = seam_rules.SeamView(
+            prev_segment_no=int(prev_sg.segment_no or 0),
+            prev_last_shot=_shot_view(prev_shots[-1]),
+            prev_characters=prev_chars,
+            next_segment_no=int(next_sg.segment_no or 0),
+            next_first_shot=_shot_view(next_shots[0]),
+            next_characters=next_chars,
+            splice_mode=splice_mode,
+            prev_bg_anchors=prev_bg,
+            next_bg_anchors=next_bg,
+            prev_last_shot_action=prev_last_action,
+        )
+        rep = seam_rules.seam_report(seam)
+        # 尾帧登记状态：上一段的 SEAM 截帧有没有登记
+        prev_asset = seam_assets.get(prev_sg.id)
+        rep["seam_ready"] = bool(prev_asset)
+        rep["seam_asset_id"] = prev_asset.id if prev_asset else None
+        rep["seam_thumb_url"] = (
+            asset_service.signed_urls(prev_asset)[1] if prev_asset else None
+        )
+        rep["prev_render_asset_id"] = prev_sg.render_asset_id
+        seams.append(rep)
+
+    return {
+        "scene_id": scene_id,
+        "scene_no": scene.scene_no,
+        "splice_mode": splice_mode,
+        "splice_label": next(
+            (m["label"] for m in splice_modes.SPLICE_MODES if m["key"] == splice_mode),
+            splice_mode,
+        ),
+        "splice_note": splice_modes.seam_directive(splice_mode).note,
+        "segments": seg_out,
+        "seams": seams,
+    }
+
+
+async def register_seam_frame(
+    session: AsyncSession,
+    owner: Any,
+    project_id: str,
+    segment_id: str,
+    *,
+    filename: str,
+    mime: str,
+    stream: Any,
+) -> dict[str, Any]:
+    """登记一段的尾帧截帧（图SEAM-{段号}）。
+
+    尾帧锚定法第 2 步：截取上一段视频的真实末帧，作为下一段的画面依据。
+    服务端不解视频 —— 抽帧在浏览器端做（`<video>` + canvas），这里只落库登记。
+    """
+    seg = await get_segment(session, segment_id)
+    if seg.project_id != project_id:
+        raise ValidationError("段不属于该项目")
+    asset = await asset_service.upload_asset(
+        session,
+        owner,
+        project_id,
+        filename=filename,
+        mime=mime,
+        stream=stream,
+        role="seam",
+        name=f"段{seg.segment_no}尾帧",
+        anchor_code=f"SEAM-{seg.segment_no:02d}",
+        target_kind="seam",
+        target_id=seg.id,
+    )
+    return asset_service.asset_out(asset)
+
+
+# ---------------- 编译 ----------------
+
+
+def _shot_to_dict(x: Any) -> dict[str, Any]:
+    """ORM 镜头 → 纯 dict（编译时可改副本，不动库里的原对象）。"""
+    return {
+        "shot_no": x.shot_no,
+        "beat_start": x.beat_start,
+        "beat_end": x.beat_end,
+        "duration_s": x.duration_s,
+        "shot_size": x.shot_size,
+        "camera_view": x.camera_view,
+        "camera_move": x.camera_move,
+        "anchor_character": x.anchor_character,
+        "action": x.action or "",
+        "dialogue": x.dialogue or "",
+        "tone": x.tone or "",
+        "sound": x.sound or "",
+        "light": x.light or "",
+    }
+
+
+async def compile_segment(
+    session: AsyncSession, owner_id: str, segment_id: str
+) -> dict[str, Any]:
+    seg = await get_segment(session, segment_id)
+    project = await project_service.get_project(session, owner_id, seg.project_id)
+    scene = await session.get(ScriptScene, seg.scene_id)
+    locks = project.locks_json or {}
+    cached = seg.seven_seg_json or {}
+
+    # 手填优先；auto_anchor_version < 2 说明旧版自动锚点还在缓存里，别当真手动值
+    auto_v = int(cached.get("auto_anchor_version") or 0)
+    manual_characters = cached.get("characters") if auto_v >= 2 else None
+    manual_scenes = cached.get("scenes_assets") if auto_v >= 2 else None
+
+    # 角色锚点：手填优先，否则按全剧锚点表自动生成（@CHR-001 起）
+    anchors = await script_service.subject_anchors(session, seg.project_id)
+    cast_by_name = {c["name"]: c for c in anchors["characters"]}
+    if manual_characters:
+        characters = manual_characters
+    else:
+        auto_chars: list[dict[str, str]] = []
+        for i, name in enumerate(scene.characters_json if scene else [], 1):
+            nm = str(name).strip()
+            if not nm:
+                continue
+            anchor = anchors["by_character"].get(nm, f"@CHR-{i:03d}")
+            desc = str((cast_by_name.get(nm) or {}).get("desc") or "")
+            auto_chars.append(
+                {"anchor": anchor, "desc": f"{nm}：{desc}" if desc else f"{nm}（在场）"}
+            )
+        characters = auto_chars
+
+    # 场景资产（@SCN / @PRP）：手填优先，否则自动带出该场出现的道具
+    scene_anchor = anchors["by_scene"].get(
+        str(scene.location or "") if scene else "", "@SCN-001"
+    )
+    if manual_scenes:
+        scenes_assets = manual_scenes
+    else:
+        scenes_assets = [
+            {
+                "anchor": p["anchor"],
+                "desc": f"{p['name']}：{p['desc']}" if p.get("desc") else p["name"],
+            }
+            for p in anchors["props"]
+            if scene is not None and int(p.get("scene_no") or 0) == int(scene.scene_no or 0)
+        ]
+
+    blocking = cached.get("blocking") or {}
+
+    # ---- 背景锚点锁：站位声明自动带锚点（人相对背景不动） ----
+    # 权威：segment-splicing.md §背景锚点锁 —— 站位声明每人绑定身后最可辨识背景物，
+    # 禁「背景不变」泛化词。手填 blocking.positions 优先；没手填才自动生成。
+    bg_manual = list(scene.bg_anchor_json if scene else []) or []
+    bg_anchors = bg_anchors_mod.derive_for_scene(
+        location=str(scene.location or "") if scene else "",
+        int_ext=str(scene.int_ext or "") if scene else "",
+        time_of_day=str(scene.time_of_day or "") if scene else "",
+        character_names=[str(c).strip() for c in (scene.characters_json or []) if str(c).strip()],
+        manual=bg_manual,
+    )
+    # 补人物 desc（cast 设定）进 anchors，供 blocking_lines 拼接
+    for a in bg_anchors:
+        nm = a["name"]
+        a["desc"] = str((cast_by_name.get(nm) or {}).get("desc") or "")
+    if not (blocking.get("positions") or []) and bg_anchors:
+        blocking = {**blocking, "positions": bg_anchors_mod.blocking_lines(bg_anchors)}
+
+    # ---- D 锁：段缝衔接四模式真正生效 ----
+    # 选了就必须体现在画面里：① 末镜加收束+定格 ②③④ 段缝换机位。
+    # 规则本身不写进正文（技能铁律 C12），只在编译期翻译成画面语言。
+    splice_mode = str(locks.get("splice_mode") or "hard_cut")
+    directive = splice_modes.seam_directive(splice_mode)
+
+    compile_shots = [_shot_to_dict(x) for x in sorted(seg.shots, key=lambda y: y.shot_no)]
+    directive_note = ""
+    if compile_shots:
+        last = compile_shots[-1]
+        # 背景锚点锁定先行（末镜行写「背景锚点：…，方位与比例不变」）
+        # 再叠加 D 锁收束+定格后缀 —— 顺序：动作 → 锚点锁定 → 收束定格
+        if bg_anchors:
+            bg_mode = {
+                "last_frame_hold": "hold",
+                "hard_cut": "cut",
+                "empty_shot": "empty",
+                "creative": "creative",
+            }.get(splice_mode, "cut")
+            bg_suffix = bg_anchors_mod.last_shot_suffix(bg_anchors, mode=bg_mode)
+            if bg_suffix:
+                last["action"] = (
+                    f"{last.get('action') or ''}；{bg_suffix}"
+                ).strip("；")
+        if directive.last_shot_suffix:
+            last["action"] = (
+                f"{last.get('action') or ''}；{directive.last_shot_suffix}"
+            ).strip("；")
+            directive_note = directive.note
+
+    result = seven_seg.compile_segment(
+        segment=seg,
+        shots=compile_shots,
+        locks=locks,
+        scene=scene,
+        characters=characters,
+        scenes_assets=scenes_assets,
+        blocking=blocking,
+        sound_design=str(cached.get("sound_design") or ""),
+        style_phrase=str(locks.get("style_phrase") or ""),
+        model_version=seg.model or str(locks.get("model_version") or ""),
+        scene_anchor=scene_anchor,
+    )
+    payload = result.to_dict()
+
+    # 编译即质检：机位 + 七段式形制 一起出
+    shot_issues = camera_rules.validate_shots(seg.shots, float(seg.target_duration_s))
+    text_issues = [
+        camera_rules.Issue(
+            rule=str(i.get("rule", "M8")),
+            severity=i.get("severity", "warn"),
+            message=str(i.get("message", "")),
+            hint=str(i.get("hint", "")),
+        )
+        for i in payload["issues"]
+    ]
+    issues = shot_issues + text_issues
+    payload["shape_issues"] = seven_seg.check_shape(payload["text"])
+    # 机位问题（M1~M6）也要进 issues —— 不然调用方只看到字数问题，看不到「这段镜头有问题」
+    payload["text_issues"] = text_issues
+    payload["issues"] = issues
+    payload["qc_status"] = camera_rules.worst_severity(issues)
+    # D 锁信息：选了哪个模式、末镜加了什么、给用户的说明
+    payload["splice_mode"] = splice_mode
+    payload["splice_directive"] = {
+        "mode": splice_mode,
+        "label": next(
+            (m["label"] for m in splice_modes.SPLICE_MODES if m["key"] == splice_mode), ""
+        ),
+        "note": directive.note or directive_note,
+        "last_shot_suffix": directive.last_shot_suffix,
+        "require_camera_change": directive.require_camera_change,
+        "need_empty_shot": directive.need_empty_shot,
+    }
+    # 背景锚点锁：本段每名人物的身后背景物（前端展示 + 跨段比对）
+    payload["bg_anchors"] = [
+        {"name": a["name"], "anchor": a["anchor"], "light": a.get("light", "")}
+        for a in bg_anchors
+    ]
+
+    # 回写缓存：自动锚点不写进 characters/scenes_assets（那两栏留给手填），
+    # 只留编译产物 + 版本号，这样剧本改了锚点表能自动跟上。
+    seg.qc_status = payload["qc_status"]
+    keep = {k: v for k, v in cached.items() if auto_v >= 2 or k not in ("characters", "scenes_assets")}
+    keep["auto_anchor_version"] = 2
+    keep["compiled_text"] = payload["text"]
+    keep["chars"] = payload["chars"]
+    seg.seven_seg_json = keep
+    await session.commit()
+
+    return payload
+
+
+async def qc_segment(session: AsyncSession, segment_id: str) -> dict[str, Any]:
+    seg = await get_segment(session, segment_id)
+    issues = camera_rules.validate_shots(seg.shots, float(seg.target_duration_s))
+    status = camera_rules.worst_severity(issues)
+    if seg.qc_status != status:
+        seg.qc_status = status
+        await session.commit()
+    return {
+        "segment_id": seg.id,
+        "segment_no": seg.segment_no,
+        "qc_status": status,
+        "issues": [i.to_dict() for i in issues],
+        "counts": {
+            "fail": sum(1 for i in issues if i.severity == "fail"),
+            "warn": sum(1 for i in issues if i.severity == "warn"),
+            "info": sum(1 for i in issues if i.severity == "info"),
+        },
+    }
+
+
+async def project_of_segment(session: AsyncSession, segment_id: str) -> Project:
+    seg = await get_segment(session, segment_id)
+    project = await session.get(Project, seg.project_id)
+    if project is None:
+        raise NotFound("项目不存在")
+    return project

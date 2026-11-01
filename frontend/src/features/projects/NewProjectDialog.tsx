@@ -1,0 +1,682 @@
+/**
+ * 新建项目：四步向导（选起点 → 定基本盘 → 七道锁 → 确认）。
+ *
+ * 为什么把七道锁搬进创建流程：
+ * 1. 锁是硬门（老漫剧规范）：未锁完不能进剧本层，之前用户建完还要去「概览与锁」补一遍；
+ * 2. 建完项目智能体要立刻开写剧本，锁不全它会被拒 —— 必须在创建时锁死；
+ * 3. 技能由后端自动绑定，用户不需要知道「绑定」这回事。
+ */
+
+import { useEffect, useMemo, useState } from 'react'
+
+import { ApiError, api } from '@/api/client'
+import type { Project, WorkflowTemplate } from '@/api/types'
+
+const RATIOS: { value: string; label: string; box: string }[] = [
+  { value: '9:16', label: '9:16 竖屏', box: 'h-7 w-[15px]' },
+  { value: '16:9', label: '16:9 横屏', box: 'h-[16px] w-7' },
+  { value: '21:9', label: '21:9 宽幕', box: 'h-[13px] w-8' },
+]
+
+const SEGMENTS = [4, 5, 8, 10, 15]
+const TARGETS = [15, 60, 90, 180]
+/** 计划集数快捷档：单集 → 短剧标配 → 长篇；框不住的直接手输 */
+const EPISODES = [1, 3, 6, 12, 24, 40, 60, 100]
+
+const TEMPLATE_ICON: Record<string, string> = {
+  storyboard: 'M4 4h16v10H4zM8 18h8M12 14v4M7 7h4',
+  image2video: 'M3.5 6h10.5v12H3.5zM14 10l6-3v10l-6-3',
+  character: 'M12 4a3.6 3.6 0 1 1 0 7.2 3.6 3.6 0 0 1 0-7.2ZM5 20a7 7 0 0 1 14 0',
+  blank: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z',
+  agent: 'M4 5h16v10H9l-5 4zM8.5 10h.01M12 10h.01M15.5 10h.01',
+}
+
+const FALLBACK_TEMPLATES: WorkflowTemplate[] = [
+  { key: 'storyboard', label: '竖屏短剧三段链', hint: '剧本 → 分镜图 → H3 视频', desc: '', node_count: 3 },
+  { key: 'image2video', label: '图生视频', hint: '一张首帧 → 一段视频', desc: '', node_count: 2 },
+  { key: 'character', label: '角色设定链', hint: '文字人设 → 三视图 → 定妆照', desc: '', node_count: 3 },
+  { key: 'blank', label: '空白画布', hint: '什么也不铺，从零开始', desc: '', node_count: 0 },
+  { key: 'agent', label: '让智能体搭', hint: '说一句需求，它把节点铺好', desc: '', node_count: 0 },
+]
+
+function Glyph({ d, className = 'h-4 w-4' }: { d: string; className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden
+    >
+      <path d={d} />
+    </svg>
+  )
+}
+
+/** 从一句话想法里抠出项目名：取第一句，去掉标点与序号，最多 16 字 */
+function deriveName(idea: string): string {
+  const first = idea.trim().split(/[\n。！？!?；;]/)[0] ?? ''
+  return first.replace(/^[#\s\-*·]+/, '').slice(0, 16).trim()
+}
+
+/** 从想法里抠集数：「40 集」「共40集」「40 集竖屏」都认；抠不到返回 null */
+function deriveEpisodes(idea: string): number | null {
+  const m = idea.match(/(\d{1,3})\s*集/)
+  if (!m) return null
+  const n = Number(m[1])
+  return n >= 1 && n <= 999 ? n : null
+}
+
+const STEPS = ['选起点', '基本盘', '七道锁', '确认']
+
+type Opt = { value: string; label: string; note?: string }
+
+/** 七道锁的选项（与后端 app/domain/locks.py 一一对应） */
+const LOCK_GROUPS: {
+  key: string
+  code: string
+  title: string
+  desc: string
+  options: Opt[]
+}[] = [
+  {
+    key: 'lock_track',
+    code: '〇·0',
+    title: '赛道',
+    desc: '未确认不进入剧本层',
+    options: [
+      { value: 'domestic', label: '国内剧' },
+      { value: 'overseas', label: '海外剧' },
+      { value: 'narrative', label: '解说叙事' },
+      { value: 'other', label: '其他' },
+    ],
+  },
+  {
+    key: 'lock_source',
+    code: '〇·1',
+    title: '素材来源',
+    desc: '原创直接进剧本链',
+    options: [
+      { value: 'original', label: '原创' },
+      { value: 'adaptation', label: '改编' },
+      { value: 'benchmark', label: '对标爆款' },
+      { value: 'hotspot', label: '热点速成' },
+    ],
+  },
+  {
+    key: 'lock_model_version',
+    code: 'A',
+    title: '模型版本',
+    desc: '决定投喂格式与单段上限',
+    options: [
+      { value: 'minimax-h3', label: 'MiniMax H3', note: '单段 4~15s' },
+      { value: 'seedance-2.5', label: 'Seedance 2.5', note: '单段上限 30s' },
+      { value: 'seedance-2.0', label: 'Seedance 2.0', note: '单段上限 15s' },
+    ],
+  },
+  {
+    key: 'lock_delivery',
+    code: 'C',
+    title: '交付形态',
+    desc: 'md 是唯一真相',
+    options: [
+      { value: 'both', label: '两者都交付' },
+      { value: 'board', label: '只要看板' },
+      { value: 'md', label: '只要 markdown' },
+    ],
+  },
+  {
+    key: 'lock_splice_mode',
+    code: 'D',
+    title: '段缝衔接',
+    desc: '多段任务必锁',
+    options: [
+      { value: 'last_frame_hold', label: '末帧定格承接' },
+      { value: 'hard_cut', label: '换机位硬切' },
+      { value: 'empty_shot', label: '空镜过渡' },
+      { value: 'creative', label: '技巧型转场' },
+    ],
+  },
+  {
+    key: 'lock_style_lock',
+    code: 'I',
+    title: '画风',
+    desc: '选定即冻结',
+    options: [
+      { value: 'recommend', label: '按题材推荐', note: '写实照片风' },
+      { value: 'custom', label: '我自己描述' },
+    ],
+  },
+]
+
+export default function NewProjectDialog({
+  onClose,
+  onCreated,
+  initialTemplate = 'storyboard',
+  initialIdea = '',
+}: {
+  onClose: () => void
+  onCreated: (p: Project, meta: { idea: string }) => void
+  initialTemplate?: string
+  initialIdea?: string
+}) {
+  const [step, setStep] = useState(0)
+  const [templates, setTemplates] = useState<WorkflowTemplate[]>(FALLBACK_TEMPLATES)
+  const [template, setTemplate] = useState(initialTemplate)
+  const [idea, setIdea] = useState(initialIdea)
+  const [name, setName] = useState('')
+  const [ratio, setRatio] = useState('9:16')
+  const [segment, setSegment] = useState(5)
+  const [target, setTarget] = useState(90)
+  const [episodeCount, setEpisodeCount] = useState(3)
+  /** 用户手动改过集数后，就不再被想法文本的自动识别覆盖 */
+  const [episodeTouched, setEpisodeTouched] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  // 七道锁的选择值（画幅单独用 ratio 存）
+  const [locks, setLocks] = useState<Record<string, string>>({
+    lock_track: 'domestic',
+    lock_source: 'original',
+    lock_model_version: 'minimax-h3',
+    lock_delivery: 'both',
+    lock_splice_mode: 'last_frame_hold',
+    lock_style_lock: 'recommend',
+  })
+
+  useEffect(() => {
+    void api
+      .get<{ items: WorkflowTemplate[] }>('/workflow-templates')
+      .then((d) => d.items.length && setTemplates(d.items))
+      .catch(() => {
+        /* 后端没起来时用内置兜底，不让建项目这件事卡在第一步 */
+      })
+  }, [])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose, busy])
+
+  const picked = templates.find((t) => t.key === template) ?? templates[0]
+  const segments = Math.max(1, Math.ceil(target / segment))
+  const multi = target > segment
+
+  /** 想法文本变了就试着抠集数；用户手动设过就不抢 */
+  const onIdea = (v: string) => {
+    setIdea(v)
+    if (episodeTouched) return
+    const n = deriveEpisodes(v)
+    if (n !== null) setEpisodeCount(n)
+  }
+
+  const canNext = useMemo(() => {
+    if (step === 0) return Boolean(template)
+    if (step === 1) return name.trim().length > 0
+    return true
+  }, [step, template, name])
+
+  const goNext = () => {
+    if (step === 0) {
+      if (!name.trim()) {
+        const guess = deriveName(idea)
+        setName(guess || '未命名项目')
+      }
+      setStep(1)
+      return
+    }
+    if (step < 3) {
+      setStep((s) => s + 1)
+      return
+    }
+    void submit()
+  }
+
+  const submit = async () => {
+    if (!name.trim()) {
+      setError('项目名不能为空')
+      setStep(1)
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      const created = await api.post<Project>('/projects', {
+        name: name.trim(),
+        description: idea.trim(),
+        target_duration_s: target,
+        episode_count: episodeCount,
+        template,
+        aspect_ratio: ratio,
+        segment_duration: segment,
+        ...locks,
+      })
+      onCreated(created, { idea: idea.trim() })
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '创建失败')
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-4 py-6"
+      onClick={() => !busy && onClose()}
+    >
+      <div
+        className="flex max-h-full w-full max-w-[720px] flex-col overflow-hidden rounded-2xl bg-[#141414] shadow-[0_30px_90px_rgba(0,0,0,0.7)] anim-pop"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* 头：步骤条 */}
+        <div className="flex shrink-0 items-center gap-3 px-5 pb-1 pt-4">
+          <div className="flex items-center gap-1.5">
+            {STEPS.map((s, i) => (
+              <button
+                key={s}
+                onClick={() => i < step && !busy && setStep(i)}
+                disabled={i > step || busy}
+                className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] transition-colors ${
+                  i === step
+                    ? 'bg-white/[0.1] text-ink'
+                    : i < step
+                      ? 'text-ink-dim hover:bg-white/[0.06] hover:text-ink'
+                      : 'text-ink-faint'
+                }`}
+              >
+                <span
+                  className={`flex h-4 w-4 items-center justify-center rounded-full text-[9px] font-mono ${
+                    i === step
+                      ? 'bg-accent text-black'
+                      : i < step
+                        ? 'bg-white/[0.16] text-ink'
+                        : 'bg-white/[0.06] text-ink-faint'
+                  }`}
+                >
+                  {i < step ? '✓' : i + 1}
+                </span>
+                {s}
+              </button>
+            ))}
+          </div>
+          <button
+            className="ml-auto flex h-7 w-7 items-center justify-center rounded-full text-ink-dim transition-colors hover:bg-white/[0.08] hover:text-ink"
+            onClick={onClose}
+            disabled={busy}
+            title="关闭"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" className="h-4 w-4">
+              <path d="m6 6 12 12M18 6 6 18" />
+            </svg>
+          </button>
+        </div>
+
+        {/* 体 */}
+        <div className="min-h-[352px] flex-1 overflow-y-auto px-5 pb-2 pt-3">
+          {step === 0 && (
+            <div className="anim-fade">
+              <h2 className="text-[15px] font-medium">从哪个起点开始？</h2>
+              <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
+                起点决定画布上先铺哪些节点。选错了也不要紧，节点随时能加能删。
+              </p>
+
+              <div className="mt-4 grid grid-cols-2 gap-2">
+                {templates.map((t) => {
+                  const on = t.key === template
+                  return (
+                    <button
+                      key={t.key}
+                      onClick={() => setTemplate(t.key)}
+                      className={`group flex items-start gap-3 rounded-xl px-3 py-3 text-left transition-colors ${
+                        on
+                          ? 'bg-accent/[0.1] ring-1 ring-inset ring-accent/60'
+                          : 'bg-white/[0.04] hover:bg-white/[0.07]'
+                      } ${t.key === 'agent' ? 'col-span-2' : ''}`}
+                    >
+                      <span
+                        className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
+                          on ? 'bg-accent/15 text-accent' : 'bg-white/[0.06] text-ink-dim'
+                        }`}
+                      >
+                        <Glyph d={TEMPLATE_ICON[t.key] ?? TEMPLATE_ICON.blank} />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span className="truncate text-[12.5px] text-ink">{t.label}</span>
+                          {t.node_count > 0 && (
+                            <span className="shrink-0 rounded bg-white/[0.08] px-1 py-px font-mono text-[9px] text-ink-faint">
+                              {t.node_count} 节点
+                            </span>
+                          )}
+                        </span>
+                        <span className="mt-0.5 block text-[11px] leading-relaxed text-ink-faint">
+                          {t.hint}
+                        </span>
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+
+              <label className="mt-4 block">
+                <span className="mb-1.5 flex items-center gap-2 text-[11.5px] text-ink-dim">
+                  一句话想法
+                  <span className="text-[10px] text-ink-faint">可跳过，之后也能改</span>
+                </span>
+                <textarea
+                  className="field"
+                  rows={3}
+                  placeholder="例：民国盗墓短剧，40 集竖屏，每集 90 秒，冷调写实"
+                  value={idea}
+                  onChange={(e) => onIdea(e.target.value)}
+                />
+              </label>
+            </div>
+          )}
+
+          {step === 1 && (
+            <div className="anim-fade">
+              <h2 className="text-[15px] font-medium">基本盘</h2>
+              <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
+                填计划集数：建完项目后智能体会自动写出这么多集剧本。画幅在下一步锁里选。
+              </p>
+
+              <div className="mt-4 space-y-4">
+                <label className="block">
+                  <span className="mb-1.5 block text-[11.5px] text-ink-dim">项目名</span>
+                  <input
+                    className="field"
+                    autoFocus
+                    placeholder="回魂验骨"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && canNext) goNext()
+                    }}
+                  />
+                </label>
+
+                <div>
+                  <span className="mb-1.5 flex items-baseline gap-2 text-[11.5px] text-ink-dim">
+                    单段时长
+                    <span className="text-[10px] text-ink-faint">H3 单段 4~15s，顶满容易漂脸</span>
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {SEGMENTS.map((s) => (
+                      <button
+                        key={s}
+                        onClick={() => {
+                          setSegment(s)
+                          if (target < s) setTarget(s)
+                        }}
+                        className={`h-8 rounded-full px-3.5 font-mono text-[11.5px] transition-colors ${
+                          segment === s
+                            ? 'bg-accent text-black'
+                            : 'bg-white/[0.06] text-ink-dim hover:bg-white/[0.1] hover:text-ink'
+                        }`}
+                      >
+                        {s}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="mb-1.5 block text-[11.5px] text-ink-dim">目标成片时长</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {TARGETS.map((t) => (
+                      <button
+                        key={t}
+                        onClick={() => setTarget(t)}
+                        className={`h-8 rounded-full px-3.5 font-mono text-[11.5px] transition-colors ${
+                          target === t
+                            ? 'bg-accent text-black'
+                            : 'bg-white/[0.06] text-ink-dim hover:bg-white/[0.1] hover:text-ink'
+                        }`}
+                      >
+                        {t}s
+                      </button>
+                    ))}
+                    <input
+                      className="field h-8 w-[88px] !rounded-full text-center font-mono text-[11.5px]"
+                      type="number"
+                      min={1}
+                      max={7200}
+                      value={target}
+                      onChange={(e) => setTarget(Math.max(1, Math.min(7200, Number(e.target.value) || 0)))}
+                    />
+                    <span className="text-[10.5px] text-ink-faint">
+                      ≈ {segments} 段{multi ? ' · 多段任务，D 锁必填' : ' · 单段'}
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <span className="mb-1.5 flex items-baseline gap-2 text-[11.5px] text-ink-dim">
+                    计划集数
+                    <span className="text-[10px] text-ink-faint">想法里写「40 集」会自动带上</span>
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {EPISODES.map((n) => (
+                      <button
+                        key={n}
+                        onClick={() => {
+                          setEpisodeCount(n)
+                          setEpisodeTouched(true)
+                        }}
+                        className={`h-8 rounded-full px-3.5 font-mono text-[11.5px] transition-colors ${
+                          episodeCount === n
+                            ? 'bg-accent text-black'
+                            : 'bg-white/[0.06] text-ink-dim hover:bg-white/[0.1] hover:text-ink'
+                        }`}
+                      >
+                        {n} 集
+                      </button>
+                    ))}
+                    <input
+                      className="field h-8 w-[76px] !rounded-full text-center font-mono text-[11.5px]"
+                      type="number"
+                      min={0}
+                      max={999}
+                      value={episodeCount}
+                      onChange={(e) => {
+                        setEpisodeCount(Math.max(0, Math.min(999, Number(e.target.value) || 0)))
+                        setEpisodeTouched(true)
+                      }}
+                    />
+                    <span className="text-[10.5px] text-ink-faint">
+                      {episodeCount > 0 ? `共 ${episodeCount} 集，建完自动出剧本` : '不自动出剧本'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {step === 2 && (
+            <div className="anim-fade">
+              <h2 className="text-[15px] font-medium">七道锁</h2>
+              <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
+                锁是硬门：锁不全不能进剧本层。这里一次选完，建完项目智能体直接开写。
+              </p>
+
+              <div className="mt-4 space-y-3.5">
+                {LOCK_GROUPS.slice(0, 3).map((g) => (
+                  <div key={g.key}>
+                    <span className="mb-1 flex items-baseline gap-2 text-[11.5px] text-ink-dim">
+                      <span className="font-mono text-[9px] text-accent/80">{g.code}</span>
+                      {g.title}
+                      <span className="text-[10px] text-ink-faint">{g.desc}</span>
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {g.options.map((o) => (
+                        <button
+                          key={o.value}
+                          onClick={() => setLocks((p) => ({ ...p, [g.key]: o.value }))}
+                          className={`h-8 rounded-full px-3 text-[11.5px] transition-colors ${
+                            locks[g.key] === o.value
+                              ? 'bg-accent text-black'
+                              : 'bg-white/[0.06] text-ink-dim hover:bg-white/[0.1] hover:text-ink'
+                          }`}
+                          title={o.note}
+                        >
+                          {o.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+
+                <div>
+                  <span className="mb-1 flex items-baseline gap-2 text-[11.5px] text-ink-dim">
+                    <span className="font-mono text-[9px] text-accent/80">B</span>
+                    画幅
+                    <span className="text-[10px] text-ink-faint">构图/机位/提示词全按它走</span>
+                  </span>
+                  <div className="grid grid-cols-3 gap-2">
+                    {RATIOS.map((r) => {
+                      const on = ratio === r.value
+                      return (
+                        <button
+                          key={r.value}
+                          onClick={() => setRatio(r.value)}
+                          className={`flex h-[56px] flex-col items-center justify-center gap-1 rounded-xl transition-colors ${
+                            on
+                              ? 'bg-accent/[0.1] ring-1 ring-inset ring-accent/60'
+                              : 'bg-white/[0.04] hover:bg-white/[0.07]'
+                          }`}
+                        >
+                          <span
+                            className={`rounded-[3px] ${r.box} ${on ? 'bg-accent/70' : 'bg-white/25'}`}
+                          />
+                          <span className={`text-[11px] ${on ? 'text-ink' : 'text-ink-dim'}`}>
+                            {r.label}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                {LOCK_GROUPS.slice(3).map((g) => (
+                  <div key={g.key}>
+                    <span className="mb-1 flex items-baseline gap-2 text-[11.5px] text-ink-dim">
+                      <span className="font-mono text-[9px] text-accent/80">{g.code}</span>
+                      {g.title}
+                      <span className="text-[10px] text-ink-faint">{g.desc}</span>
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {g.options.map((o) => (
+                        <button
+                          key={o.value}
+                          onClick={() => setLocks((p) => ({ ...p, [g.key]: o.value }))}
+                          className={`h-8 rounded-full px-3 text-[11.5px] transition-colors ${
+                            locks[g.key] === o.value
+                              ? 'bg-accent text-black'
+                              : 'bg-white/[0.06] text-ink-dim hover:bg-white/[0.1] hover:text-ink'
+                          }`}
+                          title={o.note}
+                        >
+                          {o.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {step === 3 && (
+            <div className="anim-fade">
+              <h2 className="text-[15px] font-medium">确认一下</h2>
+              <p className="mt-1 text-[11.5px] leading-relaxed text-ink-dim">
+                {episodeCount > 0 && idea.trim()
+                  ? `建完会立刻调智能体写 ${episodeCount} 集剧本，你在「剧本」页能看到进度。`
+                  : episodeCount > 0
+                    ? `建完会立刻调智能体写 ${episodeCount} 集剧本（没写想法时它按题材自拟）。`
+                    : '建完是 locked 状态。想自动出剧本，回到上一步填计划集数。'}
+              </p>
+
+              <div className="mt-4 overflow-hidden rounded-xl bg-white/[0.04]">
+                {[
+                  ['起点', picked.label],
+                  ['项目名', name || '未命名项目'],
+                  ['集数', episodeCount > 0 ? `${episodeCount} 集` : '未设定'],
+                  ['时长', `${target}s · 每段 ${segment}s ≈ ${segments} 段`],
+                  [
+                    '赛材',
+                    `${LOCK_GROUPS[0].options.find((o) => o.value === locks.lock_track)?.label} / ${
+                      LOCK_GROUPS[1].options.find((o) => o.value === locks.lock_source)?.label
+                    }`,
+                  ],
+                  ['模型', LOCK_GROUPS[2].options.find((o) => o.value === locks.lock_model_version)?.label],
+                  ['画幅', ratio],
+                  [
+                    '交付/段缝',
+                    `${LOCK_GROUPS[3].options.find((o) => o.value === locks.lock_delivery)?.label} / ${
+                      LOCK_GROUPS[4].options.find((o) => o.value === locks.lock_splice_mode)?.label
+                    }`,
+                  ],
+                  ['画风', LOCK_GROUPS[5].options.find((o) => o.value === locks.lock_style_lock)?.label],
+                  ['说明', idea.trim() || '—'],
+                ].map(([k, v], i) => (
+                  <div
+                    key={k}
+                    className={`flex items-start gap-3 px-3.5 py-2 ${i > 0 ? 'border-t border-white/[0.05]' : ''}`}
+                  >
+                    <span className="w-16 shrink-0 text-[11px] text-ink-faint">{k}</span>
+                    <span className="min-w-0 flex-1 text-[12px] leading-relaxed text-ink">{v}</span>
+                  </div>
+                ))}
+              </div>
+
+              <p className="mt-3 text-[11px] leading-relaxed text-ink-faint">
+                七道锁随创建一起提交并冻结；技能（总控 + 编剧 + 资产）由后端自动绑定，无需手动操作。
+              </p>
+            </div>
+          )}
+
+          {error && (
+            <div className="mt-3 rounded-lg bg-bad/10 px-3 py-2 text-[11.5px] text-bad">{error}</div>
+          )}
+        </div>
+
+        {/* 脚 */}
+        <div className="flex shrink-0 items-center gap-2 px-5 py-4">
+          <span className="text-[10.5px] text-ink-faint">
+            {step === 0
+              ? '选好起点后随时可改'
+              : step === 1
+                ? '集数决定智能体写几集'
+                : step === 2
+                  ? '锁随创建一起冻结'
+                  : '创建后可继续调整'}
+          </span>
+          <div className="ml-auto flex items-center gap-2">
+            {step > 0 && (
+              <button
+                className="rounded-full px-3.5 py-1.5 text-[12px] text-ink-dim transition-colors hover:bg-white/[0.07] hover:text-ink"
+                onClick={() => setStep((s) => s - 1)}
+                disabled={busy}
+              >
+                上一步
+              </button>
+            )}
+            <button
+              className="rounded-full bg-white px-4 py-1.5 text-[12.5px] font-medium text-black transition-opacity disabled:opacity-40"
+              onClick={goNext}
+              disabled={busy || !canNext}
+            >
+              {busy ? '创建中…' : step === 3 ? '创建项目' : '下一步'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

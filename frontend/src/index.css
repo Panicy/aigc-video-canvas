@@ -1,0 +1,691 @@
+@import 'tailwindcss';
+
+@theme {
+  /* 参照 liblib.tv：近黑中性色 + 白色主操作 + 青色强调 */
+  --color-canvas: #141414;
+  --color-surface: #1c1c1c;
+  --color-surface-2: #232323;
+  --color-surface-3: #2b2b2b;
+  --color-elevated: #1f1f1f;
+  --color-panel: #1b1b1b;
+  --color-border: rgba(255, 255, 255, 0.1);
+  --color-border-soft: rgba(255, 255, 255, 0.06);
+  --color-ink: #f7f7f7;
+  --color-ink-dim: #a6a6a6;
+  --color-ink-faint: #6e6e6e;
+  --color-accent: #04caf6;
+  --color-accent-soft: #0a3a4a;
+  --color-brand: #ffffff;
+  --color-ok: #3ecf8e;
+  --color-warn: #f5c451;
+  --color-bad: #fb275d;
+
+  --font-sans:
+    -apple-system, system-ui, 'PingFang SC', Inter, 'Noto Sans SC', 'Microsoft YaHei',
+    sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
+
+  --radius-card: 16px;
+  --radius-btn: 8px;
+  --radius-chip: 12px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1,
+  h2,
+  h3 {
+    letter-spacing: -0.01em;
+  }
+
+  ::selection {
+    background-color: color-mix(in oklab, var(--color-accent) 30%, transparent);
+    color: #04131a;
+  }
+
+  input,
+  button,
+  textarea,
+  select {
+    font-family: inherit;
+  }
+
+  /* 细窄暗色滚动条，贴近 liblib 的克制感 */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.24);
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+@layer utilities {
+  /* ---------- 面 ---------- */
+  .card {
+    background-color: var(--color-surface);
+    border: 1px solid var(--color-border-soft);
+    border-radius: var(--radius-card);
+  }
+
+  /* 与页面同色、仅靠 5% 白提亮的浮层（liblib 的主手法） */
+  .card-flat {
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid transparent;
+    border-radius: var(--radius-card);
+  }
+
+  .card-hover {
+    transition:
+      background-color 160ms ease,
+      border-color 160ms ease,
+      transform 160ms ease;
+  }
+
+  .card-hover:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+
+  .panel-dashed {
+    border: 1px dashed rgba(255, 255, 255, 0.14);
+    border-radius: var(--radius-card);
+    background-color: rgba(255, 255, 255, 0.02);
+    transition:
+      border-color 160ms ease,
+      background-color 160ms ease;
+  }
+
+  .panel-dashed:hover {
+    border-color: rgba(255, 255, 255, 0.28);
+    background-color: rgba(255, 255, 255, 0.04);
+  }
+
+  .divider {
+    border-color: var(--color-border-soft);
+  }
+
+  /* ---------- 输入 ---------- */
+  .field {
+    width: 100%;
+    min-width: 0;
+    height: 40px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: #171717;
+    padding: 0 12px;
+    font-size: 14px;
+    color: var(--color-ink);
+    outline: none;
+    transition:
+      border-color 140ms ease,
+      box-shadow 140ms ease,
+      background-color 140ms ease;
+  }
+
+  textarea.field {
+    height: auto;
+    padding: 10px 12px;
+    line-height: 1.6;
+  }
+
+  .field::placeholder {
+    color: var(--color-ink-faint);
+  }
+
+  .field:hover:not(:focus) {
+    border-color: rgba(255, 255, 255, 0.16);
+  }
+
+  .field:focus {
+    border-color: rgba(4, 202, 246, 0.6);
+    box-shadow: 0 0 0 3px rgba(4, 202, 246, 0.16);
+    background-color: #191919;
+  }
+
+  /* 表格内 / 行内紧凑输入：独立类，避免 .field 的 height 覆盖 */
+  .field-sm {
+    min-width: 0;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: #171717;
+    padding: 0.25rem 0.4rem;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--color-ink);
+    outline: none;
+    transition: border-color 120ms ease;
+  }
+
+  .field-sm::placeholder {
+    color: var(--color-ink-faint);
+  }
+
+  .field-sm:focus {
+    border-color: rgba(4, 202, 246, 0.55);
+  }
+
+  /* 搜索胶囊 */
+  .field-pill {
+    width: 100%;
+    min-width: 0;
+    height: 40px;
+    border-radius: 9999px;
+    border: 1px solid transparent;
+    background-color: #171717;
+    padding: 0 44px 0 16px;
+    font-size: 13px;
+    color: var(--color-ink);
+    outline: none;
+    transition:
+      border-color 140ms ease,
+      background-color 140ms ease;
+  }
+
+  .field-pill::placeholder {
+    color: var(--color-ink-faint);
+  }
+
+  .field-pill:focus {
+    border-color: rgba(255, 255, 255, 0.16);
+    background-color: #1a1a1a;
+  }
+
+  /* ---------- 按钮 ---------- */
+  .btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    height: 36px;
+    border-radius: var(--radius-btn);
+    background-color: #fff;
+    padding: 0 14px;
+    font-size: 13px;
+    font-weight: 500;
+    color: #0a0a0a;
+    white-space: nowrap;
+    transition:
+      background-color 140ms ease,
+      transform 140ms ease,
+      opacity 140ms ease;
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background-color: #e6e6e6;
+  }
+
+  .btn-primary:active:not(:disabled) {
+    transform: scale(0.985);
+  }
+
+  .btn-primary:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    height: 36px;
+    border-radius: var(--radius-btn);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: rgba(255, 255, 255, 0.06);
+    padding: 0 14px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--color-ink);
+    white-space: nowrap;
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease;
+  }
+
+  .btn-secondary:hover:not(:disabled) {
+    background-color: rgba(255, 255, 255, 0.1);
+    border-color: rgba(255, 255, 255, 0.16);
+  }
+
+  .btn-secondary:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    height: 30px;
+    border-radius: 6px;
+    padding: 0 10px;
+    font-size: 13px;
+    color: var(--color-ink-dim);
+    transition:
+      background-color 140ms ease,
+      color 140ms ease;
+  }
+
+  .btn-ghost:hover:not(:disabled) {
+    background-color: rgba(255, 255, 255, 0.07);
+    color: var(--color-ink);
+  }
+
+  .btn-danger-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 30px;
+    border-radius: 6px;
+    padding: 0 10px;
+    font-size: 13px;
+    color: var(--color-ink-dim);
+    transition:
+      background-color 140ms ease,
+      color 140ms ease;
+  }
+
+  .btn-danger-ghost:hover:not(:disabled) {
+    background-color: color-mix(in oklab, var(--color-bad) 14%, transparent);
+    color: var(--color-bad);
+  }
+
+  /* 小标签 / 状态徽标 */
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: rgba(255, 255, 255, 0.05);
+    padding: 1px 6px;
+    font-size: 10px;
+    line-height: 16px;
+    color: var(--color-ink-dim);
+    white-space: nowrap;
+  }
+
+  .tag-accent {
+    border-color: rgba(4, 202, 246, 0.35);
+    background-color: rgba(4, 202, 246, 0.12);
+    color: #6fe3ff;
+  }
+
+  .tag-ok {
+    border-color: rgba(62, 207, 142, 0.35);
+    background-color: rgba(62, 207, 142, 0.12);
+    color: #7ee6b7;
+  }
+
+  .tag-warn {
+    border-color: rgba(245, 196, 81, 0.35);
+    background-color: rgba(245, 196, 81, 0.12);
+    color: #f7d489;
+  }
+
+  .tag-bad {
+    border-color: rgba(251, 39, 93, 0.35);
+    background-color: rgba(251, 39, 93, 0.12);
+    color: #ff809f;
+  }
+
+  /* 胶囊：liblib 顶栏与筛选器 */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    height: 28px;
+    border-radius: 9999px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background-color: rgba(255, 255, 255, 0.05);
+    padding: 0 10px;
+    font-size: 12px;
+    color: var(--color-ink-dim);
+    white-space: nowrap;
+    transition:
+      background-color 140ms ease,
+      color 140ms ease;
+  }
+
+  .pill:hover {
+    background-color: rgba(255, 255, 255, 0.09);
+    color: var(--color-ink);
+  }
+
+  .pill-active {
+    background-color: #fff;
+    border-color: transparent;
+    color: #0a0a0a;
+  }
+
+  .pill-active:hover {
+    background-color: #e6e6e6;
+    color: #0a0a0a;
+  }
+
+  /* 分区标题（16px/500，和 liblib 的「特色功能」一致） */
+  .section-title {
+    font-size: 16px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: var(--color-ink);
+  }
+
+  .section-hint {
+    font-size: 12px;
+    color: var(--color-ink-dim);
+  }
+
+  /* 极淡的青色氛围光，替代原来的 grain */
+  .grain {
+    background-image:
+      radial-gradient(
+        circle at 18% 8%,
+        color-mix(in oklab, var(--color-accent) 10%, transparent),
+        transparent 42%
+      ),
+      radial-gradient(circle at 82% 0%, rgba(255, 255, 255, 0.05), transparent 38%);
+  }
+
+  .dot-grid {
+    background-image: radial-gradient(rgba(255, 255, 255, 0.09) 1px, transparent 1px);
+    background-size: 22px 22px;
+  }
+
+  /* 骨架/加载 */
+  .skeleton {
+    background: linear-gradient(
+      90deg,
+      rgba(255, 255, 255, 0.05) 25%,
+      rgba(255, 255, 255, 0.09) 37%,
+      rgba(255, 255, 255, 0.05) 63%
+    );
+    background-size: 400% 100%;
+    animation: skeleton-shine 1.4s ease infinite;
+    border-radius: 8px;
+  }
+
+  @keyframes skeleton-shine {
+    0% {
+      background-position: 100% 50%;
+    }
+    100% {
+      background-position: 0 50%;
+    }
+  }
+}
+
+/* ---------- React Flow：对齐 liblib 的暗色极简 ---------- */
+.react-flow__controls {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(27, 27, 27, 0.92);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+
+.react-flow__controls-button {
+  width: 30px;
+  height: 30px;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
+  color: #f7f7f7;
+}
+
+.react-flow__controls-button:last-child {
+  border-right: 0;
+}
+
+.react-flow__controls-button:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor;
+  max-width: 12px;
+  max-height: 12px;
+}
+
+.react-flow__minimap {
+  border-radius: 12px;
+  overflow: hidden;
+  opacity: 0.75;
+}
+
+.react-flow__edge-path {
+  stroke: rgba(255, 255, 255, 0.22);
+  stroke-width: 1.5;
+}
+
+.react-flow__edge.selected .react-flow__edge-path,
+.react-flow__edge:hover .react-flow__edge-path {
+  stroke: rgba(4, 202, 246, 0.7);
+}
+
+/* 端口：liblib 那种灰色「+」圆点 */
+.react-flow__handle {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  border: none;
+  background: #2b2b2b;
+  /* 默认隐藏加号端口，悬停/选中节点时才出现 */
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 140ms ease,
+    background-color 140ms ease;
+}
+
+.react-flow__node:hover .react-flow__handle,
+.react-flow__node.selected .react-flow__handle {
+  opacity: 1;
+  pointer-events: all;
+}
+
+.react-flow__handle:hover {
+  background: #3a3a3a;
+}
+
+.react-flow__handle::after {
+  content: '+';
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.55);
+  pointer-events: none;
+}
+
+/* 框选：虚线描边 */
+.react-flow__selection {
+  border: 1.5px dashed rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 22px;
+}
+
+/* 选中态不再用灰白描边，仅由青色光圈标识（见 NodeShell） */
+
+/* ---------- 动效 ---------- */
+
+/* 连线流向：虚线偏移，视觉上从源流到目标 */
+@keyframes edge-flow {
+  to {
+    stroke-dashoffset: -30;
+  }
+}
+
+.edge-flow {
+  stroke-dasharray: 5 10;
+  animation: edge-flow 1.1s linear infinite;
+}
+
+/* 节点入场：轻微上浮 + 缩放 */
+@keyframes node-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.node-card {
+  animation: node-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 浮层弹出 */
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.anim-pop {
+  animation: pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 左侧抽屉滑入 */
+@keyframes slide-in-left {
+  from {
+    opacity: 0.5;
+    transform: translateX(-18px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.anim-slide-left {
+  animation: slide-in-left 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 运行日志停靠栏：展开时平滑推开剧本区，并从智能体一侧滑入 */
+@keyframes log-dock-in {
+  from {
+    width: 0;
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    width: clamp(320px, 27vw, 420px);
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.anim-log-dock-in {
+  animation: log-dock-in 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (max-width: 1024px) {
+  @keyframes log-dock-in {
+    from {
+      width: min(400px, 92vw);
+      opacity: 0;
+      transform: translateX(24px);
+    }
+    to {
+      width: min(400px, 92vw);
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-log-dock-in {
+    animation: none;
+  }
+}
+
+/* 右下浮卡 / 通用淡入 */
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.anim-fade {
+  animation: fade-in 160ms ease-out;
+}
+
+/* 「整理对齐」时给节点位移加过渡（平时拖动不加，避免拖拽延迟） */
+.canvas-arranging .react-flow__node {
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 节点获得焦点时不显示浏览器默认焦点框（用户要求无外框） */
+.react-flow__node:focus,
+.react-flow__node:focus-visible,
+.react-flow__node.selected:focus {
+  outline: none !important;
+}
+
+.react-flow__node:focus-within {
+  outline: none;
+}
+
+/* 多选时隐藏 React Flow 自带的直角虚线框（改用 GroupFrame：圆角 + 内边距），
+   nodesselection 容器仍保留，框内拖动可整体移动节点 */
+.react-flow__nodesselection-rect {
+  border: none !important;
+  background: transparent !important;
+}
+
+/* 连线中点的「剪断」按钮：默认标签层在节点之下，抬高一层才点得到 */
+.react-flow__edgelabel-renderer {
+  z-index: 4;
+}

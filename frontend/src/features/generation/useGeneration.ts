@@ -1,0 +1,265 @@
+/**
+ * 出图状态管理：提交任务 + 轮询 + 模型目录。
+ *
+ * 用轮询而不是 SSE：出图是秒级到分钟级的事，1.5s 一次足够，
+ * 且轮询天然扛断线重连，不用维护长连接的生命周期。
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+
+import { ApiError, api } from '@/api/client'
+import type {
+  GenerationStatus,
+  GenerationTask,
+  ImageModel,
+  ModelCatalog,
+  Scene,
+  Segment,
+  Shot,
+} from '@/api/types'
+import { notifyBalanceChanged } from '@/features/billing/useBalance'
+
+const ACTIVE: GenerationStatus[] = ['queued', 'submitted', 'running']
+
+export function isActive(t?: GenerationTask | null): boolean {
+  return !!t && ACTIVE.includes(t.status)
+}
+
+/** 把结构化镜头拼成画面提示词 —— 机位三要素是主体，不是修饰。 */
+export function shotPrompt(shot: Shot, scene?: Scene, seg?: Segment): string {
+  const parts: string[] = []
+  parts.push(`${shot.shot_size}，${shot.camera_view}，${shot.camera_move}`)
+
+  const act = (shot.action || shot.dialogue || '').trim()
+  if (act) parts.push(act)
+  if (shot.anchor_character) parts.push(`主体：${shot.anchor_character}`)
+
+  if (scene) {
+    const loc = [scene.location, scene.time_of_day, scene.int_ext].filter(Boolean).join('·')
+    if (loc) parts.push(`场景：${loc}`)
+  }
+  if (shot.light) parts.push(`光影：${shot.light}`)
+  if (shot.tone) parts.push(`情绪：${shot.tone}`)
+  if (seg?.ratio) parts.push(`${seg.ratio} 竖屏构图`)
+
+  parts.push('写实电影质感，无字幕、无水印')
+  return parts.filter(Boolean).join('。')
+}
+
+export function useGeneration(projectId: string) {
+  const [tasks, setTasks] = useState<GenerationTask[]>([])
+  const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
+  const [model, setModel] = useState<string>('')
+  const [videoModel, setVideoModel] = useState<string>('')
+  const [llmModel, setLlmModel] = useState<string>('')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState<Record<string, boolean>>({})
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+
+  const refresh = useCallback(async () => {
+    try {
+      const data = await api.get<{ items: GenerationTask[] }>(
+        `/generations?project_id=${projectId}&limit=80`,
+      )
+      if (mounted.current) setTasks(data.items)
+    } catch {
+      /* 轮询失败静默重试，不打断用户 */
+    }
+  }, [projectId])
+
+  useEffect(() => {
+    void refresh()
+    void api
+      .get<ModelCatalog>('/models')
+      .then((m) => {
+        if (!mounted.current) return
+        setCatalog(m)
+        // 没配 key 时默认落到 mock —— 否则第一次点出图必然 503，体验很差
+        const realReady = m.providers.find((p) => p.provider === 'xibapi')?.configured === true
+        const pool = realReady
+          ? m.catalog.image.filter((x) => x.provider !== 'mock')
+          : m.catalog.image.filter((x) => x.provider === 'mock')
+        const preferred =
+          pool.find((x) => x.model === m.catalog.default_model) ?? pool[0] ?? m.catalog.image[0]
+        setModel((cur) => cur || preferred?.model || '')
+        setVideoModel((cur) => cur || m.catalog.default_video_model || m.catalog.video?.[0]?.model || '')
+        setLlmModel((cur) => cur || m.catalog.default_llm_model || m.catalog.llm?.[0]?.model || '')
+      })
+      .catch(() => setError('模型目录加载失败'))
+  }, [refresh])
+
+  const hasActive = useMemo(() => tasks.some(isActive), [tasks])
+
+  // 最后一笔任务落地时余额会变（结算退差额），刷新顶栏
+  const wasActive = useRef(false)
+  useEffect(() => {
+    if (wasActive.current && !hasActive) notifyBalanceChanged()
+    wasActive.current = hasActive
+  }, [hasActive])
+
+  useEffect(() => {
+    if (!hasActive) return
+    const timer = window.setTimeout(() => void refresh(), 1500)
+    return () => window.clearTimeout(timer)
+  }, [hasActive, tasks, refresh])
+
+  /** target_id → 最新一条任务（列表按时间倒序，取第一条） */
+  const byTarget = useMemo(() => {
+    const map: Record<string, GenerationTask> = {}
+    for (const t of tasks) {
+      if (!t.target_id) continue
+      map[t.target_id] ??= t
+    }
+    return map
+  }, [tasks])
+
+  const models: ImageModel[] = useMemo(() => catalog?.catalog.image ?? [], [catalog])
+  const videoModels = useMemo(() => catalog?.catalog.video ?? [], [catalog])
+  const llmModels = useMemo(
+    () => (catalog?.catalog.llm ?? []) as { provider: string; model: string; label: string; note: string }[],
+    [catalog],
+  )
+  const currentModel = models.find((m) => m.model === model)
+  const currentVideoModel = videoModels.find((m) => m.model === videoModel)
+  const configured = useMemo(
+    () => Object.fromEntries((catalog?.providers ?? []).map((p) => [p.provider, p.configured])),
+    [catalog],
+  )
+
+  const submit = useCallback(
+    async (
+      opts: {
+        prompt: string
+        targetKind: string
+        targetId?: string
+        aspectRatio?: string
+        referenceAssetIds?: string[]
+        force?: boolean
+        modelName?: string
+      },
+      key: string,
+    ): Promise<GenerationTask | null> => {
+      setBusy((b) => ({ ...b, [key]: true }))
+      setError(null)
+      try {
+        const task = await api.post<GenerationTask>(`/projects/${projectId}/generations/image`, {
+          prompt: opts.prompt,
+          model: opts.modelName || model,
+          aspect_ratio: opts.aspectRatio || '9:16',
+          target_kind: opts.targetKind,
+          target_id: opts.targetId,
+          reference_asset_ids: opts.referenceAssetIds ?? [],
+          force: opts.force ?? false,
+        })
+        setErrors((prev) => {
+          if (!(key in prev)) return prev
+          const next = { ...prev }
+          delete next[key]
+          return next
+        })
+        await refresh()
+        notifyBalanceChanged()
+        return task
+      } catch (e) {
+        const msg =
+          e instanceof ApiError
+            ? `${e.message}${e.hint ? ` · ${e.hint}` : ''}`
+            : '提交失败，请重试'
+        setError(msg)
+        setErrors((prev) => ({ ...prev, [key]: msg }))
+        return null
+      } finally {
+        setBusy((b) => {
+          const next = { ...b }
+          delete next[key]
+          return next
+        })
+      }
+    },
+    [projectId, model, refresh],
+  )
+
+  const submitVideo = useCallback(
+    async (
+      opts: {
+        prompt: string
+        segmentId: string
+        resolution: string
+        duration: number
+        ratio: string
+        firstFrameAssetId?: string | null
+        /** 参考图（角色/场景/道具设定图），走图生图 */
+        referenceAssetIds?: string[]
+        force?: boolean
+        modelName?: string
+      },
+      key: string,
+    ) => {
+      setBusy((b) => ({ ...b, [key]: true }))
+      setError(null)
+      try {
+        await api.post<GenerationTask>(`/projects/${projectId}/generations/video`, {
+          prompt: opts.prompt,
+          model: opts.modelName || videoModel,
+          resolution: opts.resolution,
+          duration: opts.duration,
+          ratio: opts.ratio,
+          segment_id: opts.segmentId,
+          first_frame_asset_id: opts.firstFrameAssetId || undefined,
+          reference_asset_ids: opts.referenceAssetIds ?? [],
+          force: opts.force ?? false,
+        })
+        await refresh()
+        notifyBalanceChanged()
+        return true
+      } catch (e) {
+        const msg =
+          e instanceof ApiError
+            ? `${e.message}${e.hint ? ` · ${e.hint}` : ''}`
+            : '提交失败，请重试'
+        setError(msg)
+        return false
+      } finally {
+        setBusy((b) => {
+          const next = { ...b }
+          delete next[key]
+          return next
+        })
+      }
+    },
+    [projectId, videoModel, refresh],
+  )
+
+  return {
+    tasks,
+    byTarget,
+    models,
+    model,
+    setModel,
+    currentModel,
+    videoModels,
+    videoModel,
+    setVideoModel,
+    currentVideoModel,
+    llmModels,
+    llmModel,
+    setLlmModel,
+    configured,
+    loading: !catalog,
+    error,
+    setError,
+    errors,
+    busy,
+    submit,
+    submitVideo,
+    refresh,
+  }
+}
