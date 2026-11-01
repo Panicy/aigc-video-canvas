@@ -35,15 +35,15 @@ class ProjectCreateIn(BaseModel):
     episode_count: int = Field(default=0, ge=0, le=999)
     # 起点模板：storyboard / image2video / character / blank；agent = 建空画布交给智能体
     template: str = Field(default="storyboard", max_length=24)
-    aspect_ratio: str = Field(default="9:16", max_length=8)
+    aspect_ratio: str = Field(default="", max_length=8)
     segment_duration: int = Field(default=5, ge=4, le=30)
     # 七道锁（创建向导一步选完，建项目即锁死）
-    lock_track: str = Field(default="domestic", max_length=16)
-    lock_source: str = Field(default="original", max_length=16)
-    lock_model_version: str = Field(default="minimax-h3", max_length=24)
-    lock_delivery: str = Field(default="both", max_length=8)
-    lock_splice_mode: str = Field(default="last_frame_hold", max_length=24)
-    lock_style_lock: str = Field(default="recommend", max_length=16)
+    lock_track: str = Field(default="", max_length=16)
+    lock_source: str = Field(default="", max_length=16)
+    lock_model_version: str = Field(default="", max_length=24)
+    lock_delivery: str = Field(default="", max_length=8)
+    lock_splice_mode: str = Field(default="", max_length=24)
+    lock_style_lock: str = Field(default="", max_length=16)
     # 大脑模型：建项目时选好，之后出大纲/写正文都用它
     model: str = Field(default="", max_length=64)
 

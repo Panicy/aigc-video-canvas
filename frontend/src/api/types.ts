@@ -376,6 +376,11 @@ export type SceneVideoPlan = {
       camera_view: string
       camera_move: string
       anchor_character: string
+      narrative_function: string
+      expression: string
+      emphasis: string
+      state_before: string
+      state_after: string
       action: string
       dialogue: string
       tone: string
@@ -399,6 +404,10 @@ export type SceneVideoPlan = {
       clean_grid_prompt: string
       asset: { asset_id: string; url: string | null; thumb_url: string | null } | null
     } | null
+    p3_checklist: string
+    p45_previs_prompt: string
+    /** 漫剧老李拆镜路由：文戏 / 打戏 / 玄幻打戏。 */
+    storyboard_route: 'drama' | 'combat' | 'fantasy_combat' | string
     plan: {
       text: string
       chars: number

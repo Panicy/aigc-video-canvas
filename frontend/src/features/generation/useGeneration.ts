@@ -196,6 +196,7 @@ export function useGeneration(projectId: string) {
         duration: number
         ratio: string
         firstFrameAssetId?: string | null
+        lastFrameAssetId?: string | null
         /** 参考图（角色/场景/道具设定图），走图生图 */
         referenceAssetIds?: string[]
         force?: boolean
@@ -214,6 +215,7 @@ export function useGeneration(projectId: string) {
           ratio: opts.ratio,
           segment_id: opts.segmentId,
           first_frame_asset_id: opts.firstFrameAssetId || undefined,
+          last_frame_asset_id: opts.lastFrameAssetId || undefined,
           reference_asset_ids: opts.referenceAssetIds ?? [],
           force: opts.force ?? false,
         })

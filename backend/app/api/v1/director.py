@@ -156,6 +156,26 @@ async def compile_segment(
     return await storyboard_service.compile_segment(session, user.id, segment_id)
 
 
+@router.post("/segments/{segment_id}/h3-prompt")
+async def compile_h3_prompt(
+    segment_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+    payload: dict[str, Any] = Body(default={}),
+) -> dict[str, Any]:
+    """按实际参考素材编译 H3 原生三字段/六段式，并执行 H1~H12 门禁。"""
+    from app.domain.services import h3_prompt_service
+
+    return await h3_prompt_service.compile_h3_prompt(
+        session,
+        user.id,
+        segment_id,
+        first_frame_asset_id=payload.get("first_frame_asset_id"),
+        last_frame_asset_id=payload.get("last_frame_asset_id"),
+        reference_asset_ids=payload.get("reference_asset_ids") or [],
+    )
+
+
 @router.post("/segments/{segment_id}/qc")
 async def qc_segment(
     segment_id: str, user: CurrentUser, session: SessionDep
@@ -174,10 +194,15 @@ async def camera_enums() -> dict[str, Any]:
 
 @router.post("/scenes/{scene_id}/auto-storyboard")
 async def auto_storyboard(
-    scene_id: str, user: CurrentUser, session: SessionDep
+    scene_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+    payload: dict[str, Any] = Body(default={}),
 ) -> dict[str, Any]:
     """按漫剧老李技能设计文字分镜、H3 生成段和故事板；已有段不覆盖。"""
-    return await storyboard_service.auto_storyboard_scene(session, user.id, scene_id)
+    return await storyboard_service.auto_storyboard_scene(
+        session, user.id, scene_id, force=bool(payload.get("force"))
+    )
 
 
 @router.post("/scenes/{scene_id}/video-plan")

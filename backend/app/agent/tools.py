@@ -185,6 +185,11 @@ _SEGMENT_SCHEMA = {
                         "description": "运镜。取值见 get_camera_enums",
                     },
                     "anchor_character": {"type": "string", "description": "主锚点角色"},
+                    "narrative_function": {"type": "string", "description": "本镜叙事职责"},
+                    "expression": {"type": "string", "description": "具体可见表情与呼吸"},
+                    "emphasis": {"type": "string", "description": "台词重音；无台词留空"},
+                    "state_before": {"type": "string", "description": "镜头动作前状态"},
+                    "state_after": {"type": "string", "description": "镜头动作后状态"},
                     "action": {"type": "string", "description": "画面动作"},
                     "dialogue": {"type": "string", "description": "本镜台词"},
                     "tone": {"type": "string", "description": "表演基调"},
@@ -387,7 +392,11 @@ def tool_specs() -> list[dict[str, Any]]:
                 "scene_id": {
                     "type": "string",
                     "description": "要拆镜的场 ID，从 get_episode 取得",
-                }
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "已有分镜时是否在新稿通过门禁后替换旧稿",
+                },
             },
             ["scene_id"],
         ),
@@ -1169,7 +1178,7 @@ class AgentToolbox:
             "items": items,
         }
 
-    async def _t_design_storyboard_scene(self, scene_id: str) -> dict[str, Any]:
+    async def _t_design_storyboard_scene(self, scene_id: str, force: bool = False) -> dict[str, Any]:
         """让 Agent 驱动专业拆镜执行器，而不是在接口里直接调用模型。"""
         if not any(item.startswith("sd-storyboard-engine:") for item in self.loaded_files):
             raise AppError(
@@ -1195,6 +1204,7 @@ class AgentToolbox:
                 self.session,
                 self.user.id,
                 scene_id,
+                force=force,
             )
         except AppError as exc:
             self.storyboard_design_error = exc.to_payload()

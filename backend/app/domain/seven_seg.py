@@ -111,6 +111,14 @@ def _shot_line(shot: Any) -> str:
     if action:
         parts.append(action if action.endswith(("。", "！", "？")) else action + "。")
 
+    expression = g("expression")
+    if expression:
+        parts.append(f"表演：{expression if expression.endswith('。') else expression + '。'}")
+
+    state_before, state_after = g("state_before"), g("state_after")
+    if state_before and state_after:
+        parts.append(f"状态：{state_before}→{state_after}。")
+
     sound = g("sound")
     if sound:
         parts.append(f"声音：{sound if sound.endswith('。') else sound + '。'}")
@@ -122,6 +130,9 @@ def _shot_line(shot: Any) -> str:
         who = speaker or "角色"
         lead = f"{who}（{tone}）：" if tone else f"{who}："
         parts.append(f"台词：{lead}「{dialogue}」。" if not dialogue.startswith("「") else f"台词：{lead}{dialogue}。")
+        emphasis = g("emphasis")
+        if emphasis:
+            parts.append(f"重音：{emphasis}。")
 
     light = g("light")
     if light:

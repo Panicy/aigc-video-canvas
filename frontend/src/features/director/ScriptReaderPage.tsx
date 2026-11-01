@@ -6,13 +6,10 @@ import type {
   Asset,
   CastMember,
   Episode,
-  GenerationTask,
   Project,
   PropItem,
   Scene,
   ScriptStatus,
-  Segment,
-  Shot,
   SubjectAnchors,
 } from '@/api/types'
 import {
@@ -29,8 +26,8 @@ import SceneVideoBlock from '@/features/director/SceneVideoBlock'
 import { ActivityLogPanel } from '@/features/director/ActivityLogPanel'
 import AgentPage from '@/features/agent/AgentPage'
 import { isActive } from '@/features/generation/useGeneration'
-import { ImageLightbox, ShotImageCell } from '@/features/generation/ImageParts'
-import { shotPrompt, useGeneration } from '@/features/generation/useGeneration'
+import { ImageLightbox } from '@/features/generation/ImageParts'
+import { useGeneration } from '@/features/generation/useGeneration'
 
 /** 节拍类型 → 展示标签与配色（与 ScriptPanel 编辑器同口径） */
 const KIND_LABEL: Record<string, string> = {
@@ -44,123 +41,19 @@ function fmtSeconds(s: number): string {
   return s >= 60 ? `${Math.floor(s / 60)}分${s % 60 ? `${s % 60}秒` : ''}` : `${s}秒`
 }
 
-/** 节拍下的镜头卡片：分镜图 + 机位三要素 + 单镜出图 + QC 徽标 */
-function ShotRow({
-  entry,
-  scene,
-  gen,
-  onPreview,
-}: {
-  entry: { shot: Shot; seg: Segment }
-  scene: Scene
-  gen: ReturnType<typeof useGeneration>
-  onPreview: (task: GenerationTask, shot: Shot, seg: Segment, scene: Scene) => void
-}) {
-  const { shot, seg } = entry
-  const task = gen.byTarget[shot.id]
-  const busy = gen.busy[`shot-${shot.id}`]
-  const generate = () =>
-    void gen.submit(
-      {
-        prompt: shotPrompt(shot, scene, seg),
-        targetKind: 'shot',
-        targetId: shot.id,
-        aspectRatio: seg.ratio || '9:16',
-      },
-      `shot-${shot.id}`,
-    )
-
-  const qc = seg.qc_status
-  const qcTone =
-    qc === 'ok'
-      ? 'border-ok/40 text-ok'
-      : qc === 'fail'
-        ? 'border-bad/40 text-bad'
-        : 'border-warn/40 text-warn'
-
-  return (
-    <div className="mt-2 flex gap-2.5 rounded-lg border border-border-soft bg-surface p-2">
-      <ShotImageCell
-        task={task}
-        busy={busy}
-        onGenerate={generate}
-        onPreview={(t) => onPreview(t, shot, seg, scene)}
-      />
-      <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-          <span className="font-mono text-ink-faint">镜{shot.shot_no}</span>
-          <span className="rounded border border-border bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-ink-dim">
-            {shot.shot_size}
-          </span>
-          <span className="rounded border border-border bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-ink-dim">
-            {shot.camera_view}
-          </span>
-          <span className="rounded border border-border bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-ink-dim">
-            {shot.camera_move}
-          </span>
-          <span className="font-mono text-ink-faint">{shot.duration_s}s</span>
-          {shot.anchor_character && (
-            <span className="rounded border border-border bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-ink-dim">
-              锚定 {shot.anchor_character}
-            </span>
-          )}
-          <span className={`ml-auto rounded border px-1.5 py-0.5 text-[10px] ${qcTone}`}>
-            {qc === 'ok' ? 'QC 通过' : qc === 'fail' ? 'QC 未过' : 'QC 提示'}
-          </span>
-        </div>
-        {(shot.action || shot.dialogue) && (
-          <p className="mt-1 truncate text-[11.5px] text-ink-dim">
-            {shot.dialogue || shot.action}
-          </p>
-        )}
-      </div>
-    </div>
-  )
-}
-
 function SceneCard({
+  projectId,
   scene,
   index,
-  segments,
   gen,
-  onPreview,
-  onPlanChanged,
 }: {
+  projectId: string
   scene: Scene
   index: number
-  segments: Segment[]
   gen: ReturnType<typeof useGeneration>
-  onPreview: (task: GenerationTask, shot: Shot, seg: Segment, scene: Scene) => void
-  onPlanChanged?: () => void
 }) {
   const beats = scene.beats ?? []
 
-  /**
-   * 这场所有镜头按 beat 编号建索引。
-   *
-   * 一个镜头可能覆盖多个节拍（如镜1 覆盖拍1~3），但分镜图只有一张 ——
-   * 所以完整镜头卡片只挂在镜头的**起始拍**上，其余被覆盖的节拍只显示
-   * 一行「↑ 镜N 承接」，避免同一张图在页面里重复出现 N 次。
-   */
-  const beatShots = useMemo(() => {
-    const map = new Map<number, { shot: Shot; seg: Segment }[]>()
-    const carry = new Map<number, { shot: Shot; seg: Segment }[]>()
-    for (const seg of segments) {
-      for (const shot of seg.shots) {
-        // 起始拍：完整卡片
-        const arr = map.get(shot.beat_start) ?? []
-        arr.push({ shot, seg })
-        map.set(shot.beat_start, arr)
-        // 覆盖的后续拍：只留承接引用
-        for (let n = shot.beat_start + 1; n <= shot.beat_end; n++) {
-          const c = carry.get(n) ?? []
-          c.push({ shot, seg })
-          carry.set(n, c)
-        }
-      }
-    }
-    return { map, carry }
-  }, [segments])
   return (
     <section className="card-flat p-5" data-scene-id={scene.id}>
       <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -220,32 +113,6 @@ function SceneCard({
               {b.stage_note && (
                 <p className="mt-0.5 text-[11.5px] text-ink-faint">〔{b.stage_note}〕</p>
               )}
-              {(beatShots.map.get(b.beat_no) ?? []).length > 0 ? (
-                <div className="mt-1.5">
-                  {(beatShots.map.get(b.beat_no) ?? []).map((entry, k) => (
-                    <ShotRow
-                      key={`${entry.shot.id}-${k}`}
-                      entry={entry}
-                      scene={scene}
-                      gen={gen}
-                      onPreview={onPreview}
-                    />
-                  ))}
-                </div>
-              ) : (beatShots.carry.get(b.beat_no) ?? []).length > 0 ? (
-                /* 这个节拍被上一镜覆盖 —— 只标一句承接，不重复贴图 */
-                <p className="mt-1.5 text-[10.5px] text-ink-faint/70">
-                  ↑{' '}
-                  {(beatShots.carry.get(b.beat_no) ?? [])
-                    .map((e) => `镜${e.shot.shot_no}`)
-                    .join('、')}{' '}
-                  承接（同一画面）
-                </p>
-              ) : (
-                <p className="mt-1.5 text-[10.5px] text-ink-faint/70">
-                  — 该节拍尚未拆解镜头
-                </p>
-              )}
             </div>
             <span className="mt-0.5 w-10 shrink-0 text-right font-mono text-[10px] text-ink-faint">
               {b.est_seconds ? `${b.est_seconds}s` : ''}
@@ -255,7 +122,7 @@ function SceneCard({
       </ol>
 
       {/* 成片：这一场的人物 / 场景 / 道具 / 机位 → 七段式 → 视频 */}
-      <SceneVideoBlock sceneId={scene.id} gen={gen} onPlanChanged={onPlanChanged} />
+      <SceneVideoBlock projectId={projectId} scene={scene} gen={gen} />
     </section>
   )
 }
@@ -721,14 +588,6 @@ export default function ScriptReaderPage({
   const [agentOpen, setAgentOpen] = useState(true)
   const [continuing, setContinuing] = useState(false)
   const gen = useGeneration(id)
-  const [segByScene, setSegByScene] = useState<Record<string, Segment[]>>({})
-  const [, setSegLoading] = useState(false)
-  const [preview, setPreview] = useState<{
-    task: GenerationTask
-    shot: Shot
-    seg: Segment
-    scene: Scene
-  } | null>(null)
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const epRefs = useRef<Map<number, HTMLElement>>(new Map())
@@ -866,30 +725,6 @@ export default function ScriptReaderPage({
       alive = false
     }
   }, [episodes, refreshTick])
-
-  // 每场的镜头拆解（自动拆镜后也要刷新，所以做成可复用的回调）
-  const refreshSegments = useCallback(async () => {
-    const sceneIds = Object.values(details).flatMap((d) => (d.scenes ?? []).map((s) => s.id))
-    if (!sceneIds.length) return
-    setSegLoading(true)
-    try {
-      const lists = await Promise.all(
-        sceneIds.map((sid) =>
-          api
-            .get<{ items: Segment[] }>(`/scenes/${sid}/segments`)
-            .then((d) => [sid, d.items] as const)
-            .catch(() => [sid, []] as const),
-        ),
-      )
-      setSegByScene(Object.fromEntries(lists))
-    } finally {
-      setSegLoading(false)
-    }
-  }, [details])
-
-  useEffect(() => {
-    void refreshSegments()
-  }, [refreshSegments])
 
   // 拉全剧设定锚点表：设定图的 anchor_code 与七段式里的锚点必须同码
   useEffect(() => {
@@ -1044,13 +879,6 @@ export default function ScriptReaderPage({
       ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
     setActiveNo(no)
   }
-
-  const handlePreview = (
-    task: GenerationTask,
-    shot: Shot,
-    seg: Segment,
-    scene: Scene,
-  ) => setPreview({ task, shot, seg, scene })
 
   const planned = project?.episode_count ?? 0
   /** 只有大纲的集（有标题和钩子，还没场/节拍） */
@@ -1988,12 +1816,10 @@ export default function ScriptReaderPage({
                       {(d?.scenes ?? []).map((sc, i) => (
                         <SceneCard
                           key={sc.id}
+                          projectId={id}
                           scene={sc}
                           index={i}
-                          segments={segByScene[sc.id] ?? []}
                           gen={gen}
-                          onPreview={handlePreview}
-                          onPlanChanged={refreshSegments}
                         />
                       ))}
                     </div>
@@ -2158,26 +1984,6 @@ export default function ScriptReaderPage({
           <span className="text-ink-faint">‹</span>
           <span className="tracking-widest [writing-mode:vertical-rl]">智能体</span>
         </button>
-      )}
-
-      {/* 分镜图大图预览层 */}
-      {preview && (
-        <ImageLightbox
-          task={preview.task}
-          onClose={() => setPreview(null)}
-          onRegenerate={() => {
-            void gen.submit(
-              {
-                prompt: shotPrompt(preview.shot, preview.scene, preview.seg),
-                targetKind: 'shot',
-                targetId: preview.shot.id,
-                aspectRatio: preview.seg.ratio || '9:16',
-              },
-              `shot-${preview.shot.id}`,
-            )
-          }}
-          busy={gen.busy[`shot-${preview.shot.id}`]}
-        />
       )}
 
       {/* 设定图大图预览层（角色 / 场景 / 道具） */}

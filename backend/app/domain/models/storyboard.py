@@ -92,6 +92,13 @@ class StoryboardShot(Base, IdMixin, TimestampMixin):
 
     # 首镜锚定的具名主体（法则21/23：禁并列主体，禁悬空代词）
     anchor_character: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # 老李分镜合同中的表演层与叙事层。此前只在智能体返回时校验，落库时丢失，
+    # 导致最终投喂稿无法继承表情、重音与状态变化。
+    narrative_function: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    expression: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    emphasis: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    state_before: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    state_after: Mapped[str] = mapped_column(Text, nullable=False, default="")
     action: Mapped[str] = mapped_column(Text, nullable=False, default="")
     sound: Mapped[str] = mapped_column(Text, nullable=False, default="")
     dialogue: Mapped[str] = mapped_column(Text, nullable=False, default="")

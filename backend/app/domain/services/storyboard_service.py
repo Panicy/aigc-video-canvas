@@ -19,6 +19,7 @@ from app.errors import NotFound, ValidationError
 
 # MiniMax H3 单次生成上限。场次可由多个生成段组成。
 MAX_SEGMENT_SECONDS = 15
+H3_DURATIONS = (4, 5, 6, 8, 10, 12, 15)
 
 
 # ---------------- 读 ----------------
@@ -102,6 +103,11 @@ def _apply_shot(shot: StoryboardShot, payload: dict[str, Any]) -> None:
     shot.camera_view = str(payload.get("camera_view") or shot.camera_view).strip()
     shot.camera_move = str(payload.get("camera_move") or shot.camera_move).strip()
     shot.anchor_character = str(payload.get("anchor_character") or "")[:64]
+    shot.narrative_function = str(payload.get("narrative_function") or "")
+    shot.expression = str(payload.get("expression") or "")
+    shot.emphasis = str(payload.get("emphasis") or "")[:64]
+    shot.state_before = str(payload.get("state_before") or "")
+    shot.state_after = str(payload.get("state_after") or "")
     shot.action = str(payload.get("action") or "")
     shot.sound = str(payload.get("sound") or "")
     shot.dialogue = str(payload.get("dialogue") or "")
@@ -158,7 +164,16 @@ async def upsert_segment(
     locks = project.locks_json or {}
     seg.beat_start = int(_num(payload.get("beat_start"), 1))
     seg.beat_end = int(_num(payload.get("beat_end"), seg.beat_start))
-    seg.target_duration_s = int(_num(payload.get("target_duration_s"), 0))
+    target_duration_s = int(_num(payload.get("target_duration_s"), 0))
+    model_version = str(payload.get("model") or locks.get("model_version") or "")
+    if model_version in {"minimax-h3", "MiniMax-H3", "minimax-h3-lite"} and target_duration_s not in H3_DURATIONS:
+        raise ValidationError(
+            f"H3 生成段不支持 {target_duration_s}s",
+            code="h3_duration_invalid",
+            detail={"field": "target_duration_s", "valid": list(H3_DURATIONS)},
+            hint="只能使用 4/5/6/8/10/12/15 秒，不允许前端静默取整",
+        )
+    seg.target_duration_s = target_duration_s
     seg.splice_mode = str(payload.get("splice_mode") or locks.get("splice_mode") or "")[:32]
     seg.model = str(payload.get("model") or locks.get("model_version") or "")[:32]
     seg.resolution = str(payload.get("resolution") or "")[:16]
@@ -202,6 +217,14 @@ async def upsert_segment(
         for s in stale:
             if s.shot_no not in kept:
                 await session.delete(s)
+
+        shot_total = round(sum(_num(item.get("duration_s"), 0) for item in shots_payload), 2)
+        if abs(shot_total - target_duration_s) > 0.01:
+            raise ValidationError(
+                f"镜头总时长 {shot_total:g}s 与生成段 {target_duration_s}s 不一致",
+                code="shot_duration_mismatch",
+                detail={"shot_total": shot_total, "segment_target": target_duration_s},
+            )
 
     await session.commit()
     return await get_segment(session, seg.id)
@@ -318,7 +341,7 @@ async def beat_coverage(session: AsyncSession, episode_id: str) -> dict[str, Any
 
 
 async def design_storyboard_scene_with_skill(
-    session: AsyncSession, owner_id: str, scene_id: str
+    session: AsyncSession, owner_id: str, scene_id: str, *, force: bool = False
 ) -> dict[str, Any]:
     """专业拆镜工具：按老李技能设计并落库，供 Agent 调用。"""
     scene = await session.get(ScriptScene, scene_id)
@@ -359,7 +382,7 @@ async def design_storyboard_scene_with_skill(
         )
 
     existing = await list_segments(session, scene_id)
-    if existing:
+    if existing and not force:
         seg = existing[0]
         return {
             "created": False,
@@ -408,6 +431,11 @@ async def design_storyboard_scene_with_skill(
         scene=scene,
         beats=beats,
     )
+    # 新稿先通过完整技能合同，之后再替换旧稿；模型或门禁失败不会破坏原产物。
+    if existing:
+        for old in existing:
+            await session.delete(old)
+        await session.flush()
     seg_ids: list[str] = []
     for payload in payloads:
         seg = await upsert_segment(session, owner_id, project.id, payload)
@@ -415,10 +443,12 @@ async def design_storyboard_scene_with_skill(
 
     shot_count = sum(len(payload["shots"]) for payload in payloads)
     total = sum(int(payload["target_duration_s"]) for payload in payloads)
+    route = str((payloads[0].get("seven_seg_json") or {}).get("storyboard_route") or "drama")
+    route_label = {"drama": "文戏", "combat": "动作", "fantasy_combat": "玄幻打戏"}.get(route, route)
     activity_log.record(
         "storyboard",
         f"专业拆镜工具完成 · 第{episode.episode_no}集第{scene.scene_no}场",
-        f"{len(payloads)} 个 H3 生成段 · {shot_count} 个真实镜头 · {total} 秒 · 每段含 CLEAN_GRID 提示词",
+        f"{route_label}路由 · {len(payloads)} 个 H3 生成段 · {shot_count} 个真实镜头 · {total} 秒 · 每段含 CLEAN_GRID 提示词",
         status="ok",
         meta={
             "episode_no": episode.episode_no,
@@ -430,6 +460,7 @@ async def design_storyboard_scene_with_skill(
             "skill": "sd-storyboard-engine",
             "skill_version": "7.4.26",
             "material_mode": "M1",
+            "storyboard_route": route,
             "phase": "persisted",
         },
     )
@@ -450,7 +481,7 @@ async def design_storyboard_scene_with_skill(
 
 
 async def auto_storyboard_scene(
-    session: AsyncSession, owner_id: str, scene_id: str
+    session: AsyncSession, owner_id: str, scene_id: str, *, force: bool = False
 ) -> dict[str, Any]:
     """创建真实 AgentSession，由智能体读技能、调用拆镜工具并复核产物。"""
     scene = await session.get(ScriptScene, scene_id)
@@ -462,7 +493,7 @@ async def auto_storyboard_scene(
     project = await project_service.get_project(session, owner_id, episode.project_id)
 
     existing = await list_segments(session, scene_id)
-    if existing:
+    if existing and not force:
         first = existing[0]
         return {
             "created": False,
@@ -537,7 +568,7 @@ async def auto_storyboard_scene(
 3. 调用 get_camera_enums，取得合法景别、视角和运镜。
 4. 调用 read_skill_file(skill='sd-storyboard-engine', section='四、工作流程')。
 5. 调用 read_skill_file(skill='sd-storyboard-engine', path='references/storyboard-sheet-template.md')。
-6. 只调用一次 design_storyboard_scene(scene_id='{scene.id}')，让专业执行器生成并保存分镜、每段不超过15秒的 H3 生成段、CLEAN_GRID 故事板和出口帧。专业执行器内部会完成初稿、时长守恒校正和一次修正版，禁止在同一会话重复调用。
+6. 只调用一次 design_storyboard_scene(scene_id='{scene.id}', force={str(force).lower()})，让专业执行器生成并保存分镜、每段不超过15秒的 H3 生成段、CLEAN_GRID 故事板和出口帧。专业执行器内部会完成初稿、时长守恒校正和一次修正版，禁止在同一会话重复调用。
 7. 查看工具返回的节拍覆盖与逐段质检。成功后用 list_segments(scene_id='{scene.id}') 复核数量；失败时原样汇报具体门禁字段和处理建议，不要再次调用工具。
 
 禁止绕过 design_storyboard_scene 自己在聊天里虚构完成结果；禁止改写原剧本台词。最后仅汇报技能读取文件、生成段数、镜头数、总时长、节拍覆盖和质检结论。"""
@@ -578,12 +609,11 @@ async def auto_storyboard_scene(
             hint="查看智能体会话中的工具调用记录后重试本场",
         )
 
-    bad_storyboards = [
-        item.segment_no
-        for item in rows
-        if not isinstance((item.seven_seg_json or {}).get("storyboard"), dict)
-        or not (item.seven_seg_json or {}).get("clean_grid_prompt")
-    ]
+    bad_storyboards: list[int] = []
+    for item in rows:
+        storyboard = (item.seven_seg_json or {}).get("storyboard")
+        if not isinstance(storyboard, dict) or not storyboard.get("clean_grid_prompt"):
+            bad_storyboards.append(item.segment_no)
     invalid_durations = [
         item.segment_no
         for item in rows
@@ -804,6 +834,11 @@ async def scene_video_plan(
             "camera_view": x.camera_view,
             "camera_move": x.camera_move,
             "anchor_character": x.anchor_character,
+            "narrative_function": x.narrative_function,
+            "expression": x.expression,
+            "emphasis": x.emphasis,
+            "state_before": x.state_before,
+            "state_after": x.state_after,
             "action": x.action,
             "dialogue": x.dialogue,
             "tone": x.tone,
@@ -840,6 +875,9 @@ async def scene_video_plan(
                     if storyboard
                     else None
                 ),
+                "p3_checklist": str(cached.get("p3_checklist") or ""),
+                "p45_previs_prompt": str(cached.get("p45_previs_prompt") or ""),
+                "storyboard_route": str(cached.get("storyboard_route") or "drama"),
                 "plan": {
                     "text": compiled.get("text", ""),
                     "chars": compiled.get("chars", 0),
@@ -1106,6 +1144,11 @@ def _shot_to_dict(x: Any) -> dict[str, Any]:
         "camera_view": x.camera_view,
         "camera_move": x.camera_move,
         "anchor_character": x.anchor_character,
+        "narrative_function": x.narrative_function or "",
+        "expression": x.expression or "",
+        "emphasis": x.emphasis or "",
+        "state_before": x.state_before or "",
+        "state_after": x.state_after or "",
         "action": x.action or "",
         "dialogue": x.dialogue or "",
         "tone": x.tone or "",

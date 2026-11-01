@@ -26,7 +26,15 @@ MAX_SEGMENT_SECONDS = 15
 H3_DURATIONS = (4, 5, 6, 8, 10, 12, 15)
 MAX_SKILL_BRIEF_CHARS = 21000
 
-_BRIEF_CACHE: str | None = None
+_BRIEF_CACHE: dict[str, str] = {}
+ACTION_PHASES = ("起始", "过程", "接触", "顶点", "结果", "反应", "出口")
+
+_FANTASY_ACTION_WORDS = (
+    "法术", "灵力", "剑气", "剑阵", "法阵", "法相", "雷劫", "御剑", "结印", "妖", "魔", "仙", "神力", "大招",
+)
+_COMBAT_WORDS = (
+    "打斗", "交手", "攻击", "格挡", "闪避", "追杀", "追逐", "搏斗", "挥拳", "踢", "斩", "劈", "刺", "砍", "撞击", "爆炸", "坠落",
+)
 
 
 def _section(text: str, start: str, end: str = "", limit: int = 12000) -> str:
@@ -41,11 +49,26 @@ def _section(text: str, start: str, end: str = "", limit: int = 12000) -> str:
     return tail[:limit].strip()
 
 
-def build_skill_brief() -> str:
+def _scene_route(beats: list[Any]) -> str:
+    text = "\n".join(
+        f"{getattr(beat, 'action', '')} {getattr(beat, 'stage_note', '')} {getattr(beat, 'dialogue', '')}"
+        for beat in beats
+    )
+    if any(word in text for word in _FANTASY_ACTION_WORDS):
+        return "fantasy_combat"
+    if any(word in text for word in _COMBAT_WORDS):
+        return "combat"
+    return "drama"
+
+
+def _route_panel_minimum(route: str) -> int:
+    return 8 if route == "fantasy_combat" else 6 if route == "combat" else 4
+
+
+def build_skill_brief(route: str = "drama") -> str:
     """读取已安装的系统技能原文，避免代码内再造一套分镜标准。"""
-    global _BRIEF_CACHE
-    if _BRIEF_CACHE is not None:
-        return _BRIEF_CACHE
+    if route in _BRIEF_CACHE:
+        return _BRIEF_CACHE[route]
 
     root = Path(settings.skills_root) / SKILL_NAME
     try:
@@ -65,8 +88,21 @@ def build_skill_brief() -> str:
         _section(sheet, "## 一、六条硬规则", "## 七、", 6000),
         _section(acting, "## 五", "## 六", 4500),
     ]
-    _BRIEF_CACHE = "\n\n".join(x for x in parts if x)[:MAX_SKILL_BRIEF_CHARS]
-    return _BRIEF_CACHE
+    route_skill = ""
+    route_name = {"combat": "sd-combat-engine", "fantasy_combat": "sd-xuanhuan-engine"}.get(route)
+    if route_name:
+        route_path = Path(settings.skills_root) / route_name / "SKILL.md"
+        try:
+            route_skill = route_path.read_text(encoding="utf-8")[:6500]
+        except OSError as exc:
+            raise ValidationError(
+                f"漫剧老李子技能 {route_name} 未安装完整",
+                code="storyboard_route_skill_missing",
+                detail=str(exc),
+            ) from exc
+    brief = "\n\n".join(x for x in [*parts, route_skill] if x)[:MAX_SKILL_BRIEF_CHARS]
+    _BRIEF_CACHE[route] = brief
+    return brief
 
 
 def _json_object(raw: str) -> dict[str, Any]:
@@ -184,6 +220,7 @@ def _validate_and_normalize(
     scene_id: str,
     locks: dict[str, Any],
     duration_plan: list[int] | None = None,
+    route: str = "drama",
 ) -> list[dict[str, Any]]:
     """校验技能产物并转换为 ``upsert_segment`` 的输入。"""
     raw_segments = value.get("segments")
@@ -239,6 +276,8 @@ def _validate_and_normalize(
             action = _text(raw_shot.get("action"))
             narrative = _text(raw_shot.get("narrative_function"), 500)
             expression = _text(raw_shot.get("expression"), 500)
+            state_before = _text(raw_shot.get("state_before"), 500)
+            state_after = _text(raw_shot.get("state_after"), 500)
             dialogue = _text(raw_shot.get("dialogue"))
             if dialogue:
                 output_dialogues.append(dialogue)
@@ -246,6 +285,8 @@ def _validate_and_normalize(
                 raise ValueError(
                     f"段{segment_no} 镜头{shot_no} 缺少叙事功能、可见动作或具体表情"
                 )
+            if not state_before or not state_after:
+                raise ValueError(f"段{segment_no} 镜头{shot_no} 缺少状态前→后")
             if dialogue and not _text(raw_shot.get("emphasis"), 64):
                 raise ValueError(f"段{segment_no} 镜头{shot_no} 有台词但没有重音")
 
@@ -259,6 +300,11 @@ def _validate_and_normalize(
                     "camera_view": view,
                     "camera_move": move,
                     "anchor_character": _text(raw_shot.get("anchor_character"), 64),
+                    "narrative_function": narrative,
+                    "expression": expression,
+                    "emphasis": _text(raw_shot.get("emphasis"), 64),
+                    "state_before": state_before,
+                    "state_after": state_after,
                     "action": action,
                     "dialogue": dialogue,
                     "tone": _text(raw_shot.get("tone"), 32),
@@ -291,19 +337,32 @@ def _validate_and_normalize(
             raise ValueError(f"段{segment_no} 缺少 storyboard 面板链")
         storyboard = dict(raw_storyboard)
         panels = storyboard.get("panels")
-        if not isinstance(panels, list) or len(panels) < 4:
-            raise ValueError(f"段{segment_no} 的文戏故事板至少要 4 格")
+        panel_minimum = _route_panel_minimum(route)
+        if not isinstance(panels, list) or len(panels) < panel_minimum:
+            label = "玄幻重场" if route == "fantasy_combat" else "打戏" if route == "combat" else "文戏"
+            raise ValueError(f"段{segment_no} 的{label}故事板至少要 {panel_minimum} 格")
         phases = [_text(p.get("phase"), 16) for p in panels if isinstance(p, dict)]
         if len(phases) != len(panels) or phases[0] != "起始" or phases[-1] != "出口":
             raise ValueError(f"段{segment_no} 面板链必须从「起始」到「出口」")
+        invalid_phases = [phase for phase in phases if phase not in ACTION_PHASES]
+        if invalid_phases:
+            raise ValueError(f"段{segment_no} 含非法动作相位：{invalid_phases}")
         if _int(storyboard.get("panel_count")) != len(panels):
             raise ValueError(f"段{segment_no} 的 panel_count 与 panels 数量不一致")
         for panel_no, panel in enumerate(panels, start=1):
             if not isinstance(panel, dict):
                 raise ValueError(f"段{segment_no} 面板{panel_no} 不是对象")
-            required = ("panel_id", "phase", "shot_no", "description", "blocking_and_gaze", "asset_refs")
+            required = ("panel_id", "phase", "shot_no", "camera", "description", "blocking_and_gaze", "asset_refs")
             if any(not panel.get(key) for key in required):
-                raise ValueError(f"段{segment_no} 面板{panel_no} 缺少动作相位、镜头、站位或资产引用")
+                raise ValueError(f"段{segment_no} 面板{panel_no} 缺少动作相位、镜头信息、站位或资产引用")
+            expected_panel_id = f"段{segment_no}-P{panel_no}"
+            if _text(panel.get("panel_id"), 32) != expected_panel_id:
+                raise ValueError(f"段{segment_no} 面板编号必须连续，当前应为 {expected_panel_id}")
+            shot_ref = _int(panel.get("shot_no"))
+            if shot_ref <= 0 or shot_ref > len(shots):
+                raise ValueError(f"段{segment_no} 面板{panel_no} 引用了不存在的镜头 {shot_ref}")
+            if not isinstance(panel.get("asset_refs"), list):
+                raise ValueError(f"段{segment_no} 面板{panel_no} 的资产引用必须是数组")
         clean_prompt = _text(storyboard.get("clean_grid_prompt"), 7000)
         if not clean_prompt:
             raise ValueError(f"段{segment_no} 缺少可生图的 CLEAN_GRID 提示词")
@@ -320,6 +379,30 @@ def _validate_and_normalize(
             raise ValueError(f"段{segment_no} 的出口帧六项未写全")
 
         entrance = storyboard.get("entrance_frame")
+        if not isinstance(entrance, dict) or any(not _text(entrance.get(key), 500) for key in exit_keys):
+            raise ValueError(f"段{segment_no} 的入口帧六项未写全")
+        if previous_exit is not None:
+            mismatched = [
+                key for key in exit_keys
+                if _text(previous_exit.get(key), 500) != _text(entrance.get(key), 500)
+            ]
+            if mismatched:
+                raise ValueError(
+                    f"段{segment_no - 1}出口与段{segment_no}入口不一致：{mismatched}；"
+                    "下一段入口六项必须逐字继承上一段出口"
+                )
+
+        p3_checklist = (
+            f"故事板图：段{segment_no} ✅ {len(panels)}格({storyboard.get('layout')})"
+        )
+        previs_prompt = (
+            f"P4.5 PREVIS｜段{segment_no}｜{storyboard.get('layout')}｜"
+            + " → ".join(
+                f"{panel.get('panel_id')}[{panel.get('phase')}] {panel.get('camera')}：{panel.get('description')}"
+                for panel in panels
+            )
+            + "。仅供预演沟通，不作为视频参考素材。"
+        )
         payloads.append(
             {
                 "scene_id": scene_id,
@@ -335,6 +418,7 @@ def _validate_and_normalize(
                     "skill": SKILL_NAME,
                     "skill_version": SKILL_VERSION,
                     "material_mode": "M1",
+                    "storyboard_route": route,
                     "space_type": _text(scene_plan.get("space_type"), 64),
                     "dramatic_goal": _text(scene_plan.get("dramatic_goal")),
                     "axis": _text(scene_plan.get("axis")),
@@ -346,6 +430,8 @@ def _validate_and_normalize(
                     "entrance_frame": entrance if isinstance(entrance, dict) else {},
                     "exit_frame": exit_frame,
                     "previous_exit_frame": previous_exit or {},
+                    "p3_checklist": p3_checklist,
+                    "p45_previs_prompt": previs_prompt,
                 },
             }
         )
@@ -412,10 +498,10 @@ def _source_payload(project: Any, episode: Any, scene: Any, beats: list[Any]) ->
     return json.dumps(source, ensure_ascii=False, indent=2)
 
 
-def _system_prompt() -> str:
+def _system_prompt(route: str) -> str:
     return f"""你是漫剧老李 V{SKILL_VERSION} 总控下的分镜执行器。下面的技能原文是唯一创作标准：
 
-{build_skill_brief()}
+{build_skill_brief(route)}
 
 本应用负责 H3 投喂，因此在完整文字分镜设计之后，还要把镜头归入不超过 15 秒的生成段。
 生成段边界不是剪辑点；故事板面板是动作相位，也不是剪辑点。
@@ -430,6 +516,7 @@ def _user_prompt(
     scene: Any,
     beats: list[Any],
     duration_plan: list[int],
+    route: str,
 ) -> str:
     return f"""请按漫剧老李技能为这一场设计完整文字分镜、H3 生成段和逐段故事板面板链。
 
@@ -444,6 +531,8 @@ def _user_prompt(
 5. 每镜必须写 narrative_function、action、expression、anchor_character、状态前后、光影、色调、声音；有台词必须写 emphasis 重音。
 6. 每段 storyboard 至少 4 格，起始→过程→反应→出口；复杂动作按七态增加。出口帧写全人物、手位、道具状态、光影、轴线、未完成动作。
 7. 每段必须给 clean_grid_prompt，明确 2×2 或相应版式、逐面板画面、统一画风和资产占位，并明确禁止任何文字/字幕/箭头/水印。
+8. 本场路由为 {route}；故事板格数下限为 {_route_panel_minimum(route)}，面板编号必须为 段N-P1...连续编号，每格必须填写 camera。
+9. 多段时，下一段 entrance_frame 六项必须逐字复制上一段 exit_frame 六项，再从该状态继续动作。
 
 本场 H3 工程分段已经由系统计算完成：必须恰好输出 {len(duration_plan)} 段，按顺序每段总时长为
 {json.dumps(duration_plan, ensure_ascii=False)} 秒，总计 {sum(duration_plan)} 秒。镜头内容和切点由你设计，但各段 shots 的 duration_s 相加必须严格等于对应段长。
@@ -452,7 +541,7 @@ JSON 结构：
 {{
   "scene_plan": {{"space_type":"S1-S4/O1-O2/X", "dramatic_goal":"", "axis":"", "blocking":"", "sound_design":"", "color_plan":""}},
   "segments": [{{
-    "shots": [{{"beat_start":1,"beat_end":2,"duration_s":5,"shot_size":"中景","camera_view":"斜角30-60°","camera_move":"固定","anchor_character":"角色名","narrative_function":"本镜推进的信息/关系/决策","action":"具体可见动作并含状态前→后","expression":"具体面部肌肉/眼神/呼吸","dialogue":"原文台词或空串","emphasis":"重音或空串","tone":"","sound":"环境音/动作音/人声，不写BGM","light":"光源与色调"}}],
+    "shots": [{{"beat_start":1,"beat_end":2,"duration_s":5,"shot_size":"中景","camera_view":"斜角30-60°","camera_move":"固定","anchor_character":"角色名","narrative_function":"本镜推进的信息/关系/决策","action":"具体可见动作","expression":"具体面部肌肉/眼神/呼吸","state_before":"动作前人物与道具状态","state_after":"动作后人物与道具状态","dialogue":"原文台词或空串","emphasis":"重音或空串","tone":"","sound":"环境音/动作音/人声，不写BGM","light":"光源与色调"}}],
     "storyboard": {{
       "layout":"2×2", "panel_count":4,
       "panels":[{{"panel_id":"段1-P1","phase":"起始","shot_no":1,"camera":"","description":"","blocking_and_gaze":"","asset_refs":["图CHR-待绑定","图SCN-待绑定"]}}],
@@ -479,7 +568,8 @@ async def design_scene(
     client = await agent_service._client_for(session, model)
     source_duration_s = sum(max(1, int(b.est_seconds or 0) or 2) for b in beats)
     duration_plan = _duration_plan(source_duration_s)
-    base_prompt = _user_prompt(project, episode, scene, beats, duration_plan)
+    route = _scene_route(beats)
+    base_prompt = _user_prompt(project, episode, scene, beats, duration_plan, route)
     prompt = base_prompt
     last_error = ""
     for attempt in range(2):
@@ -488,7 +578,7 @@ async def design_scene(
         chunks: list[str] = []
         async for event in client.stream(
             [
-                {"role": "system", "content": _system_prompt()},
+                {"role": "system", "content": _system_prompt(route)},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.45,
@@ -526,6 +616,7 @@ async def design_scene(
                 scene_id=scene.id,
                 locks=project.locks_json or {},
                 duration_plan=duration_plan,
+                route=route,
             )
         except (ValueError, json.JSONDecodeError) as exc:
             last_error = str(exc)

@@ -1,20 +1,17 @@
 /**
  * 场次成片区块（剧本页内嵌）。
  *
- * 一场戏 → 一条视频，中间是「这段视频到底由什么构成」：
- *   关联设定（人物 / 场景 / 道具 + 各自的设定图）
- *   → 镜头表（景别 · 视角 · 运镜 · 秒）
- *   → 七段式投喂稿（编译产物，可展开看全文）
- *   → 视频任务（提交 / 进度 / 播放器）
+ * 一场戏 → 若干个不超过 15 秒的 H3 生成段：
+ *   生成段规划 → 整段故事板 → 七段式投喂稿 → 视频任务。
  *
- * 设定图与投喂稿里的锚点码同码（@CHR-001 / @SCN-001 / @PRP-001），
- * 所以场景设定图能当首帧、人物设定图能当参考图喂给模型。
+ * 默认使用故事板与人物 / 场景 / 道具做全能参考；需要精确构图或跨段衔接时，
+ * 切换为单幅段首帧 / 段尾帧。两种模式由后端约束为互斥。
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { api } from '@/api/client'
-import type { Asset, SceneVideoPlan } from '@/api/types'
+import type { Asset, Scene, SceneVideoPlan, SeamReport } from '@/api/types'
 
 import { isActive } from '@/features/generation/useGeneration'
 import type { useGeneration } from '@/features/generation/useGeneration'
@@ -23,17 +20,24 @@ import SeamPanel from '@/features/director/SeamPanel'
 /** H3 支持的时长档位（catalog 里 minimax-h3 的 durations） */
 const DURATIONS = [4, 5, 6, 8, 10, 12, 15]
 
-/** 挑一个不超段目标的最大档位 */
-function pickDuration(target: number): number {
-  const t = Math.round(target || 0)
-  const fit = DURATIONS.filter((d) => d <= Math.max(t, 4))
-  return fit.length ? fit[fit.length - 1] : 4
+const ROUTE_LABELS: Record<string, string> = {
+  drama: '文戏拆镜',
+  combat: '动作拆镜',
+  fantasy_combat: '玄幻打戏拆镜',
 }
 
-function qcTone(status: string): string {
-  if (status === 'ok') return 'border-ok/40 bg-ok/10 text-ok'
-  if (status === 'fail') return 'border-bad/40 bg-bad/10 text-bad'
-  return 'border-warn/40 bg-warn/10 text-warn'
+/** 只接受与拆镜段完全一致的 H3 档位；禁止静默缩短。 */
+function pickDuration(target: number): number {
+  const t = Math.round(target || 0)
+  return DURATIONS.includes(t) ? t : 0
+}
+
+type H3PromptResult = {
+  text: string
+  mode: string
+  duration: number
+  issues: { rule: string; severity: string; message: string }[]
+  cached: boolean
 }
 
 /** 锚点 + 缩略图：有关联设定图就显示图，没有就显示锚点码 */
@@ -67,16 +71,44 @@ function SubjectChip({
   )
 }
 
+function frameImagePrompt(
+  scene: Scene,
+  seg: SceneVideoPlan['segments'][number],
+  edge: 'first' | 'last',
+): string {
+  const source = edge === 'first' ? seg.storyboard?.entrance_frame : seg.storyboard?.exit_frame
+  const details = source
+    ? Object.entries(source)
+        .map(([key, value]) => `${key}：${typeof value === 'string' ? value : JSON.stringify(value)}`)
+        .join('；')
+    : ''
+  const label = edge === 'first' ? '段首帧' : '段尾帧'
+  return [
+    `${label}，单幅静态画面，不是分镜宫格`,
+    `场景：${scene.location}，${scene.time_of_day}，${scene.int_ext}`,
+    details,
+    edge === 'first'
+      ? '表现动作发生前的准确站位、视线、持物和构图，不提前画出动作结果'
+      : '表现本段动作完成后的准确站位、视线、持物和构图，作为下一段衔接依据',
+    `${seg.ratio}构图，无文字、无字幕、无水印、无边框`,
+  ]
+    .filter(Boolean)
+    .join('。')
+}
+
 export default function SceneVideoBlock({
-  sceneId,
+  projectId,
+  scene,
   gen,
   onPlanChanged,
 }: {
-  sceneId: string
+  projectId: string
+  scene: Scene
   gen: ReturnType<typeof useGeneration>
   /** 拆镜 / 编译完成后通知外层刷新分镜数据 */
   onPlanChanged?: () => void
 }) {
+  const sceneId = scene.id
   const [open, setOpen] = useState(false)
   const [plan, setPlan] = useState<SceneVideoPlan | null>(null)
   const [loading, setLoading] = useState(false)
@@ -86,12 +118,18 @@ export default function SceneVideoBlock({
   const [segIdx, setSegIdx] = useState(0)
   const [duration, setDuration] = useState(0)
   const [renderUrls, setRenderUrls] = useState<Record<string, string>>({})
+  const [frameAssets, setFrameAssets] = useState<Asset[]>([])
+  const [framesLoading, setFramesLoading] = useState(false)
+  const [firstFrameAssetId, setFirstFrameAssetId] = useState('')
+  const [lastFrameAssetId, setLastFrameAssetId] = useState('')
+  const [h3Prompt, setH3Prompt] = useState<H3PromptResult | null>(null)
+  const [h3Compiling, setH3Compiling] = useState(false)
   /**
    * 喂图模式 —— 后端硬约束：首尾帧与参考素材不能混用，必须二选一。
-   * refs  = 人物/道具设定图当参考图（锁角色一致性，多图）
-   * frame = 场景设定图当首帧（承接构图，单图）
+   * refs   = 人物/场景/道具 + 故事板，锁定角色和空间一致性（默认）
+   * frames = 段首/段尾的单幅画面，强控制构图和衔接（高级）
    */
-  const [feedMode, setFeedMode] = useState<'refs' | 'frame'>('refs')
+  const [feedMode, setFeedMode] = useState<'refs' | 'frames'>('refs')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -113,6 +151,17 @@ export default function SceneVideoBlock({
   }, [open, load])
 
   const seg = plan?.segments[segIdx] ?? null
+
+  const firstFrameTask = seg
+    ? gen.tasks.find(
+        (item) => item.kind === 'image' && item.target_kind === 'segment_first_frame' && item.target_id === seg.id,
+      )
+    : undefined
+  const lastFrameTask = seg
+    ? gen.tasks.find(
+        (item) => item.kind === 'image' && item.target_kind === 'segment_last_frame' && item.target_id === seg.id,
+      )
+    : undefined
 
   // 时长默认跟段目标走
   useEffect(() => {
@@ -152,14 +201,6 @@ export default function SceneVideoBlock({
     seg?.storyboard?.asset?.thumb_url ??
     null
 
-  /** 首帧必须是单一画面：优先镜1关键帧，不能把多面板故事板整张当首帧。 */
-  const firstFrameAssetId = useMemo(() => {
-    if (!plan || !seg) return null
-    const shotFrame = seg.shots.find((s) => s.keyframe_asset_id)?.keyframe_asset_id
-    if (shotFrame) return shotFrame
-    return plan.assets[plan.subjects.scene.anchor]?.asset_id ?? null
-  }, [plan, seg])
-
   /** 已锁定的角色、场景、道具资产；生成故事板时先用它们锁定一致性。 */
   const settingAssetIds = useMemo(() => {
     if (!plan || !seg) return []
@@ -183,34 +224,111 @@ export default function SceneVideoBlock({
     [storyboardAssetId, settingAssetIds],
   )
 
+  useEffect(() => {
+    setH3Prompt(null)
+  }, [seg?.id, feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds])
+
+  const loadFrameAssets = useCallback(async () => {
+    if (!seg || feedMode !== 'frames') return
+    setFramesLoading(true)
+    try {
+      const [assetsResult, seamReport] = await Promise.all([
+        api.get<{ items: Asset[] }>(`/projects/${projectId}/assets?kind=image&limit=200`),
+        api.get<SeamReport>(`/scenes/${sceneId}/seam-report`).catch(() => null),
+      ])
+      setFrameAssets(
+        assetsResult.items.filter(
+          (asset) =>
+            asset.role === 'keyframe' ||
+            ['segment_first_frame', 'segment_last_frame', 'seam', 'shot'].includes(
+              asset.target_kind ?? '',
+            ),
+        ),
+      )
+      const previousSeam = seamReport?.seams.find(
+        (item) => item.next_segment_no === seg.segment_no && item.seam_ready,
+      )
+      setFirstFrameAssetId(firstFrameTask?.asset_id ?? previousSeam?.seam_asset_id ?? '')
+      setLastFrameAssetId(lastFrameTask?.asset_id ?? '')
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : '首尾帧素材加载失败')
+    } finally {
+      setFramesLoading(false)
+    }
+  }, [feedMode, firstFrameTask?.asset_id, lastFrameTask?.asset_id, projectId, sceneId, seg])
+
+  useEffect(() => {
+    void loadFrameAssets()
+  }, [loadFrameAssets])
+
+  const generateFrame = (edge: 'first' | 'last', force = false) => {
+    if (!seg) return
+    void gen.submit(
+      {
+        prompt: frameImagePrompt(scene, seg, edge),
+        targetKind: edge === 'first' ? 'segment_first_frame' : 'segment_last_frame',
+        targetId: seg.id,
+        aspectRatio: seg.ratio || '9:16',
+        referenceAssetIds: settingAssetIds.slice(0, 8),
+        force,
+      },
+      `${edge === 'first' ? 'first' : 'last'}-frame-${seg.id}`,
+    )
+  }
+
   /**
    * 最终提交参数 —— 首尾帧与参考素材二选一（后端 422 约束）。
-   * refs 模式：一律不传首帧，人物/道具设定图当参考图锁一致性。
-   * frame 模式：一律不传参考图，场景设定图（或镜1分镜图）当首帧承接构图。
+   * refs 模式：人物/场景/道具和故事板作为参考图，默认锁一致性。
+   * frames 模式：只传单幅段首/段尾帧，不混入参考素材。
    */
   const feedArgs = useMemo(() => {
-    if (feedMode === 'frame') {
+    if (feedMode === 'frames') {
       return {
-        firstFrameAssetId: firstFrameAssetId ?? undefined,
+        firstFrameAssetId: firstFrameAssetId || undefined,
+        lastFrameAssetId: lastFrameAssetId || undefined,
         referenceAssetIds: [] as string[],
       }
     }
     return {
       firstFrameAssetId: undefined,
+      lastFrameAssetId: undefined,
       referenceAssetIds: referenceAssetIds.slice(0, 9),
     }
-  }, [feedMode, firstFrameAssetId, referenceAssetIds])
+  }, [feedMode, firstFrameAssetId, lastFrameAssetId, referenceAssetIds])
 
-  const submitVideo = (force = false) => {
-    if (!plan || !seg) return
-    void gen.submitVideo(
+  const compileH3 = async (): Promise<H3PromptResult | null> => {
+    if (!seg || duration === 0) return null
+    setH3Compiling(true)
+    setError(null)
+    try {
+      const result = await api.post<H3PromptResult>(`/segments/${seg.id}/h3-prompt`, {
+        first_frame_asset_id: feedArgs.firstFrameAssetId,
+        last_frame_asset_id: feedArgs.lastFrameAssetId,
+        reference_asset_ids: feedArgs.referenceAssetIds,
+      })
+      setH3Prompt(result)
+      return result
+    } catch (compileError) {
+      setError(compileError instanceof Error ? compileError.message : 'H3 原生提示词编译失败')
+      return null
+    } finally {
+      setH3Compiling(false)
+    }
+  }
+
+  const submitVideo = async (force = false) => {
+    if (!plan || !seg || duration === 0) return
+    const compiled = h3Prompt ?? (await compileH3())
+    if (!compiled) return
+    await gen.submitVideo(
       {
-        prompt: seg.plan.text,
+        prompt: compiled.text,
         segmentId: seg.id,
         resolution: '768P',
         duration,
         ratio: seg.ratio || '9:16',
         firstFrameAssetId: feedArgs.firstFrameAssetId,
+        lastFrameAssetId: feedArgs.lastFrameAssetId,
         referenceAssetIds: feedArgs.referenceAssetIds,
         force,
       },
@@ -226,7 +344,7 @@ export default function SceneVideoBlock({
         targetKind: 'storyboard',
         targetId: seg.id,
         aspectRatio: '16:9',
-        referenceAssetIds: settingAssetIds,
+        referenceAssetIds: settingAssetIds.slice(0, 8),
         force,
       },
       `stb-${seg.id}`,
@@ -237,9 +355,9 @@ export default function SceneVideoBlock({
     setLoading(true)
     setError(null)
     try {
-      const result = await api.post<{ agent_session_id?: string }>(
-        `/scenes/${sceneId}/auto-storyboard`,
-      )
+      const result = await api.post<{ agent_session_id?: string }>(`/scenes/${sceneId}/auto-storyboard`, {
+        force: Boolean(plan?.segments.length),
+      })
       if (result.agent_session_id) {
         window.dispatchEvent(
           new CustomEvent('aidrama:agent-session-created', {
@@ -266,12 +384,11 @@ export default function SceneVideoBlock({
           className="flex items-center gap-1.5 text-[11px] font-medium text-ink hover:text-accent"
         >
           <span className="text-[9px] text-ink-faint">{open ? '▼' : '▶'}</span>
-          成片
+          视频生产
         </button>
         {plan && plan.segments.length > 0 && (
           <span className="font-mono text-[10px] text-ink-faint">
-            {plan.segments.length} 段 · {plan.subjects.characters.length} 人物 /{' '}
-            {plan.subjects.props.length} 道具
+            {plan.segments.length} 个生成段 · 每段 ≤ {plan.limits.max_segment_seconds}s
           </span>
         )}
         <div className="ml-auto flex items-center gap-1.5">
@@ -281,9 +398,9 @@ export default function SceneVideoBlock({
                 onClick={() => void autoStoryboard()}
                 disabled={loading}
                 className="rounded border border-border px-1.5 py-0.5 text-[10px] text-ink-dim hover:border-accent/50 hover:text-accent disabled:opacity-50"
-                title="启动智能体读取漫剧老李 sd-storyboard-engine，设计分镜、H3 生成段与故事板（已有段则不覆盖）"
+                title="启动智能体读取漫剧老李技能，先生成并校验新稿；通过门禁后再替换已有分镜"
               >
-                {loading ? '智能体拆镜中…' : '智能体拆镜'}
+                {loading ? '智能体拆镜中…' : plan?.segments.length ? '重新智能拆镜' : '智能体拆镜'}
               </button>
               <button
                 onClick={() => void load()}
@@ -316,101 +433,128 @@ export default function SceneVideoBlock({
           </button>
         </div>
       ) : (
-        <div className="space-y-2.5 p-2.5">
-          {/* 关联设定：人物 / 场景 / 道具 + 设定图 */}
-          <div className="flex flex-wrap gap-1.5">
-            {plan.subjects.characters.map((c) => (
-              <SubjectChip
-                key={c.anchor}
-                anchor={c.anchor}
-                label={c.name}
-                asset={plan.assets[c.anchor]}
-              />
-            ))}
-            <SubjectChip
-              anchor={plan.subjects.scene.anchor}
-              label={`${plan.subjects.scene.location}${
-                plan.subjects.scene.int_ext ? `·${plan.subjects.scene.int_ext}` : ''
-              }`}
-              asset={plan.assets[plan.subjects.scene.anchor]}
-            />
-            {plan.subjects.props.map((p) => (
-              <SubjectChip
-                key={p.anchor}
-                anchor={p.anchor}
-                label={p.name}
-                asset={plan.assets[p.anchor]}
-              />
-            ))}
+        <div className="space-y-3 p-2.5">
+          <div className="rounded-lg border border-accent/20 bg-accent/[0.055] px-3 py-2.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+              <span className="font-medium text-accent">生产逻辑</span>
+              <span className="text-ink-dim">生成段规划</span>
+              <span className="text-ink-faint">→</span>
+              <span className="text-ink-dim">整段故事板</span>
+              <span className="text-ink-faint">→</span>
+              <span className="text-ink-dim">H3 段视频</span>
+            </div>
+            <p className="mt-1 text-[10px] leading-relaxed text-ink-faint">
+              默认使用故事板和人物、场景、道具做全能参考；只有需要强衔接时才准备段首帧或段尾帧。
+            </p>
           </div>
 
-          {/* 段选择 */}
-          {plan.segments.length > 1 && (
-            <div className="flex gap-1">
-              {plan.segments.map((sg, i) => (
-                <button
-                  key={sg.id}
-                  onClick={() => setSegIdx(i)}
-                  className={`rounded px-2 py-0.5 text-[10px] transition-colors ${
-                    i === segIdx
-                      ? 'bg-accent/15 text-accent'
-                      : 'text-ink-dim hover:bg-white/[0.06]'
-                  }`}
-                >
-                  段{sg.segment_no} · {sg.target_duration_s}s
-                </button>
+          {/* 关联设定：人物 / 场景 / 道具 + 设定图 */}
+          <details className="rounded-lg border border-border-soft bg-surface/30 px-2.5 py-2">
+            <summary className="cursor-pointer text-[10px] font-medium text-ink-dim">
+              本场统一资产 · {plan.subjects.characters.length} 人物 / {plan.subjects.props.length} 道具
+            </summary>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {plan.subjects.characters.map((c) => (
+                <SubjectChip
+                  key={c.anchor}
+                  anchor={c.anchor}
+                  label={c.name}
+                  asset={plan.assets[c.anchor]}
+                />
+              ))}
+              <SubjectChip
+                anchor={plan.subjects.scene.anchor}
+                label={`${plan.subjects.scene.location}${
+                  plan.subjects.scene.int_ext ? `·${plan.subjects.scene.int_ext}` : ''
+                }`}
+                asset={plan.assets[plan.subjects.scene.anchor]}
+              />
+              {plan.subjects.props.map((p) => (
+                <SubjectChip
+                  key={p.anchor}
+                  anchor={p.anchor}
+                  label={p.name}
+                  asset={plan.assets[p.anchor]}
+                />
               ))}
             </div>
-          )}
+          </details>
 
-          {/* 镜头表：机位三要素 */}
-          {seg && (
-            <div className="overflow-hidden rounded border border-border-soft">
-              <div className="flex flex-wrap items-center gap-1.5 border-b border-border-soft bg-surface px-2 py-1 text-[10px] text-ink-faint">
-                <span className="font-medium text-ink-dim">镜头表</span>
-                <span className={`rounded border px-1.5 py-0.5 ${qcTone(seg.plan.qc_status)}`}>
-                  QC {seg.plan.qc_status === 'ok' ? '通过' : seg.plan.qc_status === 'fail' ? '未过' : '提示'}
-                </span>
-                <span className="font-mono">{seg.shots.length} 镜</span>
-                <span className="font-mono">{seg.target_duration_s}s</span>
-                <span className="font-mono">稿 {seg.plan.chars} 字</span>
-                <span className="font-mono">{seg.ratio}</span>
-              </div>
-              <div className="divide-y divide-border-soft">
-                {seg.shots.map((s) => (
-                  <div key={s.shot_no} className="flex items-center gap-2 px-2 py-1 text-[10.5px]">
-                    <span className="w-8 shrink-0 font-mono text-ink-faint">镜{s.shot_no}</span>
-                    <span className="rounded border border-border bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] text-ink-dim">
-                      {s.shot_size}
-                    </span>
-                    <span className="rounded border border-border bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] text-ink-dim">
-                      {s.camera_view}
-                    </span>
-                    <span className="rounded border border-border bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] text-ink-dim">
-                      {s.camera_move}
-                    </span>
-                    <span className="w-8 shrink-0 font-mono text-ink-faint">{s.duration_s}s</span>
-                    <span className="truncate text-ink-dim">
-                      {s.anchor_character && (
-                        <span className="text-accent">{s.anchor_character} · </span>
-                      )}
-                      {s.dialogue || s.action}
-                    </span>
-                  </div>
-                ))}
-              </div>
+          {/* 段选择 */}
+          <div>
+            <div className="mb-1.5 flex items-center gap-2 text-[10px]">
+              <span className="font-medium text-ink">1. 选择视频生成段</span>
+              <span className="text-ink-faint">一个段对应一次 H3 生成任务</span>
             </div>
-          )}
+            <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
+              {plan.segments.map((sg, i) => {
+                const hasStoryboard = Boolean(
+                  gen.tasks.find(
+                    (item) =>
+                      item.kind === 'image' &&
+                      item.target_kind === 'storyboard' &&
+                      item.target_id === sg.id &&
+                      item.status === 'succeeded',
+                  ) ?? sg.storyboard?.asset,
+                )
+                const hasVideo = Boolean(
+                  gen.tasks.find(
+                    (item) =>
+                      item.kind === 'video' &&
+                      item.target_kind === 'segment' &&
+                      item.target_id === sg.id &&
+                      item.status === 'succeeded',
+                  ) ?? sg.render_asset_id,
+                )
+                return (
+                  <button
+                    key={sg.id}
+                    onClick={() => setSegIdx(i)}
+                    className={`rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                      i === segIdx
+                        ? 'border-accent/50 bg-accent/10'
+                        : 'border-border-soft bg-surface/40 hover:border-accent/30'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 text-[11px]">
+                      <span
+                        className={
+                          i === segIdx ? 'font-medium text-accent' : 'font-medium text-ink'
+                        }
+                      >
+                        生成段 {sg.segment_no}
+                      </span>
+                      <span className="font-mono text-ink-faint">{sg.target_duration_s}s</span>
+                      <span className="ml-auto text-[9px] text-ink-faint">
+                        拍 {sg.beat_start}–{sg.beat_end}
+                      </span>
+                    </span>
+                    <span className="mt-1 flex gap-2 text-[9.5px]">
+                      <span className={hasStoryboard ? 'text-ok' : 'text-ink-faint'}>
+                        {hasStoryboard ? '● 故事板已完成' : '○ 待生成故事板'}
+                      </span>
+                      <span className={hasVideo ? 'text-ok' : 'text-ink-faint'}>
+                        {hasVideo ? '● 视频已完成' : '○ 待生成视频'}
+                      </span>
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
 
           {/* 故事板图：一生成段一张多面板 CLEAN_GRID，作为视频参考图，不作为首帧。 */}
           {seg?.storyboard && (
             <div className="overflow-hidden rounded border border-border-soft bg-surface/40">
               <div className="flex flex-wrap items-center gap-2 border-b border-border-soft px-2 py-1.5 text-[10px]">
-                <span className="font-medium text-ink">故事板图</span>
+                <span className="font-medium text-ink">2. 整段故事板</span>
+                <span className="rounded bg-accent/10 px-1.5 py-0.5 text-accent">
+                  漫剧老李 · {ROUTE_LABELS[seg.storyboard_route] || '文戏拆镜'}
+                </span>
                 <span className="font-mono text-ink-faint">
                   段{seg.segment_no} · {seg.storyboard.panel_count}格 · {seg.storyboard.layout}
                 </span>
-                <span className="text-ink-faint">动作相位参考，不代表切镜</span>
+                <span className="text-ink-faint">确认动作过程、站位和段首段尾</span>
                 <button
                   className="ml-auto rounded border border-border px-1.5 py-0.5 text-ink-dim hover:border-accent/50 hover:text-accent"
                   onClick={() => setShowStoryboardPrompt((value) => !value)}
@@ -436,6 +580,14 @@ export default function SceneVideoBlock({
                   {seg.storyboard.clean_grid_prompt}
                 </pre>
               )}
+              {(seg.p3_checklist || seg.p45_previs_prompt) && (
+                <details className="border-b border-border-soft px-2 py-1.5 text-[10px] text-ink-faint">
+                  <summary className="cursor-pointer text-ink-dim">
+                    {seg.p3_checklist || 'P3 交付检查'} · P4.5 预演附件
+                  </summary>
+                  <p className="mt-1 whitespace-pre-wrap leading-relaxed">{seg.p45_previs_prompt}</p>
+                </details>
+              )}
               {storyboardTask?.status === 'failed' && (
                 <p className="px-2 py-1.5 text-[10px] text-bad">
                   故事板生成失败：{storyboardTask.error_message ?? '未知原因'}
@@ -443,20 +595,44 @@ export default function SceneVideoBlock({
               )}
               {storyboardUrl ? (
                 <div className="grid gap-2 p-2 sm:grid-cols-[minmax(0,1fr)_220px]">
-                  <img src={storyboardUrl} alt={`第${seg.segment_no}段故事板`} className="max-h-72 w-full rounded object-contain bg-black/30" />
-                  <div className="space-y-1 text-[10px] leading-relaxed text-ink-faint">
-                    <p>视频“锁角色”模式会优先把这张故事板作为参考图，再补人物、场景和道具设定图。</p>
-                    <p>整张多面板图不会作为首帧，避免模型把宫格边框和多画面复制进视频。</p>
+                  <img
+                    src={storyboardUrl}
+                    alt={`第${seg.segment_no}段故事板`}
+                    className="max-h-72 w-full rounded bg-black/30 object-contain"
+                  />
+                  <div className="space-y-1.5 text-[10px] leading-relaxed text-ink-faint">
+                    <p className="font-medium text-ink-dim">格子是动作相位，不是剪辑点</p>
+                    {seg.storyboard.panels.map((panel, index) => (
+                      <p key={panel.panel_id}>
+                        <span className="font-mono text-accent">{index + 1}</span> ·{' '}
+                        {panel.phase} · {panel.description}
+                      </p>
+                    ))}
+                    <p>确认后，整张图只作视频参考，不直接当首帧。</p>
                   </div>
                 </div>
               ) : (
-                <p className="px-2 py-2 text-[10px] text-ink-faint">
-                  先生成本段 CLEAN_GRID。生成成功后会自动进入本段的视频参考图列表。
-                </p>
+                <div className="p-2">
+                  <div className="grid gap-1.5 sm:grid-cols-2">
+                    {seg.storyboard.panels.map((panel, index) => (
+                      <div
+                        key={panel.panel_id}
+                        className="rounded border border-border-soft bg-canvas px-2 py-1.5 text-[10px]"
+                      >
+                        <p className="font-medium text-ink-dim">
+                          格 {index + 1} · {panel.phase}
+                        </p>
+                        <p className="mt-0.5 line-clamp-2 text-ink-faint">{panel.description}</p>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="mt-2 text-[10px] text-ink-faint">
+                    文字规划已完成。生成 CLEAN_GRID 后确认人物站位和动作连续性，即可进入视频生成。
+                  </p>
+                </div>
               )}
             </div>
           )}
-
           {/* 段缝衔接（多段才有意义） */}
           {plan.segments.length > 1 && (
             <SeamPanel sceneId={sceneId} onChanged={onPlanChanged} />
@@ -482,107 +658,190 @@ export default function SceneVideoBlock({
             </div>
           )}
 
-          {/* 七段式投喂稿 */}
+          {/* 七段式是上游中间稿；H3 原生稿必须按当前素材模式另行编译。 */}
           {seg && (
             <div className="rounded border border-border-soft">
               <button
-                onClick={() => setShowPrompt((v) => !v)}
+                onClick={() => {
+                  const next = !showPrompt
+                  setShowPrompt(next)
+                  if (next && !h3Prompt) void compileH3()
+                }}
                 className="flex w-full items-center gap-2 px-2 py-1 text-[10px] text-ink-dim hover:text-ink"
               >
-                <span>七段式投喂稿</span>
-                <span className="font-mono text-ink-faint">{seg.plan.chars} 字</span>
+                <span className="font-medium text-ink">3. H3 视频提示词</span>
+                <span>{h3Prompt ? `${h3Prompt.mode} 原生稿` : '按当前素材编译三字段/六段式'}</span>
+                {h3Prompt && <span className="font-mono text-ink-faint">{h3Prompt.text.length} 字符</span>}
                 <span className="ml-auto">{showPrompt ? '收起' : '展开'}</span>
               </button>
               {showPrompt && (
                 <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words border-t border-border-soft px-2 py-1.5 font-mono text-[10px] leading-relaxed text-ink-dim">
-                  {seg.plan.text}
+                  {h3Compiling
+                    ? '智能体正在按漫剧老李 H3 适配规范编译，并执行 H1~H12 门禁…'
+                    : h3Prompt?.text ?? '尚未生成 H3 原生稿。'}
                 </pre>
               )}
+              <details className="border-t border-border-soft px-2 py-1 text-[9px] text-ink-faint">
+                <summary className="cursor-pointer">查看七段式中间稿</summary>
+                <pre className="mt-1 max-h-52 overflow-y-auto whitespace-pre-wrap break-words font-mono leading-relaxed">
+                  {seg.plan.text}
+                </pre>
+              </details>
             </div>
           )}
 
-          {/* 视频 */}
-          <div className="flex flex-wrap items-center gap-2 text-[10px] text-ink-faint">
-            {!videoReady && (
-              <span className="rounded border border-warn/40 bg-warn/10 px-1.5 py-0.5 text-warn">
-                还没配 CompShare Key，提交会被拒
-              </span>
-            )}
-            <label className="flex items-center gap-1">
-              时长
-              <select
-                className="field-sm !w-16 shrink-0"
-                value={duration}
-                onChange={(e) => setDuration(Number(e.target.value))}
-              >
-                {DURATIONS.map((d) => (
-                  <option key={d} value={d}>
-                    {d}s
-                  </option>
-                ))}
-              </select>
-            </label>
-            {/* 喂图模式：后端要求首尾帧与参考素材二选一，不能同时传 */}
-            <span className="flex items-center gap-1">
-              喂图
+          {/* H3 输入模式与视频生成 */}
+          <div className="overflow-hidden rounded border border-border-soft bg-surface/30">
+            <div className="flex flex-wrap items-center gap-2 border-b border-border-soft px-2.5 py-2 text-[10px]">
+              <span className="font-medium text-ink">H3 输入模式</span>
               <button
                 onClick={() => setFeedMode('refs')}
-                className={`rounded px-1.5 py-0.5 text-[10px] transition-colors ${
+                className={`rounded px-2 py-1 transition-colors ${
                   feedMode === 'refs'
-                    ? 'bg-accent/15 text-accent'
+                    ? 'bg-accent/15 font-medium text-accent'
                     : 'border border-border text-ink-dim hover:text-ink'
                 }`}
-                title="故事板 + 人物/场景/道具设定图作为参考图（最多 9 张）"
               >
-                故事板+设定
+                全能参考 · 推荐
               </button>
               <button
-                onClick={() => setFeedMode('frame')}
-                className={`rounded px-1.5 py-0.5 text-[10px] transition-colors ${
-                  feedMode === 'frame'
-                    ? 'bg-accent/15 text-accent'
+                onClick={() => setFeedMode('frames')}
+                className={`rounded px-2 py-1 transition-colors ${
+                  feedMode === 'frames'
+                    ? 'bg-accent/15 font-medium text-accent'
                     : 'border border-border text-ink-dim hover:text-ink'
                 }`}
-                title="场景设定图当首帧（承接构图，单图）"
               >
-                承接构图
+                首尾帧 · 高级
               </button>
-            </span>
-            {feedMode === 'frame' ? (
-              firstFrameAssetId ? (
-                <span className="text-ok">· 首帧用场景设定图</span>
-              ) : (
-                <span className="text-warn">· 无首帧图（这段没有场景设定图）</span>
-              )
-            ) : referenceAssetIds.length > 0 ? (
-              <span className="text-ok">
-                · 参考 {referenceAssetIds.length} 张图{storyboardAssetId ? '（含本段故事板）' : ''}
-              </span>
+              <span className="text-ink-faint">两种模式不能混用</span>
+            </div>
+
+            {feedMode === 'refs' ? (
+              <div className="px-2.5 py-2 text-[10px] leading-relaxed text-ink-faint">
+                <p>
+                  使用本段故事板和人物、场景、道具设定图，适合多人物、多镜头和大多数剧情段。
+                </p>
+                <p className={referenceAssetIds.length > 0 ? 'mt-1 text-ok' : 'mt-1 text-warn'}>
+                  当前绑定 {referenceAssetIds.length} 张参考图
+                  {storyboardAssetId ? '，包含本段故事板' : '，本段故事板图尚未生成'}。
+                </p>
+              </div>
             ) : (
-              <span className="text-warn">· 无设定图（人物/道具都没出图）</span>
+              <div className="space-y-2 px-2.5 py-2">
+                <p className="text-[10px] leading-relaxed text-ink-faint">
+                  用单幅段首帧或段首＋段尾帧强控构图。多面板故事板不会被当作首帧。
+                </p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <div className="rounded border border-border-soft bg-canvas p-2">
+                    <div className="mb-1 flex items-center gap-2 text-[10px]">
+                      <span className="font-medium text-ink">段首帧</span>
+                      {isActive(firstFrameTask) && <span className="text-accent">生成中…</span>}
+                      <button
+                        className="ml-auto rounded border border-border px-1.5 py-0.5 text-ink-dim hover:text-accent disabled:opacity-50"
+                        disabled={!seg || isActive(firstFrameTask)}
+                        onClick={() => generateFrame('first', Boolean(firstFrameTask?.asset_id))}
+                      >
+                        {firstFrameTask?.asset_id ? '重新生成' : '智能生成'}
+                      </button>
+                    </div>
+                    <select
+                      className="field-sm w-full"
+                      value={firstFrameAssetId}
+                      disabled={framesLoading}
+                      onChange={(event) => setFirstFrameAssetId(event.target.value)}
+                    >
+                      <option value="">不使用段首帧</option>
+                      {frameAssets.map((asset) => (
+                        <option key={asset.id} value={asset.id}>
+                          {asset.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="rounded border border-border-soft bg-canvas p-2">
+                    <div className="mb-1 flex items-center gap-2 text-[10px]">
+                      <span className="font-medium text-ink">段尾帧</span>
+                      {isActive(lastFrameTask) && <span className="text-accent">生成中…</span>}
+                      <button
+                        className="ml-auto rounded border border-border px-1.5 py-0.5 text-ink-dim hover:text-accent disabled:opacity-50"
+                        disabled={!seg || isActive(lastFrameTask)}
+                        onClick={() => generateFrame('last', Boolean(lastFrameTask?.asset_id))}
+                      >
+                        {lastFrameTask?.asset_id ? '重新生成' : '智能生成'}
+                      </button>
+                    </div>
+                    <select
+                      className="field-sm w-full"
+                      value={lastFrameAssetId}
+                      disabled={framesLoading}
+                      onChange={(event) => setLastFrameAssetId(event.target.value)}
+                    >
+                      <option value="">不使用段尾帧</option>
+                      {frameAssets.map((asset) => (
+                        <option key={asset.id} value={asset.id}>
+                          {asset.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                {!firstFrameAssetId && !lastFrameAssetId && (
+                  <p className="text-[10px] text-warn">请至少生成或选择一张段首帧/段尾帧。</p>
+                )}
+              </div>
             )}
-            {running && (
-              <span className="flex items-center gap-1 text-accent">
-                <span className="h-2.5 w-2.5 animate-spin rounded-full border-[1.5px] border-accent border-t-transparent" />
-                生成中 {task?.progress ?? 0}%
-              </span>
-            )}
-            {task?.status === 'failed' && (
-              <span className="text-bad">失败：{task.error_message ?? '未知原因'}</span>
-            )}
-            <button
-              onClick={() => submitVideo(Boolean(videoUrl))}
-              disabled={busy || running || !seg}
-              className="btn-primary ml-auto py-1 text-[11px] disabled:opacity-50"
-            >
-              {busy ? '提交中…' : running ? '生成中…' : videoUrl ? '重新生成视频' : '生成视频'}
-            </button>
+
+            <div className="flex flex-wrap items-center gap-2 border-t border-border-soft px-2.5 py-2 text-[10px] text-ink-faint">
+              {!videoReady && (
+                <span className="rounded border border-warn/40 bg-warn/10 px-1.5 py-0.5 text-warn">
+                  还没配 CompShare Key，提交会被拒
+                </span>
+              )}
+              <label className="flex items-center gap-1">
+                时长
+                <span className="rounded border border-border px-2 py-1 font-mono text-ink-dim">
+                  {duration ? `${duration}s` : '非法'}
+                </span>
+              </label>
+              {h3Compiling && <span className="text-accent">编译 H3 原生稿并过门禁…</span>}
+              {running && (
+                <span className="flex items-center gap-1 text-accent">
+                  <span className="h-2.5 w-2.5 animate-spin rounded-full border-[1.5px] border-accent border-t-transparent" />
+                  生成中 {task?.progress ?? 0}%
+                </span>
+              )}
+              {task?.status === 'failed' && (
+                <span className="text-bad">失败：{task.error_message ?? '未知原因'}</span>
+              )}
+              <button
+                onClick={() => void submitVideo(Boolean(videoUrl))}
+                disabled={
+                  busy ||
+                  running ||
+                  h3Compiling ||
+                  !seg ||
+                  duration === 0 ||
+                  (feedMode === 'frames' && !firstFrameAssetId && !lastFrameAssetId)
+                }
+                className="btn-primary ml-auto py-1 text-[11px] disabled:opacity-50"
+              >
+                {h3Compiling
+                  ? '编译提示词…'
+                  : busy
+                    ? '提交中…'
+                    : running
+                      ? '生成中…'
+                      : videoUrl
+                        ? '重新生成视频'
+                        : '生成视频'}
+              </button>
+            </div>
           </div>
 
-          {seg && duration !== Math.round(seg.target_duration_s) && (
+          {seg && duration === 0 && (
             <p className="text-[10px] text-warn">
-              段目标 {seg.target_duration_s}s，H3 档位只能 {DURATIONS.join('/')}s，这里填 {duration}s ——
-              对不上会记进任务参数便于排查。
+              旧分镜段目标为 {seg.target_duration_s}s，不属于 H3 的 {DURATIONS.join('/')} 秒档位。请点击“重新智能拆镜”，系统不会再静默改时长。
             </p>
           )}
 

@@ -96,6 +96,15 @@ const META_LABEL: Record<string, string> = {
   segments: '生成段数',
   shots: '真实镜头数',
   material_mode: '素材模式',
+  storyboard_route: '拆镜路由',
+  duration_plan: 'H3 分段时长',
+  repairs: '时长校正明细',
+  attempt: '门禁版本',
+  error: '失败字段',
+  next_action: '下一步',
+  coverage_ready: '节拍覆盖通过',
+  agent_report_error: '智能体异常',
+  chars: '提示词字符数',
   phase: '处理阶段',
 }
 

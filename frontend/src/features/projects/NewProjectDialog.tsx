@@ -168,7 +168,7 @@ export default function NewProjectDialog({
   const [template, setTemplate] = useState(initialTemplate)
   const [idea, setIdea] = useState(initialIdea)
   const [name, setName] = useState('')
-  const [ratio, setRatio] = useState('9:16')
+  const [ratio, setRatio] = useState('')
   const [segment, setSegment] = useState(5)
   const [target, setTarget] = useState(90)
   const [episodeCount, setEpisodeCount] = useState(3)
@@ -178,12 +178,12 @@ export default function NewProjectDialog({
   const [error, setError] = useState<string | null>(null)
   // 七道锁的选择值（画幅单独用 ratio 存）
   const [locks, setLocks] = useState<Record<string, string>>({
-    lock_track: 'domestic',
-    lock_source: 'original',
-    lock_model_version: 'minimax-h3',
-    lock_delivery: 'both',
-    lock_splice_mode: 'last_frame_hold',
-    lock_style_lock: 'recommend',
+    lock_track: '',
+    lock_source: '',
+    lock_model_version: '',
+    lock_delivery: '',
+    lock_splice_mode: '',
+    lock_style_lock: '',
   })
 
   useEffect(() => {
@@ -205,7 +205,8 @@ export default function NewProjectDialog({
 
   const picked = templates.find((t) => t.key === template) ?? templates[0]
   const segments = Math.max(1, Math.ceil(target / segment))
-  const multi = target > segment
+  const modelCap = locks.lock_model_version === 'seedance-2.5' ? 30 : 15
+  const multi = Boolean(locks.lock_model_version) && target / modelCap > 1
 
   /** 想法文本变了就试着抠集数；用户手动设过就不抢 */
   const onIdea = (v: string) => {
@@ -218,8 +219,19 @@ export default function NewProjectDialog({
   const canNext = useMemo(() => {
     if (step === 0) return Boolean(template)
     if (step === 1) return name.trim().length > 0
+    if (step === 2) {
+      const baseReady = Boolean(
+        locks.lock_track &&
+          locks.lock_source &&
+          locks.lock_model_version &&
+          ratio &&
+          locks.lock_delivery &&
+          locks.lock_style_lock,
+      )
+      return baseReady && (!multi || Boolean(locks.lock_splice_mode))
+    }
     return true
-  }, [step, template, name])
+  }, [step, template, name, locks, ratio, multi])
 
   const goNext = () => {
     if (step === 0) {

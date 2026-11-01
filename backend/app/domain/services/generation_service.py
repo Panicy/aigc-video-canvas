@@ -479,6 +479,32 @@ async def submit_video(
         segment = await session.get(StoryboardSegment, segment_id)
         if segment is None or segment.project_id != project_id:
             raise NotFound("分镜段不存在", detail={"segment_id": segment_id})
+        if abs(float(segment.target_duration_s) - duration) > 0.5:
+            raise ValidationError(
+                f"提交时长 {duration}s 与分镜段目标 {segment.target_duration_s}s 不一致",
+                code="segment_duration_mismatch",
+                detail={"segment_target": float(segment.target_duration_s), "submitted": duration},
+                hint="重新执行智能体拆镜；禁止静默缩短或拉长生成段",
+            )
+
+        # H3 支线必须提交原生三字段/六段式。任何旧页面或手工 API 直接传中文七段式，
+        # 都在服务端被拦截，避免绕过前端的编译按钮。
+        from app.domain.services import h3_prompt_service
+
+        h3_mode = h3_prompt_service.mode_from_inputs(
+            first_frame=first_frame_asset_id,
+            last_frame=last_frame_asset_id,
+            reference_ids=ref_ids,
+        )
+        h3_issues = h3_prompt_service.validate_h3_text(prompt, mode=h3_mode, duration=duration)
+        h3_failures = [item for item in h3_issues if item["severity"] == "fail"]
+        if h3_failures:
+            raise ValidationError(
+                "H3 原生提示词未通过 H1~H12 门禁",
+                code="h3_prompt_invalid",
+                detail={"issues": h3_failures, "mode": h3_mode},
+                hint="先调用 /segments/{segment_id}/h3-prompt 按当前素材模式重新编译",
+            )
 
     await _assert_assets(
         session, project_id, [first_frame_asset_id or "", last_frame_asset_id or ""], field="frame"
@@ -538,11 +564,8 @@ async def submit_video(
         "watermark": watermark,
         "platform_points_per_second": catalog.VIDEO_POINTS_PER_SECOND.get(resolution),
     }
-    if segment is not None and abs(float(segment.target_duration_s) - duration) > 0.5:
-        params["duration_mismatch"] = {
-            "segment_target": float(segment.target_duration_s),
-            "submitted": duration,
-        }
+    if segment is not None:
+        params["h3_prompt_mode"] = h3_mode
 
     task = GenerationTask(
         project_id=project_id,
