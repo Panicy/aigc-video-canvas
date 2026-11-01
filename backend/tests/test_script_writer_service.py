@@ -15,6 +15,22 @@ def _script(dialogue_chars: int) -> str:
     )
 
 
+def test_duration_bounds_allow_sixty_to_one_hundred_ten_seconds_for_ninety_second_episode() -> None:
+    assert writer.duration_bounds(90) == (60, 110)
+    assert writer.quality_report_from_metrics(
+        est_seconds=60,
+        target_duration_s=90,
+        scene_count=1,
+        beat_count=1,
+    )["ok"] is True
+    assert writer.quality_report_from_metrics(
+        est_seconds=110,
+        target_duration_s=90,
+        scene_count=1,
+        beat_count=1,
+    )["ok"] is True
+
+
 class FakeStreamClient:
     def __init__(self, responses: list[str], *, model: str = "deepseek-chat") -> None:
         self.model = model

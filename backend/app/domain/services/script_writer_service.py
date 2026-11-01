@@ -83,8 +83,9 @@ ACTION_SECONDS = 2.5
 ACTION_BEATS_EST = 6
 
 # “约 X 秒”的平台验收口径。创作规则仍由技能决定；这里仅判断产物是否满足
-# 项目设置的时长目标。90 秒对应 81~99 秒。
-DURATION_TOLERANCE = 0.10
+# 项目设置的时长目标。上下限并不对称：90 秒项目按 60~110 秒验收。
+DURATION_MIN_RATIO = 2 / 3
+DURATION_MAX_RATIO = 11 / 9
 
 # 同一份技能原文喂给模型要 20 秒上下，40 集各喂一次太慢 —— 切一次缓存住
 _BRIEF_CACHE: tuple[str, str] | None = None
@@ -226,8 +227,8 @@ def duration_bounds(target_duration_s: int) -> tuple[int, int]:
     if target_duration_s <= 0:
         return (0, 0)
     return (
-        max(1, int(round(target_duration_s * (1 - DURATION_TOLERANCE)))),
-        max(1, int(round(target_duration_s * (1 + DURATION_TOLERANCE)))),
+        max(1, int(round(target_duration_s * DURATION_MIN_RATIO))),
+        max(1, int(round(target_duration_s * DURATION_MAX_RATIO))),
     )
 
 
@@ -467,7 +468,7 @@ def _extreme_retry_prompt(
 def _output_char_bounds(target_duration_s: int) -> tuple[int, int]:
     """给模型一个比 token 更直观的整稿字符预算。
 
-    已落库的 81~99 秒合格稿通常只有 570~770 个字符；旧预算允许接近
+    已落库的 60~110 秒合格稿通常只有 570~770 个字符；旧预算允许接近
     5000 token，Spark 很容易一路写到 160~270 秒。这里给场头和格式留余量，
     但明确封住继续发散的空间。
     """
