@@ -7,7 +7,6 @@ import type { Asset, Scene, SceneVideoPlan, SeamReport } from '@/api/types'
 import { generationStatusLabel, isActive } from '@/features/generation/useGeneration'
 import type { useGeneration } from '@/features/generation/useGeneration'
 import { subjectId } from '@/features/director/subjectImages'
-import SeamPanel from '@/features/director/SeamPanel'
 
 const DURATIONS = Array.from({ length: 12 }, (_, index) => index + 4)
 
@@ -313,19 +312,25 @@ export default function SceneSegmentWorkbench({
     [continuityReference?.assetId, storyboardAssetId, settingAssetIds],
   )
 
-  /** 只列出当前段之前已经生成的视频；默认选择紧邻上一段。 */
+  /** 只列出紧邻上一段的成片；轮询任务一落地就立即可选，无需刷新方案。 */
   const previousVideoOptions = useMemo(
-    () =>
-      plan.segments
-        .filter(
-          (item) => item.segment_no === seg.segment_no - 1 && item.render_asset_id,
-        )
-        .map((item) => ({
-          assetId: item.render_asset_id as string,
-          segmentNo: item.segment_no,
-          immediate: item.segment_no === seg.segment_no - 1,
-        })),
-    [plan.segments, seg.segment_no],
+    () => {
+      const previous = plan.segments.find((item) => item.segment_no === seg.segment_no - 1)
+      if (!previous) return []
+      const latestTask = gen.tasks.find(
+        (item) =>
+          item.kind === 'video' &&
+          item.target_kind === 'segment' &&
+          item.target_id === previous.id &&
+          item.status === 'succeeded' &&
+          item.asset_id,
+      )
+      const assetId = latestTask?.asset_id ?? previous.render_asset_id
+      return assetId
+        ? [{ assetId, segmentNo: previous.segment_no, immediate: true }]
+        : []
+    },
+    [gen.tasks, plan.segments, seg.segment_no],
   )
 
   useEffect(() => {
@@ -587,15 +592,6 @@ export default function SceneSegmentWorkbench({
         <span className="ml-auto text-[9px] text-ink-faint">剧本节拍 {seg.beat_start}–{seg.beat_end}</span>
       </div>
 
-      {seg.segment_no > 1 && (
-        <SeamPanel
-          sceneId={sceneId}
-          nextSegmentNo={seg.segment_no}
-          embedded
-          onChanged={() => void loadContinuityReference()}
-        />
-      )}
-
       <div className="grid min-w-0 max-w-full items-start gap-2 overflow-hidden p-2 lg:grid-cols-2 xl:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)_minmax(0,0.95fr)]">
         <section className="min-w-0 max-w-full overflow-hidden rounded-lg border border-border-soft bg-surface/35 p-2.5">
           <div className="mb-2 flex flex-wrap items-center gap-1.5">
@@ -812,7 +808,7 @@ export default function SceneSegmentWorkbench({
                 {running && <span className="ml-auto text-[9px] text-accent">生成中 {task?.progress ?? 0}%</span>}
               </div>
               <div className="mt-1.5 grid grid-cols-2 gap-1">
-                <button onClick={() => setFeedMode('refs')} className={`rounded px-1.5 py-1 text-[9px] transition-colors ${feedMode === 'refs' ? 'bg-accent/15 font-medium text-accent' : 'border border-border text-ink-dim hover:text-ink'}`}>统一资产 + 段缝</button>
+                <button onClick={() => setFeedMode('refs')} className={`rounded px-1.5 py-1 text-[9px] transition-colors ${feedMode === 'refs' ? 'bg-accent/15 font-medium text-accent' : 'border border-border text-ink-dim hover:text-ink'}`}>资产 + 上一段成片</button>
                 <button onClick={() => setFeedMode('frames')} className={`rounded px-1.5 py-1 text-[9px] transition-colors ${feedMode === 'frames' ? 'bg-accent/15 font-medium text-accent' : 'border border-border text-ink-dim hover:text-ink'}`}>首尾帧控构图</button>
               </div>
             </div>
@@ -825,13 +821,21 @@ export default function SceneSegmentWorkbench({
                 </p>
                 {seg.segment_no > 1 && (
                   <label className="block rounded border border-border-soft bg-surface/45 p-1.5">
-                    <span className="mb-1 block text-[9px] font-medium text-ink-dim">关联上一段视频</span>
+                    <span className="mb-1 flex items-center justify-between gap-2 text-[9px] font-medium text-ink-dim">
+                      <span>承接上一段成片</span>
+                      <span className={previousVideoOptions.length ? 'text-ok' : 'text-warn'}>
+                        {previousVideoOptions.length ? '已识别' : `等待段 ${seg.segment_no - 1} 生成`}
+                      </span>
+                    </span>
                     <select
                       className="field-sm w-full min-w-0 text-[9px]"
                       value={referenceVideoAssetId}
+                      disabled={previousVideoOptions.length === 0}
                       onChange={(event) => setReferenceVideoAssetId(event.target.value)}
                     >
-                      <option value="">不关联视频（使用真实尾帧）</option>
+                      <option value="">
+                        {previousVideoOptions.length ? '不关联成片（改用真实尾帧）' : `请先生成第 ${seg.segment_no - 1} 段视频`}
+                      </option>
                       {previousVideoOptions.map((item) => (
                         <option key={item.assetId} value={item.assetId}>
                           段 {item.segmentNo} 成片{item.immediate ? ' · 上一段 / 推荐' : ''}
@@ -866,7 +870,7 @@ export default function SceneSegmentWorkbench({
                   </p>
                 ) : (
                   <p className="rounded border border-warn/35 bg-warn/5 px-1.5 py-1 text-warn">
-                    尚无上一段真实尾帧；系统会继承出口状态文字，但精确站位仍可能漂移。请在本段顶部“承接上一段”抽取尾帧后再生成本段。
+                    尚无上一段真实尾帧或成片；请先完成上一段视频。生成成功后这里会自动识别并默认关联。
                   </p>
                 )}
                 {referenceVideoAssetId && (
