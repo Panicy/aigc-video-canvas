@@ -50,6 +50,16 @@ _RULE_LINE = re.compile(r"^\s*(?:△+|▲+|─{3,}|={3,}|-{3,}|\*{3,})\s*$")
 _SKILL_SCENE_HEAD = re.compile(
     r"^\s*#{0,4}\s*EP\s*(\d{2,4})\s*-\s*SC\s*(\d{1,3})\s*[｜|]\s*(.+?)\s*$"
 )
+# 常见正式剧本场头：
+#     ### 01-1 内·周记茶室·日（0—30秒）
+#     02-3 外·赛事中心门口·连续（55-90秒）
+# 前一段是集号、后一段是场号；末尾时码只用于编排，不属于地点。
+_NUMBERED_SCENE_HEAD = re.compile(
+    r"^\s*#{0,6}\s*(\d{1,3})\s*[-—–]\s*(\d{1,3})\s*[：:]?\s*(.+?)\s*$"
+)
+_SCENE_TIME_RANGE = re.compile(
+    r"\s*[（(]\s*\d+(?:\.\d+)?\s*(?:[-—–~～至]\s*\d+(?:\.\d+)?)?\s*秒\s*[）)]\s*$"
+)
 # 「- EPISODE_ID：EP001」「- DURATION_TARGET：90 秒」—— 头部元信息，不是正文
 _SKILL_META_LINE = re.compile(r"^\s*[-*]\s*[A-Z][A-Z0-9_]{2,}\s*[：:]")
 # 「## 本集结束」—— 分节标记，其后的动作拍仍属于当前场
@@ -60,7 +70,8 @@ _ACTION_MARK = re.compile(r"^\s*[▲△]\s*")
 _CONTINUITY_WORDS = ("连续", "接上", "同上")
 
 _TIME_WORDS = (
-    "凌晨|黎明|清晨|早晨|早上|上午|中午|午后|下午|傍晚|黄昏|日落|入夜|深夜|夜间|夜里|夜|日|白天|日中"
+    "次日清晨|次日早|翌日清晨|翌日早|凌晨|黎明|清晨|早晨|早上|上午|午前|中午|午后|下午|"
+    "傍晚|黄昏|日落|入夜|深夜|夜间|夜里|夜|日|白天|日中|稍后"
 )
 _TIME_RE = re.compile(_TIME_WORDS)
 
@@ -134,6 +145,8 @@ _CAST_LINE = re.compile(r"^\s*(?:出场人物|出场|人物|角色)\s*[：:]\s*(
 _EPISODE_HEAD = re.compile(
     r"^\s*#*\s*第\s*([一二三四五六七八九十百\d]+)\s*集\s*[：:、·\-—｜|]?\s*(.*)$"
 )
+# 全本结束标记。其后的核牌表、规则附录、创作笔记都不是最后一集正文。
+_SERIES_END = re.compile(r"^\s*(?:\*{0,2})\s*(?:全剧终|剧终)\s*[。.!！]?\s*(?:\*{0,2})\s*$")
 
 # ---------------- 梗概 ----------------
 # 全剧：「故事梗概：……」「剧情简介：……」（可多行，到下一个空行/集头为止）
@@ -143,7 +156,37 @@ _LOGLINE_EP = re.compile(r"^\s*(?:本集梗概|本集简介|本集内容)\s*[：
 
 # ---------------- 人物小传块 ----------------
 # 「人物小传：」独占一行，块内「名字（定位）：外貌描述」→ cast desc（不产节拍）
-_BIO_HEAD = re.compile(r"^\s*(?:人物小传|人物设定|人物表|角色小传)\s*[：:]?\s*$")
+_BIO_HEAD = re.compile(
+    r"^\s*#*\s*(?:主要人物|人物小传|人物设定|人物表|角色小传)\s*[：:]?\s*$"
+)
+
+
+def _clean_markdown_text(text: str) -> str:
+    """清掉标题井号和整行强调符，保留真正的文字。"""
+    value = re.sub(r"^\s*#{1,6}\s*", "", text or "").strip()
+    value = re.sub(r"^\*{1,3}(.+?)\*{1,3}$", r"\1", value).strip()
+    return value
+
+
+def _is_title_candidate(text: str) -> bool:
+    """判断全剧/单集开头是否是一行 Markdown 或纯文本标题。"""
+    value = _clean_markdown_text(text)
+    return bool(
+        value
+        and len(value) <= 32
+        and "：" not in value
+        and ":" not in value
+        and not _SCENE_HEAD.match(text)
+        and not _IE_HEAD.match(text)
+        and not _SKILL_SCENE_HEAD.match(text)
+        and not _NUMBERED_SCENE_HEAD.match(text)
+        and not _SKILL_META_LINE.match(text)
+        and not _SKILL_SECTION_MARK.match(text)
+        and not _CAST_LINE.match(text)
+        and not _EPISODE_HEAD.match(text)
+        and not _LOGLINE_FULL.match(text)
+        and not _BIO_HEAD.match(text)
+    )
 
 
 @dataclass
@@ -289,7 +332,7 @@ def parse_script_text(text: str) -> ParsedScript:
     raw_lines = text.replace("\r\n", "\n").replace("\r", "\n").replace("\ufeff", "").split("\n")
     lines = [ln.rstrip() for ln in raw_lines]
 
-    # ---- 标题：第一个非空短行（≤20 字、不含冒号、不是场头/集头/梗概/小传）作为候选 ----
+    # ---- 标题：第一个非空短行（支持 Markdown H1）作为候选 ----
     # 注意排除技能格式的场头：「## EP002-SC01｜内·茶楼·日」正好 20 字且不含冒号，
     # 早先会被当成剧名吃掉，紧跟其后的场头就丢了 —— 第 2 集只剩一个「第 1 场」空壳。
     body_start = 0
@@ -297,21 +340,8 @@ def parse_script_text(text: str) -> ParsedScript:
         s = ln.strip()
         if not s:
             continue
-        if (
-            len(s) <= 20
-            and "：" not in s
-            and ":" not in s
-            and not _SCENE_HEAD.match(s)
-            and not _IE_HEAD.match(s)
-            and not _SKILL_SCENE_HEAD.match(s)
-            and not _SKILL_META_LINE.match(s)
-            and not _SKILL_SECTION_MARK.match(s)
-            and not _CAST_LINE.match(s)
-            and not _EPISODE_HEAD.match(s)
-            and not _LOGLINE_FULL.match(s)
-            and not _BIO_HEAD.match(s)
-        ):
-            result.title = s[:64]
+        if _is_title_candidate(s):
+            result.title = _clean_markdown_text(s)[:64]
             body_start = i + 1
         break
 
@@ -385,6 +415,14 @@ def parse_script_text(text: str) -> ParsedScript:
             in_bio = False  # 块结束（遇到场头/集头/自由行），本行继续按正常规则走
 
         # 1. 显式场头
+        # Markdown 正式剧本：「### 01-1 内·周记茶室·日（0—30秒）」
+        m = _NUMBERED_SCENE_HEAD.match(s)
+        if m:
+            scene_no += 1
+            rest = _SCENE_TIME_RANGE.sub("", m.group(3)).strip()
+            ie, loc, tod = _split_skill_scene(rest)
+            new_scene(scene_no, loc, time_of_day=tod, int_ext=ie)
+            continue
         m = _SCENE_HEAD.match(s)
         if m:
             scene_no += 1
@@ -621,9 +659,30 @@ def _scan_bios(lines: list[str]) -> dict[str, str]:
             in_bio = True
             continue
         if in_bio:
+            if not s:
+                continue
+            # Markdown 人物表：「| 周野，27岁 | 家电维修工，…… |」
+            if s.startswith("|") and s.endswith("|"):
+                cells = [cell.strip() for cell in s.strip("|").split("|")]
+                if len(cells) >= 2:
+                    left, desc = cells[0], cells[1]
+                    if (
+                        left not in {"人物", "角色", "姓名"}
+                        and not re.fullmatch(r"[-:：\s]+", left)
+                        and not re.fullmatch(r"[-:：\s]+", desc)
+                    ):
+                        name = re.split(r"[，,（(\s]", left, maxsplit=1)[0].strip()
+                        detail = left[len(name) :].strip(" ，,")
+                        if name:
+                            bios[name] = "；".join(x for x in (detail, desc) if x)[:200]
+                continue
             m = _DIALOGUE.match(s)
             if m and m.group(1).strip() and m.group(1).strip() not in _NON_SPEAKER:
                 bios[m.group(1).strip()] = m.group(2).strip()[:200]
+                continue
+            # 下一节 Markdown 标题明确结束人物表。
+            if re.match(r"^#{1,6}\s+", s):
+                in_bio = False
                 continue
             in_bio = False
     return bios
@@ -643,84 +702,13 @@ def parse_script_full(text: str) -> FullParse:
     lines = [ln.rstrip() for ln in raw.split("\n")]
     bios = _scan_bios(lines)
 
-    # ---- 头部元信息行号集合（剧名 / 梗概段 / 人物小传块 / 出场人物行）----
-    # 切集时这些行不属于任何一集正文，避免误并入第 1 集
-    meta_idx: set[int] = set()
-    for i, ln in enumerate(lines[:6]):
-        s = ln.strip()
-        if not s:
-            continue
-        if (
-            len(s) <= 20
-            and "：" not in s
-            and ":" not in s
-            and not _SCENE_HEAD.match(s)
-            and not _IE_HEAD.match(s)
-            and not _SKILL_SCENE_HEAD.match(s)
-            and not _SKILL_META_LINE.match(s)
-            and not _SKILL_SECTION_MARK.match(s)
-            and not _EPISODE_HEAD.match(s)
-            and not _LOGLINE_FULL.match(s)
-            and not _BIO_HEAD.match(s)
-        ):
-            meta_idx.add(i)
-        break
-    for i, ln in enumerate(lines[:60]):
-        m = _LOGLINE_FULL.match(ln.strip())
-        if m:
-            meta_idx.add(i)
-            j = i + 1
-            while j < len(lines):
-                nxt = lines[j].strip()
-                if (
-                    not nxt
-                    or _EPISODE_HEAD.match(nxt)
-                    or _SCENE_HEAD.match(nxt)
-                    or _IE_HEAD.match(nxt)
-                    or _SKILL_SCENE_HEAD.match(nxt)
-                    or _BIO_HEAD.match(nxt)
-                    or _CAST_LINE.match(nxt)
-                    or _DIALOGUE.match(nxt)
-                ):
-                    break
-                meta_idx.add(j)
-                j += 1
-            break
-    in_bio_scan = False
-    for i, ln in enumerate(lines):
-        s = ln.strip()
-        if _BIO_HEAD.match(s):
-            meta_idx.add(i)
-            in_bio_scan = True
-            continue
-        if in_bio_scan:
-            m = _DIALOGUE.match(s)
-            if m and m.group(1).strip() and m.group(1).strip() not in _NON_SPEAKER:
-                meta_idx.add(i)
-                continue
-            in_bio_scan = False
-        if _CAST_LINE.match(s):
-            meta_idx.add(i)
-
     # ---- 剧名：第一个合格短行 ----
     for ln in lines[:6]:
         s = ln.strip()
         if not s:
             continue
-        if (
-            len(s) <= 20
-            and "：" not in s
-            and ":" not in s
-            and not _SCENE_HEAD.match(s)
-            and not _IE_HEAD.match(s)
-            and not _SKILL_SCENE_HEAD.match(s)
-            and not _SKILL_META_LINE.match(s)
-            and not _SKILL_SECTION_MARK.match(s)
-            and not _EPISODE_HEAD.match(s)
-            and not _LOGLINE_FULL.match(s)
-            and not _BIO_HEAD.match(s)
-        ):
-            fp.title = s[:64]
+        if _is_title_candidate(s):
+            fp.title = _clean_markdown_text(s)[:64]
         break
 
     # ---- 全剧梗概：「故事梗概：」起，后续连续行并入，到集头/场头/小传/对话行为止 ----
@@ -750,6 +738,22 @@ def parse_script_full(text: str) -> FullParse:
             fp.logline = logline[:2000]
             break
 
+    # 没有显式「故事梗概：」时，取剧名后的首个普通叙事段作为全剧故事。
+    # 加粗规格行、影像方向、免责声明和 Markdown 表格都不会进入梗概。
+    if not fp.logline:
+        for ln in lines[:60]:
+            s = ln.strip()
+            if not s or s.startswith("#") or s.startswith("|") or _RULE_LINE.match(s):
+                continue
+            if s.startswith("**") or re.match(r"^(?:影像方向|阅读说明|创作说明)\s*[：:]", s):
+                continue
+            if _EPISODE_HEAD.match(s) or _BIO_HEAD.match(s):
+                break
+            clean = _clean_markdown_text(s)
+            if clean != fp.title and 20 <= len(clean) <= 500:
+                fp.logline = clean[:2000]
+                break
+
     # ---- 按集头切行 ----
     segs: list[tuple[int, str, list[str]]] = []  # (文本集号, 集标题后缀, 行)
     cur_no: int | None = None
@@ -758,6 +762,11 @@ def parse_script_full(text: str) -> FullParse:
     preamble: list[str] = []
     for ln in lines:
         s = ln.strip()
+        if cur_no is not None and _SERIES_END.match(s):
+            segs.append((cur_no, cur_rest, cur))
+            cur_no = None
+            cur = []
+            break
         m = _EPISODE_HEAD.match(s)
         if m:
             if cur_no is not None:
@@ -781,14 +790,11 @@ def parse_script_full(text: str) -> FullParse:
         fp.warnings.extend(parsed.warnings)
         return fp
 
-    # 第一个集头之前的正文（排除剧名/梗概/小传等头部元信息）并入第 1 集
-    body_lines = [
-        ln for i, ln in enumerate(preamble) if i not in meta_idx and ln.strip()
-    ]
-    if body_lines:
-        fp.warnings.append(
-            f"第一个集标题之前有 {len(body_lines)} 行未归属正文，已并入第 1 集"
-        )
+    # 有明确集头时，首集前内容统一属于全剧前言（剧名、梗概、人物表、规则说明）。
+    # 绝不能把未识别的前言兜底塞入第 1 集，否则会生成数百秒的伪正文。
+    body_lines: list[str] = []
+    if any(ln.strip() for ln in preamble):
+        fp.warnings.append("已识别首集前的全剧资料，未并入第 1 集正文")
 
     nos = [no for no, _, _ in segs]
     if nos != list(range(1, len(nos) + 1)):
@@ -797,7 +803,7 @@ def parse_script_full(text: str) -> FullParse:
     for idx, (_no, rest, buf) in enumerate(segs, 1):
         buf_text = "\n".join((body_lines if idx == 1 else []) + buf)
         parsed = parse_script_text(buf_text)
-        title = rest or parsed.title or f"第 {idx} 集"
+        title = _clean_markdown_text(rest) or parsed.title or f"第 {idx} 集"
         # 全剧人物小传合并进每一集 cast（阅读页聚合时按名字取 desc 并集）
         cast_by_name = {c["name"]: c for c in parsed.cast}
         for nm, desc in bios.items():
