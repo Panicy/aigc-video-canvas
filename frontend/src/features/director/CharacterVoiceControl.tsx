@@ -21,6 +21,74 @@ const AGE_LABELS: Record<string, string> = {
   elderly: '老年',
 }
 
+type VoiceTrait = { prompt: string; label: string }
+
+function voiceFingerprint(name: string, gender: VoiceGender, tone: string): {
+  code: string
+  prompt: string
+  label: string
+} {
+  const code = subjectId('character', name).slice(0, 6)
+  const seed = [...code].reduce((sum, char) => sum + char.charCodeAt(0), 0)
+  const choose = (items: VoiceTrait[], offset: number) => items[(seed + offset) % items.length]
+  const pitchOptions: Record<VoiceGender, VoiceTrait[]> = {
+    female: [
+      { prompt: 'a medium-low female pitch', label: '中低女声' },
+      { prompt: 'a centered medium female pitch', label: '中音女声' },
+      { prompt: 'a lightly raised but non-childlike female pitch', label: '偏高女声' },
+    ],
+    male: [
+      { prompt: 'a low male pitch without forced bass', label: '低男声' },
+      { prompt: 'a medium-low male pitch', label: '中低男声' },
+      { prompt: 'a centered medium male pitch', label: '中音男声' },
+    ],
+    neutral: [
+      { prompt: 'a medium-low pitch matching the visible identity', label: '中低音' },
+      { prompt: 'a centered medium pitch matching the visible identity', label: '中音' },
+      { prompt: 'a lightly raised pitch matching the visible identity', label: '偏高音' },
+    ],
+  }
+  const resonance = choose([
+    { prompt: 'chest-forward resonance with restrained weight', label: '胸腔共鸣' },
+    { prompt: 'balanced oral resonance with a close, intimate presence', label: '口腔共鸣' },
+    { prompt: 'slightly rear-throat resonance with a guarded quality', label: '后咽共鸣' },
+    { prompt: 'light nasal-edge resonance without caricature', label: '轻鼻腔边缘' },
+  ], 11)
+  const texture = choose([
+    { prompt: 'a clean dry texture', label: '清晰干声' },
+    { prompt: 'a fine-grained texture with a slight natural rasp', label: '细颗粒微哑' },
+    { prompt: 'a soft breath edge while keeping words clear', label: '轻气声' },
+    { prompt: 'a firm matte texture with minimal breathiness', label: '哑光实声' },
+  ], 23)
+  const pace = choose([
+    { prompt: 'measured pacing with deliberate micro-pauses', label: '克制慢速' },
+    { prompt: 'steady conversational pacing', label: '稳定中速' },
+    { prompt: 'slightly brisk pacing with controlled stops', label: '利落偏快' },
+  ], 37)
+  const articulation = choose([
+    { prompt: 'precise consonants and clean phrase endings', label: '咬字清晰' },
+    { prompt: 'clipped phrase endings and compact vowels', label: '短促收尾' },
+    { prompt: 'relaxed consonants with connected phrasing', label: '连贯松弛' },
+    { prompt: 'firm consonants with restrained emotional leakage', label: '克制硬朗' },
+  ], 53)
+  let pitch = choose(pitchOptions[gender], 3)
+  let finalTexture = texture
+  if (/low[- ]?pitched|低沉|低音/i.test(tone)) {
+    pitch = gender === 'female'
+      ? { prompt: 'a distinctly medium-low female pitch', label: '中低女声' }
+      : { prompt: 'a distinctly low male pitch without artificial bass', label: '低男声' }
+  }
+  if (/husky|hoarse|rasp|沙哑|微哑/i.test(tone)) {
+    finalTexture = { prompt: 'a character-specific husky texture with fine natural rasp, never a generic trailer voice', label: '专属微哑颗粒' }
+  }
+  const traits = [pitch, resonance, finalTexture, pace, articulation]
+  return {
+    code: `VP-${code}`,
+    prompt: traits.map((item) => item.prompt).join(', '),
+    label: traits.map((item) => item.label).join(' · '),
+  }
+}
+
 function voiceIdentity(gender: VoiceGender, ageLabel: string): {
   subject: string
   delivery: string
@@ -54,6 +122,7 @@ function auditionPrompt(
   gender: VoiceGender,
   ageLabel: string,
   voiceStyle: string,
+  fingerprint: ReturnType<typeof voiceFingerprint>,
 ): string {
   const safeName = name.replace(/[<>\r\n]/g, '').trim() || 'the character'
   const safeDialogue = dialogue.replace(/<\/?d>/gi, '').replace(/[\r\n]+/g, ' ').trim()
@@ -62,15 +131,15 @@ function auditionPrompt(
     ? ` Follow this character-specific voice direction: ${voiceStyle}.`
     : ''
   return `subject_definitions:
-<Subject 1> is ${safeName}, the ${voice.subject} in <Picture 1>. Preserve the same facial identity, visible gender, age, hairstyle, body proportions and outfit. The picture is the only visual identity source. The speaking voice must match this identity.
+<Subject 1> is ${safeName}, the ${voice.subject} in <Picture 1>. Preserve the same facial identity, visible gender, age, hairstyle, body proportions and outfit. The picture is the only visual identity source. The speaking voice must match this identity. Stable character voice fingerprint ${fingerprint.code}: ${fingerprint.prompt}.
 summary:
-[reference generation] Create a ${duration}-second clean voice-and-performance audition of <Subject 1>, using <Picture 1> for visual, gender and age identity. This clip will be reviewed for acting and its speech audio may later be used as a voice reference. ${voice.exclusion}
+[reference generation] Create a ${duration}-second clean voice-and-performance audition of <Subject 1>, using <Picture 1> for visual, gender and age identity and ${fingerprint.code} as this character's unique stable voice fingerprint. This clip will be reviewed for acting and its speech audio may later be used as a voice reference. Do not substitute a generic stock male or female voice. ${voice.exclusion}
 retention_analysis:
-<Subject 1> from <Picture 1> is fully_preserved. The visible gender and age are also preserved in the generated voice. Add only restrained facial performance, natural breathing and lip movement. Do not add other people, captions, scene text or identity changes.
+<Subject 1> from <Picture 1> is fully_preserved. The visible gender and age and the complete ${fingerprint.code} voice fingerprint are preserved in the generated voice. Add only restrained facial performance, natural breathing and lip movement. Do not add other people, captions, scene text or identity changes.
 detailed_description:
-[Shot 1] A stable medium close-up of <Subject 1> against a quiet neutral interior. The character takes a small breath, focuses just off camera, then delivers exactly one line in a ${voice.delivery}.${styleDirection} ${voice.exclusion} Keep micro-pauses, breath texture and precise lip sync; avoid synthetic TTS rhythm, exaggerated mouth movement or theatrical posing. <Subject 1> (S1) says <d>[Chinese] ${safeDialogue}</d>. After the final word, hold a natural silent reaction until the end.
+[Shot 1] A stable medium close-up of <Subject 1> against a quiet neutral interior. The character takes a small breath, focuses just off camera, then delivers exactly one line in a ${voice.delivery}. Apply ${fingerprint.code} exactly: ${fingerprint.prompt}.${styleDirection} ${voice.exclusion} Keep micro-pauses, breath texture and precise lip sync; avoid synthetic TTS rhythm, exaggerated mouth movement or theatrical posing. <Subject 1> (S1) says <d>[Chinese] ${safeDialogue}</d>. After the final word, hold a natural silent reaction until the end.
 overall_soundscape:
-Dry close-miked dialogue from (S1) in the specified ${voice.delivery}.${styleDirection} ${voice.exclusion} Clean room tone only, no other voices, no echo, no sound effects and no background noise. Prioritize a stable voiceprint, natural breath, articulation and emotional variation.
+Dry close-miked dialogue from (S1) in the specified ${voice.delivery}, preserving ${fingerprint.code}: ${fingerprint.prompt}.${styleDirection} ${voice.exclusion} Clean room tone only, no other voices, no echo, no sound effects and no background noise. Prioritize this character-specific stable voiceprint, natural breath, articulation and emotional variation.
 non_diegetic_music:
 none`
 }
@@ -162,6 +231,10 @@ export default function CharacterVoiceControl({
   const [error, setError] = useState<string | null>(null)
   const [voiceGender, setVoiceGender] = useState<VoiceGender>(detectedGender)
   useEffect(() => setVoiceGender(detectedGender), [detectedGender, name])
+  const fingerprint = useMemo(
+    () => voiceFingerprint(name, voiceGender, assetProfile.tone),
+    [assetProfile.tone, name, voiceGender],
+  )
   const sid = subjectId('character', name)
   const assigned = useMemo(
     () => voiceAssets.find((asset) => asset.role === 'voice' && (asset.target_id === sid || asset.anchor_code === anchor)),
@@ -170,7 +243,7 @@ export default function CharacterVoiceControl({
   const task = gen.tasks.find((item) => item.kind === 'video' && item.target_kind === 'voice_audition' && item.target_id === sid)
   const running = isActive(task)
   const submitting = !!gen.busy[`voice-audition-${sid}`]
-  const currentVoicePrompt = task?.prompt.includes('visible gender and age are also preserved in the generated voice') === true
+  const currentVoicePrompt = task?.prompt.includes('Stable character voice fingerprint') === true
   const staleAudition = task?.status === 'succeeded' && !currentVoicePrompt
   const auditionUrl = task?.status === 'succeeded' && currentVoicePrompt ? task.asset_url : null
 
@@ -208,7 +281,7 @@ export default function CharacterVoiceControl({
     const duration = durations.includes(8) ? 8 : durations.find((value) => value >= 6 && value <= 10) ?? durations[0] ?? 8
     const resolutions = gen.currentVideoModel?.resolutions ?? []
     const ok = await gen.submitVideo({
-      prompt: auditionPrompt(name, sampleLine, duration, voiceGender, detectedAgeLabel, assetProfile.tone), targetKind: 'voice_audition', targetId: sid,
+      prompt: auditionPrompt(name, sampleLine, duration, voiceGender, detectedAgeLabel, assetProfile.tone, fingerprint), targetKind: 'voice_audition', targetId: sid,
       resolution: resolutions.includes('480P') ? '480P' : resolutions[0] || '480P', duration, ratio: '9:16',
       referenceAssetIds: [visualAsset.id], force: Boolean(task),
     }, `voice-audition-${sid}`)
@@ -255,6 +328,7 @@ export default function CharacterVoiceControl({
           <span className="text-[9px] text-ok">{assetProfile.gender ? '来自人物设定图' : '从正文自动判断'}，可手动修正</span>
         </div>
         {assetProfile.tone && <p className="mb-1.5 truncate text-[9px] text-ink-faint" title={assetProfile.tone}>音色标签：{assetProfile.tone}</p>}
+        <p className="mb-1.5 text-[9px] leading-relaxed text-ink-faint" title={fingerprint.label}>声音指纹 {fingerprint.code}：{fingerprint.label}</p>
         <p className="truncate text-[10px] text-ink-faint" title={sampleLine}>试音台词：{sampleLine}</p>
         {staleAudition && <p className="mt-1.5 rounded border border-warn/35 bg-warn/5 px-2 py-1.5 text-[9px] text-warn">旧样片没有锁定人物性别与音色，已停用，请按当前画像重新生成。</p>}
         {auditionUrl && <video src={auditionUrl} controls preload="metadata" className="mt-2 max-h-52 w-full rounded bg-black object-contain" />}
