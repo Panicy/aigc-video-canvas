@@ -34,6 +34,7 @@ type H3PromptResult = {
   mode: string
   duration: number
   issues: { rule: string; severity: string; message: string }[]
+  shot_linkage: ShotLinkage[]
   cached: boolean
   continuity?: {
     previous_segment_no: number | null
@@ -43,6 +44,25 @@ type H3PromptResult = {
     continuity_video_bound: boolean
     voice_references_bound: number
   }
+}
+
+type ShotLinkage = {
+  from_shot: number
+  to_shot: number
+  cut_at_seconds: number
+  from_state: string
+  to_state: string
+  status: 'ok' | 'warn'
+  issues: { dimension: string; severity: string; message: string }[]
+  checks: string[]
+}
+
+type CutPreview = {
+  fromShot: number
+  toShot: number
+  cutAt: number
+  before: string
+  after: string
 }
 
 type ContinuityReference = {
@@ -67,6 +87,57 @@ function errorText(error: unknown, fallback: string): string {
     return `${error.message}${error.hint ? `\n${error.hint}` : ''}`
   }
   return error instanceof Error ? error.message : fallback
+}
+
+async function captureVideoFrames(videoUrl: string, times: number[]): Promise<string[]> {
+  const video = document.createElement('video')
+  video.crossOrigin = 'anonymous'
+  video.muted = true
+  video.playsInline = true
+  video.preload = 'auto'
+
+  const waitFor = (eventName: 'loadedmetadata' | 'seeked', timeoutMs: number) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        cleanup()
+        reject(new Error('视频帧读取超时'))
+      }, timeoutMs)
+      const onEvent = () => {
+        cleanup()
+        resolve()
+      }
+      const onError = () => {
+        cleanup()
+        reject(new Error('视频无法加载或不允许跨域抽帧'))
+      }
+      const cleanup = () => {
+        window.clearTimeout(timer)
+        video.removeEventListener(eventName, onEvent)
+        video.removeEventListener('error', onError)
+      }
+      video.addEventListener(eventName, onEvent, { once: true })
+      video.addEventListener('error', onError, { once: true })
+    })
+
+  video.src = videoUrl
+  await waitFor('loadedmetadata', 15000)
+  const canvas = document.createElement('canvas')
+  canvas.width = video.videoWidth || 720
+  canvas.height = video.videoHeight || 1280
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('浏览器无法创建帧画布')
+
+  const frames: string[] = []
+  for (const requested of times) {
+    const time = Math.min(Math.max(0, requested), Math.max(0, video.duration - 0.01))
+    video.currentTime = time
+    await waitFor('seeked', 8000)
+    context.drawImage(video, 0, 0, canvas.width, canvas.height)
+    frames.push(canvas.toDataURL('image/jpeg', 0.86))
+  }
+  video.removeAttribute('src')
+  video.load()
+  return frames
 }
 
 function frameImagePrompt(
@@ -131,6 +202,9 @@ export default function SceneSegmentWorkbench({
   const [speechPreparing, setSpeechPreparing] = useState(false)
   const [dialogueAudioAssetIds, setDialogueAudioAssetIds] = useState<string[]>([])
   const [feedMode, setFeedMode] = useState<'refs' | 'frames'>('refs')
+  const [cutPreviews, setCutPreviews] = useState<CutPreview[]>([])
+  const [cutPreviewBusy, setCutPreviewBusy] = useState(false)
+  const [cutPreviewError, setCutPreviewError] = useState<string | null>(null)
 
   const firstFrameTask = seg
     ? gen.tasks.find(
@@ -188,6 +262,39 @@ export default function SceneSegmentWorkbench({
     : false
   const videoReady = gen.configured.compshare === true
   const videoUrl = task?.asset_url ?? (seg ? renderUrls[seg.id] : undefined) ?? undefined
+
+  useEffect(() => {
+    setCutPreviews([])
+    setCutPreviewError(null)
+  }, [seg.id, videoUrl])
+
+  const plannedLinkage = useMemo<ShotLinkage[]>(() => {
+    let elapsed = 0
+    return seg.shots.slice(0, -1).map((shot, index) => {
+      elapsed += Number(shot.duration_s || 0)
+      const next = seg.shots[index + 1]
+      const issues: ShotLinkage['issues'] = []
+      if (!shot.state_after || !next.state_before) {
+        issues.push({ dimension: 'state', severity: 'warn', message: '缺少终态或起态，无法核对站位、视线、手位和道具' })
+      } else if (shot.state_after.trim() !== next.state_before.trim()) {
+        issues.push({ dimension: 'state', severity: 'warn', message: '上一镜终态与下一镜起态描述不一致' })
+      }
+      if (shot.shot_size === next.shot_size && shot.camera_view === next.camera_view) {
+        issues.push({ dimension: 'camera', severity: 'warn', message: '景别和机位同时不变，存在无变化硬切风险' })
+      }
+      return {
+        from_shot: shot.shot_no,
+        to_shot: next.shot_no,
+        cut_at_seconds: Number(elapsed.toFixed(3)),
+        from_state: shot.state_after || '',
+        to_state: next.state_before || '',
+        status: issues.length ? 'warn' : 'ok',
+        issues,
+        checks: ['动作相位', '站位与轴线', '视线', '手位与道具', '景别与机位'],
+      }
+    })
+  }, [seg.shots])
+  const linkageRows = h3Prompt?.shot_linkage?.length ? h3Prompt.shot_linkage : plannedLinkage
 
   const savedStoryboardAsset = seg?.storyboard?.asset
   const storyboardAssetStale = Boolean(savedStoryboardAsset?.stale && !storyboardTask?.asset_id)
@@ -572,6 +679,32 @@ export default function SceneSegmentWorkbench({
     )
   }
 
+  const verifyShotCuts = async () => {
+    if (!videoUrl || linkageRows.length === 0) return
+    setCutPreviewBusy(true)
+    setCutPreviewError(null)
+    try {
+      const times = linkageRows.flatMap((item) => [
+        Math.max(0, item.cut_at_seconds - 0.08),
+        item.cut_at_seconds + 0.08,
+      ])
+      const frames = await captureVideoFrames(videoUrl, times)
+      setCutPreviews(
+        linkageRows.map((item, index) => ({
+          fromShot: item.from_shot,
+          toShot: item.to_shot,
+          cutAt: item.cut_at_seconds,
+          before: frames[index * 2],
+          after: frames[index * 2 + 1],
+        })),
+      )
+    } catch (previewError) {
+      setCutPreviewError(errorText(previewError, '切点画面提取失败'))
+    } finally {
+      setCutPreviewBusy(false)
+    }
+  }
+
   return (
     <>
       {error && (
@@ -702,6 +835,38 @@ export default function SceneSegmentWorkbench({
             ))}
           </div>
 
+          {linkageRows.length > 0 && (
+            <div className="mt-2 overflow-hidden rounded border border-border-soft bg-canvas/70">
+              <div className="flex items-center gap-2 border-b border-border-soft px-2 py-1.5">
+                <span className="text-[10px] font-medium text-ink">镜头衔接预检</span>
+                <span className="text-[8px] text-ink-faint">对齐切点、终态→起态和机位变化</span>
+                <span className={`ml-auto text-[8px] ${linkageRows.some((item) => item.status === 'warn') ? 'text-warn' : 'text-ok'}`}>
+                  {linkageRows.some((item) => item.status === 'warn') ? `${linkageRows.filter((item) => item.status === 'warn').length} 处待桥接` : '结构已对齐'}
+                </span>
+              </div>
+              <div className="divide-y divide-border-soft">
+                {linkageRows.map((item) => (
+                  <details key={`${item.from_shot}-${item.to_shot}`} className="group px-2 py-1.5">
+                    <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[9px]">
+                      <span className={`h-1.5 w-1.5 rounded-full ${item.status === 'ok' ? 'bg-ok' : 'bg-warn'}`} />
+                      <span className="font-medium text-ink">镜 {item.from_shot} → 镜 {item.to_shot}</span>
+                      <span className="font-mono text-ink-faint">{item.cut_at_seconds.toFixed(2)}s 切换</span>
+                      <span className="ml-auto text-ink-faint group-open:text-accent">详情</span>
+                    </summary>
+                    <div className="mt-1.5 space-y-1 pl-3 text-[8px] leading-relaxed text-ink-faint">
+                      <p><span className="text-ink-dim">终态：</span>{item.from_state || '未填写'}</p>
+                      <p><span className="text-ink-dim">起态：</span>{item.to_state || '未填写'}</p>
+                      {item.issues.map((issue, issueIndex) => (
+                        <p key={`${issue.dimension}-${issueIndex}`} className="text-warn">{issue.message}</p>
+                      ))}
+                      <p>编译时会强制下一镜先承接姿态、视线、手位、道具和未完动作，再进入新节拍。</p>
+                    </div>
+                  </details>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="mt-2 rounded border border-border-soft bg-canvas">
             <button
               onClick={() => {
@@ -717,7 +882,7 @@ export default function SceneSegmentWorkbench({
             </button>
             {showPrompt && (
               <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words border-t border-border-soft p-2 font-mono text-[9px] leading-relaxed text-ink-dim">
-              {speechPreparing ? '正在用人物克隆音色合成本段准确对白；完成后自动继续编译 H3 提示词…' : h3Compiling ? `智能体正在按漫剧老李 H3 规范编译并执行 H1~H12 门禁… ${h3CompileElapsed}s / 90s` : h3Prompt?.text ?? '尚未生成 H3 原生稿。'}
+              {speechPreparing ? '正在用人物克隆音色合成本段准确对白；完成后自动继续编译 H3 提示词…' : h3Compiling ? `智能体正在按漫剧老李 H3 规范编译并执行 H1~H15 门禁… ${h3CompileElapsed}s / 90s` : h3Prompt?.text ?? '尚未生成 H3 原生稿。'}
               </pre>
             )}
             <details className="border-t border-border-soft px-2 py-1 text-[9px] text-ink-faint">
@@ -922,6 +1087,52 @@ export default function SceneSegmentWorkbench({
                 <div className="text-center text-[9px] leading-relaxed text-ink-faint"><p>本段视频还未生成</p><p className="mt-1">将按左侧故事板和中间镜头顺序生成</p></div>
               )}
             </div>
+
+            {videoUrl && linkageRows.length > 0 && (
+              <div className="border-t border-border-soft bg-canvas/60 p-2">
+                <div className="flex items-center gap-2">
+                  <div>
+                    <p className="text-[9px] font-medium text-ink">成片切点验证</p>
+                    <p className="text-[8px] text-ink-faint">提取每个计划切点前后 0.08s 画面</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void verifyShotCuts()}
+                    disabled={cutPreviewBusy}
+                    className="ml-auto inline-flex h-7 items-center gap-1.5 rounded bg-white/[0.06] px-2.5 text-[9px] text-ink-dim transition-colors hover:bg-white/[0.1] hover:text-ink disabled:opacity-50"
+                  >
+                    {cutPreviewBusy && <span className="h-2.5 w-2.5 animate-spin rounded-full border border-current border-t-transparent" />}
+                    {cutPreviewBusy ? '正在抽取…' : cutPreviews.length ? '重新验证' : '验证镜头衔接'}
+                  </button>
+                </div>
+                {cutPreviewError && <p className="mt-1.5 text-[8px] text-bad">{cutPreviewError}</p>}
+                {cutPreviews.length > 0 && (
+                  <div className="mt-2 space-y-2">
+                    {cutPreviews.map((preview) => (
+                      <div key={`${preview.fromShot}-${preview.toShot}`} className="overflow-hidden rounded border border-border-soft bg-surface/40">
+                        <div className="flex items-center justify-between px-2 py-1 text-[8px]">
+                          <span className="font-medium text-ink">镜 {preview.fromShot} → 镜 {preview.toShot}</span>
+                          <span className="font-mono text-ink-faint">计划切点 {preview.cutAt.toFixed(2)}s</span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-px bg-border-soft">
+                          <figure className="bg-black/40 p-1">
+                            <img src={preview.before} alt={`镜${preview.fromShot}切点前`} className="aspect-video w-full object-contain" />
+                            <figcaption className="mt-1 text-center text-[8px] text-ink-faint">切点前 ·0.08s</figcaption>
+                          </figure>
+                          <figure className="bg-black/40 p-1">
+                            <img src={preview.after} alt={`镜${preview.toShot}切点后`} className="aspect-video w-full object-contain" />
+                            <figcaption className="mt-1 text-center text-[8px] text-ink-faint">切点后 +0.08s</figcaption>
+                          </figure>
+                        </div>
+                        <p className="px-2 py-1.5 text-[8px] leading-relaxed text-ink-faint">
+                          核对五项：动作相位是否接上、人物屏幕方向与轴线、视线、手位/道具状态、景别与机位变化。
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-2 border-t border-border-soft p-2 text-[9px] text-ink-faint">
               {!videoReady && <p className="rounded border border-warn/40 bg-warn/10 px-1.5 py-1 text-warn">还没配 CompShare Key，提交会被拒</p>}

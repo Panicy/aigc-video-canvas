@@ -548,7 +548,7 @@ async def submit_video(
         h3_failures = [item for item in h3_issues if item["severity"] == "fail"]
         if h3_failures:
             raise ValidationError(
-                "H3 原生提示词未通过 H1~H12 门禁",
+                "H3 原生提示词未通过 H1~H15 门禁",
                 code="h3_prompt_invalid",
                 detail={"issues": h3_failures, "mode": h3_mode},
                 hint="先调用 /segments/{segment_id}/h3-prompt 按当前素材模式重新编译",

@@ -1,7 +1,7 @@
 """MiniMax H3 原生提示词适配与门禁。
 
 上游仍保存老李七段式中间稿；本服务在视频提交前按实际输入模式转换为
-Ref2VA 六段式或 I2VA/FL2VA/L2VA 三字段，并执行 H1~H12 的关键门禁。
+Ref2VA 六段式或 I2VA/FL2VA/L2VA 三字段，并执行 H1~H15 的关键门禁。
 """
 
 from __future__ import annotations
@@ -67,7 +67,7 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 13
+H3_COMPILER_REVISION = 14
 
 _REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video|Audio)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
@@ -523,6 +523,136 @@ def mode_from_inputs(*, first_frame: str | None, last_frame: str | None, referen
     if last_frame:
         return "last"
     return "text"
+
+
+def _shot_timeline(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Turn planned shot durations into the only legal H3 cut timeline."""
+    elapsed = 0.0
+    timeline: list[dict[str, Any]] = []
+    for shot in shots:
+        duration = round(float(shot.get("duration_s") or 0), 3)
+        start = round(elapsed, 3)
+        elapsed = round(elapsed + duration, 3)
+        timeline.append(
+            {
+                "shot_no": int(shot.get("shot_no") or len(timeline) + 1),
+                "start_seconds": start,
+                "end_seconds": elapsed,
+                "duration_seconds": duration,
+            }
+        )
+    return timeline
+
+
+def _state_key(value: Any) -> str:
+    return re.sub(r"[\W_]+", "", str(value or "").lower(), flags=re.UNICODE)
+
+
+def _shot_linkage_report(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Preflight each editorial cut using Lao Li's five continuity dimensions.
+
+    Axis/eyeline/hand/prop detail can only be fully verified when the authored state fields carry it.
+    Missing evidence is therefore reported instead of being silently treated as a pass.
+    """
+    timeline = _shot_timeline(shots)
+    pairs: list[dict[str, Any]] = []
+    for index in range(1, len(shots)):
+        previous = shots[index - 1]
+        current = shots[index]
+        previous_state = str(previous.get("state_after") or "").strip()
+        current_state = str(current.get("state_before") or "").strip()
+        issues: list[dict[str, str]] = []
+        if not previous_state or not current_state:
+            issues.append(
+                {
+                    "dimension": "state",
+                    "severity": "warn",
+                    "message": "缺少上一镜终态或下一镜起态，无法核对站位、视线、手位和道具状态",
+                }
+            )
+        elif _state_key(previous_state) != _state_key(current_state):
+            issues.append(
+                {
+                    "dimension": "state",
+                    "severity": "warn",
+                    "message": "上一镜终态与下一镜起态文字不一致，H3 稿必须显式桥接后再进入新动作",
+                }
+            )
+
+        same_size = str(previous.get("shot_size") or "") == str(current.get("shot_size") or "")
+        same_view = str(previous.get("camera_view") or "") == str(current.get("camera_view") or "")
+        if same_size and same_view:
+            issues.append(
+                {
+                    "dimension": "camera",
+                    "severity": "warn",
+                    "message": "相邻镜头景别和机位相同，存在无变化硬切风险",
+                }
+            )
+
+        pairs.append(
+            {
+                "from_shot": int(previous.get("shot_no") or index),
+                "to_shot": int(current.get("shot_no") or index + 1),
+                "cut_at_seconds": timeline[index]["start_seconds"],
+                "from_state": previous_state,
+                "to_state": current_state,
+                "status": "warn" if issues else "ok",
+                "issues": issues,
+                "checks": ["动作相位", "站位与轴线", "视线", "手位与道具", "景别与机位"],
+            }
+        )
+    return pairs
+
+
+def _ensure_shot_handoffs(detail: str, shot_count: int) -> str:
+    """Make every later H3 shot explicitly enter from the preceding visible end state."""
+    handoff = (
+        "The opening action carries forward the preceding shot's final body pose, gaze, "
+        "hand-and-prop state, screen direction, and unfinished motion before the new beat develops."
+    )
+    output = detail
+    for shot_no in range(2, shot_count + 1):
+        label = f"[Shot {shot_no}]"
+        start = output.find(label)
+        if start < 0:
+            continue
+        end = output.find(f"[Shot {shot_no + 1}]", start) if shot_no < shot_count else len(output)
+        block = output[start:end]
+        if re.search(r"\b(?:carries forward|continues from|preserves the preceding|maintains the preceding)\b", block, re.I):
+            continue
+        sentence_end = block.find(". ")
+        insert_at = start + sentence_end + 2 if sentence_end >= 0 else start + len(label)
+        prefix = output[:insert_at]
+        separator = "" if not prefix or prefix[-1].isspace() else " "
+        output = prefix + separator + handoff + " " + output[insert_at:]
+    return re.sub(r"\s+", " ", output).strip()
+
+
+def _validate_shot_plan(detail: str, shots: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Validate that H3 preserved shot count and exact authored cut points."""
+    issues: list[dict[str, str]] = []
+    expected_labels = [int(shot.get("shot_no") or index + 1) for index, shot in enumerate(shots)]
+    actual_labels = [int(value) for value in re.findall(r"\[Shot\s+(\d+)\]", detail)]
+    if actual_labels != expected_labels:
+        issues.append(
+            {
+                "rule": "H15",
+                "severity": "fail",
+                "message": f"H3 镜头数或顺序与分镜不一致：期望 {expected_labels}，实际 {actual_labels}",
+            }
+        )
+    expected_cuts = [item["start_seconds"] for item in _shot_timeline(shots)[1:]]
+    actual_cuts = [round(int(sec) + int(ms) / 1000, 3) for sec, ms in _TIMECODE_RE.findall(detail)]
+    if actual_cuts != expected_cuts:
+        issues.append(
+            {
+                "rule": "H15",
+                "severity": "fail",
+                "message": f"H3 切点未按分镜时长落地：期望 {expected_cuts}，实际 {actual_cuts}",
+            }
+        )
+    return issues
 
 
 def _strip_allowed_cjk(text: str) -> str:
@@ -1027,7 +1157,7 @@ async def _compile_h3_prompt(
             },
             hint=(
                 f"先生成第 {previous_segment.segment_no} 段视频并选择关联该视频；"
-                "也可在“段缝衔接”抽取尾帧后使用尾帧承接"
+                "也可在生成视频区改用已登记的真实尾帧承接"
             ),
         )
     unsafe_storyboards = [
@@ -1041,6 +1171,8 @@ async def _compile_h3_prompt(
             hint="故事板仍用于预演；视频生成改用人物、场景、道具设定图与文字分镜",
         )
     continuity = _continuity_contract(segment, previous_segment, scene, storyboard)
+    shot_timeline = _shot_timeline(shots)
+    shot_linkage = _shot_linkage_report(shots)
     skill_contract = _h3_skill_contract()
     skill_revision = hashlib.sha256(skill_contract.encode()).hexdigest()[:16]
     fingerprint_source = json.dumps(
@@ -1051,6 +1183,8 @@ async def _compile_h3_prompt(
             "skill_revision": skill_revision,
             "duration": duration,
             "shots": shots,
+            "shot_timeline": shot_timeline,
+            "shot_linkage": shot_linkage,
             "storyboard": storyboard,
             "continuity": continuity,
             "assets": manifest,
@@ -1077,6 +1211,8 @@ async def _compile_h3_prompt(
             "characters": getattr(scene, "characters_json", []) or [],
         },
         "shots": shots,
+        "shot_timeline": shot_timeline,
+        "shot_linkage_contract": shot_linkage,
         "storyboard_panels": storyboard.get("panels") or [],
         "entrance_frame": storyboard.get("entrance_frame") or {},
         "exit_frame": storyboard.get("exit_frame") or {},
@@ -1105,8 +1241,14 @@ Hard rules:
 - Write every field in English. Preserve Chinese dialogue verbatim only as <d>[Chinese] original text</d>.
 - In the visual detail field, write [Shot 1] without a timecode. Start later shots with
   [Shot N] At 00:SS.mmm, followed by an official cut phrase such as "the camera cuts to".
-- Keep every cut time increasing and within {duration} seconds. Cover every supplied shot and storyboard
-  action phase without adding plot. Target {detail_word_min}-{detail_generation_max} words for the visual detail.
+- Use shot_timeline as a locked editorial schedule. [Shot 1] starts at 0.000 without a timecode; every
+  later [Shot N] uses exactly its supplied start_seconds as At 00:SS.mmm. Do not merge, split, reorder,
+  retime, or omit shots. Cover every supplied shot and storyboard action phase without adding plot.
+  Target {detail_word_min}-{detail_generation_max} words for the visual detail.
+- Treat every entry in shot_linkage_contract as a visible handoff. The preceding shot ends on its authored
+  state_after; the next shot opens from that same pose, position, gaze, hand-and-prop state, screen direction,
+  axis side, lighting, and unfinished action before advancing. Preserve a brief overlap of the action phase
+  across the cut. State the concrete end and opening conditions in the two adjacent shot blocks.
 - For Ref2VA, subject_definitions MUST be a JSON array of objects shaped
   {{"label":"<Subject 1>","definition":"English prose"}}. Labels may be <Subject N>, <Picture N>,
   <Video N>, or <Audio N>. Return exactly one object for every
@@ -1151,7 +1293,7 @@ Hard rules:
     activity_log.record(
         "storyboard",
         f"H3 原生稿编译 · 段{segment.segment_no}",
-        f"{mode} · {duration}s · {len(manifest)} 个参考素材 · 已载入漫剧老李 H3 权威规范 · 执行 H1~H13 门禁",
+        f"{mode} · {duration}s · {len(manifest)} 个参考素材 · 已载入漫剧老李 H3 权威规范 · 执行 H1~H15 门禁",
         status="pending",
         meta={
             "segment_id": segment.id,
@@ -1238,10 +1380,12 @@ Hard rules:
         )
         detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
         fields[detail_key] = _ensure_source_dialogues(fields[detail_key], shots)
+        fields[detail_key] = _ensure_shot_handoffs(fields[detail_key], len(shots))
         instruction = _instruction(mode, duration, len(shots))
         if instruction:
             fields["instruction"] = instruction
         issues = validate_fields(fields, mode=mode, duration=duration)
+        issues.extend(_validate_shot_plan(fields[detail_key], shots))
         has_continuity_material = any(
             item.get("role") in {"continuity", "continuity_video"} for item in manifest
         )
@@ -1296,6 +1440,7 @@ Hard rules:
         "duration": duration,
         "issues": issues,
         "panel_coverage": _panel_coverage(storyboard),
+        "shot_linkage": shot_linkage,
         "continuity": {
             "previous_segment_no": continuity.get("previous_segment_no"),
             "used_previous_exit": bool(continuity.get("previous_exit_frame")),
@@ -1330,7 +1475,7 @@ Hard rules:
     activity_log.record(
         "storyboard",
         f"H3 原生稿通过 · 段{segment.segment_no}",
-        f"{len(text)} 字符 · {len(required)} 字段 · H1~H13 无阻断项",
+        f"{len(text)} 字符 · {len(required)} 字段 · H1~H15 无阻断项",
         status="ok",
         meta={"segment_id": segment.id, "mode": mode, "chars": len(text), "phase": "h3_ready"},
         project_id=segment.project_id,

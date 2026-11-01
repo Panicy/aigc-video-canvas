@@ -4,6 +4,7 @@ from app.domain.services.h3_prompt_service import (
     _clean_workflow_language,
     _continuity_contract,
     _dedupe_shot_labels,
+    _ensure_shot_handoffs,
     _ensure_source_dialogues,
     _json_object,
     _normalize_dialogue_tags,
@@ -12,9 +13,74 @@ from app.domain.services.h3_prompt_service import (
     _remove_unsupplied_storyboard_claim,
     _render_retention_analysis,
     _render_subject_definitions,
+    _shot_linkage_report,
+    _shot_timeline,
+    _validate_shot_plan,
     format_prompt,
     validate_h3_text,
 )
+
+
+def _linked_shots() -> list[dict[str, object]]:
+    return [
+        {
+            "shot_no": 1,
+            "duration_s": 3.5,
+            "shot_size": "全景",
+            "camera_view": "斜角30-60°",
+            "state_after": "林遥仰躺在台阶边，右手抓住账本",
+        },
+        {
+            "shot_no": 2,
+            "duration_s": 2.5,
+            "shot_size": "中近景",
+            "camera_view": "仰拍",
+            "state_before": "林遥仰躺在台阶边，右手抓住账本",
+        },
+    ]
+
+
+def test_shot_timeline_and_linkage_use_authored_cut_point() -> None:
+    shots = _linked_shots()
+    assert _shot_timeline(shots) == [
+        {"shot_no": 1, "start_seconds": 0.0, "end_seconds": 3.5, "duration_seconds": 3.5},
+        {"shot_no": 2, "start_seconds": 3.5, "end_seconds": 6.0, "duration_seconds": 2.5},
+    ]
+    report = _shot_linkage_report(shots)
+    assert report[0]["cut_at_seconds"] == 3.5
+    assert report[0]["status"] == "ok"
+
+
+def test_shot_linkage_reports_state_and_camera_risks() -> None:
+    shots = _linked_shots()
+    shots[1]["state_before"] = "林遥站在铁门前"
+    shots[1]["shot_size"] = "全景"
+    shots[1]["camera_view"] = "斜角30-60°"
+    report = _shot_linkage_report(shots)
+    assert report[0]["status"] == "warn"
+    assert {item["dimension"] for item in report[0]["issues"]} == {"state", "camera"}
+
+
+def test_h3_shot_plan_gate_requires_exact_cut_timeline() -> None:
+    shots = _linked_shots()
+    valid = (
+        "[Shot 1] The woman catches the ledge. "
+        "[Shot 2] At 00:03.500, the camera cuts to her hand."
+    )
+    assert _validate_shot_plan(valid, shots) == []
+    invalid = valid.replace("00:03.500", "00:04.000")
+    issues = _validate_shot_plan(invalid, shots)
+    assert any(item["rule"] == "H15" for item in issues)
+
+
+def test_h3_compiler_adds_explicit_adjacent_shot_handoff() -> None:
+    detail = (
+        "[Shot 1] The woman catches the ledge. "
+        "[Shot 2] At 00:03.500, the camera cuts to her hand. Her fingers tighten."
+    )
+    repaired = _ensure_shot_handoffs(detail, 2)
+    second = repaired.split("[Shot 2]", 1)[1]
+    assert "carries forward the preceding shot's final body pose" in second
 
 
 def _valid_ref_fields() -> dict[str, str]:

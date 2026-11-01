@@ -163,7 +163,7 @@ async def compile_h3_prompt(
     session: SessionDep,
     payload: dict[str, Any] = Body(default={}),
 ) -> dict[str, Any]:
-    """按实际参考素材编译 H3 原生三字段/六段式，并执行 H1~H12 门禁。"""
+    """按实际参考素材编译 H3 原生三字段/六段式，并执行 H1~H15 门禁。"""
     from app.domain.services import h3_prompt_service
 
     return await h3_prompt_service.compile_h3_prompt(
