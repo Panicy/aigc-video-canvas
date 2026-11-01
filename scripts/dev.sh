@@ -48,9 +48,18 @@ start_backend() {
     return 0
   fi
   echo "→ 启动后端 :$BACKEND_PORT"
-  (cd "$ROOT/backend" && nohup uv run uvicorn app.main:app \
-    --host 127.0.0.1 --port "$BACKEND_PORT" \
-    >"$LOG_DIR/backend.log" 2>&1 & echo $! >"$RUN_DIR/backend.pid")
+  if command -v uv >/dev/null 2>&1; then
+    (cd "$ROOT/backend" && nohup uv run uvicorn app.main:app \
+      --host 127.0.0.1 --port "$BACKEND_PORT" \
+      >"$LOG_DIR/backend.log" 2>&1 & echo $! >"$RUN_DIR/backend.pid")
+  elif [ -x "$ROOT/backend/.venv/bin/python" ]; then
+    (cd "$ROOT/backend" && nohup .venv/bin/python -m uvicorn app.main:app \
+      --host 127.0.0.1 --port "$BACKEND_PORT" \
+      >"$LOG_DIR/backend.log" 2>&1 & echo $! >"$RUN_DIR/backend.pid")
+  else
+    red "✗ 找不到 uv 或 backend/.venv/bin/python"
+    return 1
+  fi
   wait_http "http://127.0.0.1:$BACKEND_PORT/healthz" "后端" || return 1
   green "✓ 后端就绪 http://127.0.0.1:$BACKEND_PORT"
 }
@@ -61,7 +70,9 @@ start_frontend() {
     return 0
   fi
   echo "→ 启动前端 :$FRONTEND_PORT"
-  (cd "$ROOT/frontend" && nohup npm run dev -- --port "$FRONTEND_PORT" --strictPort \
+  # 直接托管 Vite，避免 npm 外层进程退出后把实际服务一并带停。
+  (cd "$ROOT/frontend" && nohup node node_modules/vite/bin/vite.js \
+    --host 0.0.0.0 --port "$FRONTEND_PORT" --strictPort \
     >"$LOG_DIR/frontend.log" 2>&1 & echo $! >"$RUN_DIR/frontend.pid")
   wait_http "http://127.0.0.1:$FRONTEND_PORT/" "前端" 60 || return 1
   green "✓ 前端就绪 http://127.0.0.1:$FRONTEND_PORT"
