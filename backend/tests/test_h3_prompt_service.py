@@ -2,6 +2,7 @@ from app.domain.services.h3_prompt_service import (
     _compile_extra_body,
     _bind_storyboard_references,
     _clean_workflow_language,
+    _continuity_contract,
     _dedupe_shot_labels,
     _ensure_source_dialogues,
     _json_object,
@@ -208,6 +209,71 @@ def test_storyboard_reference_is_bound_in_style_opening() -> None:
         [{"label": "<Picture 1>", "role": "storyboard"}],
     )
     assert "<Picture 1> as weak storyboard guidance" in bound.split("[Shot 1]", 1)[0]
+
+
+def test_continuity_frame_is_bound_before_first_shot() -> None:
+    detail = "Cold blue side light defines the scene. [Shot 1] <Subject 2> turns toward the door."
+    bound = _bind_storyboard_references(
+        detail,
+        [{"label": "<Picture 1>", "role": "continuity"}],
+    )
+    opening = bound.split("[Shot 1]", 1)[0]
+    assert "<Picture 1>" in opening
+    assert "character positions, facing directions, eyelines, held props, and scene geometry" in opening
+
+
+def test_continuity_contract_uses_previous_exit_as_authoritative_entrance() -> None:
+    from types import SimpleNamespace
+
+    previous = SimpleNamespace(
+        segment_no=1,
+        seven_seg_json={
+            "storyboard": {
+                "exit_frame": {
+                    "characters": "Lin Yao stands left of the railing",
+                    "hands": "right hand holds the ledger",
+                    "axis": "camera remains on the east side",
+                }
+            }
+        },
+        shots=[
+            SimpleNamespace(
+                shot_no=2,
+                state_after="standing left of the railing",
+                action="she catches the railing",
+                shot_size="中景",
+                camera_view="斜角30-60°",
+            )
+        ],
+    )
+    current = SimpleNamespace(
+        shots=[
+            SimpleNamespace(
+                shot_no=1,
+                state_before="standing right of the railing",
+                action="she looks up",
+                shot_size="中景",
+                camera_view="斜角30-60°",
+            )
+        ]
+    )
+    contract = _continuity_contract(
+        current,
+        previous,
+        None,
+        {
+            "entrance_frame": {
+                "characters": "Lin Yao stands right of the railing",
+                "hands": "right hand holds the ledger",
+                "axis": "camera remains on the east side",
+            },
+            "exit_frame": {"characters": "Lin Yao reaches the door"},
+        },
+    )
+
+    assert contract["effective_entrance_frame"] == contract["previous_exit_frame"]
+    assert contract["entrance_mismatches_repaired"] == ["characters"]
+    assert contract["previous_last_shot"]["state_after"] == "standing left of the railing"
 
 
 def test_compiler_cleans_workflow_terms_and_duplicate_shot_labels() -> None:

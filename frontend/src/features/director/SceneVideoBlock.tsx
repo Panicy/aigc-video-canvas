@@ -110,7 +110,15 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
           {plan.segments.map((segment) => (
             <SceneSegmentWorkbench key={segment.id} projectId={projectId} scene={scene} plan={plan} seg={segment} gen={gen} />
           ))}
-          {plan.segments.length > 1 && <SeamPanel sceneId={sceneId} onChanged={onPlanChanged} />}
+          {plan.segments.length > 1 && (
+            <SeamPanel
+              sceneId={sceneId}
+              onChanged={() => {
+                void load()
+                onPlanChanged?.()
+              }}
+            />
+          )}
           {gen.error && <p className="rounded border border-bad/40 bg-bad/10 px-2 py-1 text-[10px] text-bad">{gen.error}</p>}
         </div>
       )}

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
+from app.domain import bg_anchors as bg_anchors_mod
 from app.domain import catalog
 from app.domain.models.asset import Asset
 from app.domain.models.script import ScriptEpisode, ScriptScene
@@ -66,7 +67,7 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 10
+H3_COMPILER_REVISION = 11
 
 _REF_LABEL_RE = re.compile(r"<(?:Subject|Picture)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
@@ -238,6 +239,11 @@ def _default_subject_definition(item: dict[str, str]) -> str:
             f"{label} is the storyboard planning reference for the supplied shots, defining "
             "viewpoint, subject placement, action-phase order, and shot progression."
         )
+    if role == "continuity":
+        return (
+            f"{label} is the previous segment's verified final frame, defining the opening "
+            "character positions, facing directions, eyelines, held props, and scene geometry."
+        )
     if role == "character":
         return f"{label} is {name}, the featured character identity and styling reference."
     if role == "scene":
@@ -270,6 +276,9 @@ def _render_subject_definitions(value: Any, manifest: list[dict[str, str]]) -> s
     lines: list[str] = []
     for item in manifest:
         label = item["label"]
+        if item.get("role") == "continuity":
+            lines.append(_default_subject_definition(item))
+            continue
         definition = definitions.get(label, "").strip()
         definition = re.sub(rf"^{re.escape(label)}\s*(?:is\s+|[:\-]\s*)", "", definition, flags=re.I)
         visual_age = str(item.get("visual_age") or "").strip()
@@ -292,6 +301,12 @@ def _default_retention_line(item: dict[str, str], shot_count: int) -> str:
         return (
             f"{label} (guides {scope}): weak_reference - viewpoint, subject placement, "
             "action-phase order, and shot flow guide the target video."
+        )
+    if item.get("role") == "continuity":
+        return (
+            f"{label} (controls the entrance of [Shot 1]): partially_preserved - character "
+            "positions, facing directions, eyelines, held props, and scene geometry are retained "
+            "until the new action visibly changes them."
         )
     role = item.get("role") or "reference"
     retained = {
@@ -329,19 +344,33 @@ def _remove_unsupplied_storyboard_claim(summary: str, manifest: list[dict[str, s
 
 
 def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> str:
-    """Place storyboard usage in the Ref2VA style opening, where the Lao Li adapter requires it."""
-    missing = [
+    """Bind planning and continuity pictures in the Ref2VA style opening."""
+    missing_storyboards = [
         item["label"]
         for item in manifest
         if item.get("role") == "storyboard" and item["label"] not in detail
     ]
-    if not missing:
+    missing_continuity = [
+        item["label"]
+        for item in manifest
+        if item.get("role") == "continuity" and item["label"] not in detail
+    ]
+    if not missing_storyboards and not missing_continuity:
         return detail
-    binding = (
-        "Shot progression uses "
-        + ", ".join(missing)
-        + " as weak storyboard guidance for viewpoint, subject placement, action-phase order, and shot flow. "
-    )
+    bindings: list[str] = []
+    if missing_continuity:
+        bindings.append(
+            "The opening composition uses "
+            + ", ".join(missing_continuity)
+            + " to retain character positions, facing directions, eyelines, held props, and scene geometry."
+        )
+    if missing_storyboards:
+        bindings.append(
+            "Shot progression uses "
+            + ", ".join(missing_storyboards)
+            + " as weak storyboard guidance for viewpoint, subject placement, action-phase order, and shot flow."
+        )
+    binding = " ".join(bindings) + " "
     shot_start = detail.find("[Shot 1]")
     if shot_start < 0:
         return binding + detail
@@ -643,16 +672,25 @@ async def _asset_manifest(
         if asset is None:
             continue
         is_storyboard = asset.target_kind == "storyboard"
+        is_continuity = asset.target_kind == "seam"
         raw_source_prompt = str((asset.meta_json or {}).get("prompt") or "")
         age_match = re.search(r"(?:约)?(\d{1,3})岁", raw_source_prompt)
+        role = "continuity" if is_continuity else asset.role
         output.append(
             {
                 "asset_id": asset.id,
-                "label": f"<Picture {number}>" if is_storyboard else f"<Subject {number}>",
+                "target_id": str(asset.target_id or ""),
+                "label": f"<Picture {number}>" if is_storyboard or is_continuity else f"<Subject {number}>",
                 "name": asset.name or asset.anchor_code or asset.role,
-                "role": asset.role,
+                "role": role,
                 "anchor": asset.anchor_code or "",
-                "use": "weak_reference for action phases and composition" if is_storyboard else "identity, environment, or prop consistency",
+                "use": (
+                    "opening blocking and composition continuity"
+                    if is_continuity
+                    else "weak_reference for action phases and composition"
+                    if is_storyboard
+                    else "identity, environment, or prop consistency"
+                ),
                 "subject_name": subject_names.get(str(asset.target_id or ""), ""),
                 "source_description": _visual_source_excerpt(raw_source_prompt),
                 "visual_age": age_match.group(1) if age_match and asset.role == "character" else "",
@@ -662,6 +700,77 @@ async def _asset_manifest(
             }
         )
     return output
+
+
+def _continuity_contract(
+    segment: StoryboardSegment,
+    previous_segment: StoryboardSegment | None,
+    scene: ScriptScene | None,
+    storyboard: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the authoritative entrance state for an independently generated segment."""
+    previous_cached = dict(previous_segment.seven_seg_json or {}) if previous_segment else {}
+    previous_storyboard = (
+        previous_cached.get("storyboard")
+        if isinstance(previous_cached.get("storyboard"), dict)
+        else {}
+    )
+    previous_exit = dict(previous_storyboard.get("exit_frame") or {})
+    planned_entrance = dict(storyboard.get("entrance_frame") or {})
+    effective_entrance = previous_exit or planned_entrance
+    fields = ("characters", "hands", "props", "light", "axis", "unfinished_action")
+    mismatches = [
+        key
+        for key in fields
+        if previous_exit.get(key)
+        and planned_entrance.get(key)
+        and str(previous_exit[key]).strip() != str(planned_entrance[key]).strip()
+    ]
+    previous_shots = sorted(previous_segment.shots, key=lambda item: item.shot_no) if previous_segment else []
+    current_shots = sorted(segment.shots, key=lambda item: item.shot_no)
+    background_anchors = (
+        bg_anchors_mod.derive_for_scene(
+            location=str(scene.location or ""),
+            int_ext=str(scene.int_ext or ""),
+            time_of_day=str(scene.time_of_day or ""),
+            character_names=[str(name) for name in (scene.characters_json or []) if str(name).strip()],
+            manual=list(scene.bg_anchor_json or []),
+        )
+        if scene
+        else []
+    )
+    return {
+        "has_previous_segment": previous_segment is not None,
+        "previous_segment_no": previous_segment.segment_no if previous_segment else None,
+        "previous_exit_frame": previous_exit,
+        "planned_entrance_frame": planned_entrance,
+        "effective_entrance_frame": effective_entrance,
+        "entrance_mismatches_repaired": mismatches,
+        "current_exit_frame": dict(storyboard.get("exit_frame") or {}),
+        "previous_last_shot": (
+            {
+                "shot_no": previous_shots[-1].shot_no,
+                "state_after": previous_shots[-1].state_after,
+                "action": previous_shots[-1].action,
+                "shot_size": previous_shots[-1].shot_size,
+                "camera_view": previous_shots[-1].camera_view,
+            }
+            if previous_shots
+            else {}
+        ),
+        "current_first_shot": (
+            {
+                "shot_no": current_shots[0].shot_no,
+                "state_before": current_shots[0].state_before,
+                "action": current_shots[0].action,
+                "shot_size": current_shots[0].shot_size,
+                "camera_view": current_shots[0].camera_view,
+            }
+            if current_shots
+            else {}
+        ),
+        "background_anchors": background_anchors,
+    }
 
 
 def _instruction(mode: str, duration: int, shot_count: int) -> str:
@@ -718,6 +827,16 @@ async def _compile_h3_prompt(
         # 无图 T2VA 同属三字段，但产品主流程要求用户明确选择素材；保留服务能力。
         mode = "text"
     scene = await session.get(ScriptScene, segment.scene_id)
+    previous_segment = await session.scalar(
+        select(StoryboardSegment)
+        .where(
+            StoryboardSegment.scene_id == segment.scene_id,
+            StoryboardSegment.segment_no < segment.segment_no,
+        )
+        .order_by(StoryboardSegment.segment_no.desc())
+        .options(selectinload(StoryboardSegment.shots))
+        .limit(1)
+    )
     cached = dict(segment.seven_seg_json or {})
     storyboard = cached.get("storyboard") if isinstance(cached.get("storyboard"), dict) else {}
     shots = [
@@ -749,6 +868,23 @@ async def _compile_h3_prompt(
         last_frame_asset_id=last_frame_asset_id,
         reference_asset_ids=refs,
     )
+    if previous_segment is not None and mode == "refs" and not any(
+        item.get("role") == "continuity" and item.get("target_id") == previous_segment.id
+        for item in manifest
+    ):
+        raise ValidationError(
+            f"第 {segment.segment_no} 段缺少上一段真实尾帧连续性参考",
+            code="h3_continuity_reference_missing",
+            detail={
+                "segment_id": segment.id,
+                "previous_segment_id": previous_segment.id,
+                "previous_segment_no": previous_segment.segment_no,
+            },
+            hint=(
+                f"先生成第 {previous_segment.segment_no} 段视频并在“段缝衔接”抽取尾帧；"
+                "系统会把尾帧与人物、场景、道具和故事板一起绑定"
+            ),
+        )
     unsafe_storyboards = [
         item for item in manifest if item.get("role") == "storyboard" and item.get("video_safe") == "false"
     ]
@@ -759,6 +895,7 @@ async def _compile_h3_prompt(
             detail={"asset_ids": [item.get("asset_id") for item in unsafe_storyboards]},
             hint="故事板仍用于预演；视频生成改用人物、场景、道具设定图与文字分镜",
         )
+    continuity = _continuity_contract(segment, previous_segment, scene, storyboard)
     skill_contract = _h3_skill_contract()
     skill_revision = hashlib.sha256(skill_contract.encode()).hexdigest()[:16]
     fingerprint_source = json.dumps(
@@ -770,6 +907,7 @@ async def _compile_h3_prompt(
             "duration": duration,
             "shots": shots,
             "storyboard": storyboard,
+            "continuity": continuity,
             "assets": manifest,
         },
         ensure_ascii=False,
@@ -797,11 +935,15 @@ async def _compile_h3_prompt(
         "storyboard_panels": storyboard.get("panels") or [],
         "entrance_frame": storyboard.get("entrance_frame") or {},
         "exit_frame": storyboard.get("exit_frame") or {},
+        "continuity_contract": continuity,
         "assets_in_request_order": manifest,
         "upstream_seven_segment_prompt": str(cached.get("compiled_text") or ""),
     }
     detail_word_min = max(220, round(duration / 15 * 350))
     detail_word_max = max(420, round(duration / 15 * 500))
+    # Deterministic continuity/storyboard bindings are added after model output. Reserve room so
+    # those required sentences do not push an otherwise valid response over H5's upper bound.
+    detail_generation_max = max(detail_word_min, detail_word_max - 70)
     system = f"""You are executing the installed Manju Lao Li V7.4.26 MiniMax H3 adapter.
 The following excerpt is the runtime authority loaded from
 short-drama-director/references/h3-adapter.md. Apply it to the supplied locked storyboard; this is a
@@ -818,7 +960,7 @@ Hard rules:
 - In the visual detail field, write [Shot 1] without a timecode. Start later shots with
   [Shot N] At 00:SS.mmm, followed by an official cut phrase such as "the camera cuts to".
 - Keep every cut time increasing and within {duration} seconds. Cover every supplied shot and storyboard
-  action phase without adding plot. Target {detail_word_min}-{detail_word_max} words for the visual detail.
+  action phase without adding plot. Target {detail_word_min}-{detail_generation_max} words for the visual detail.
 - For Ref2VA, subject_definitions MUST be a JSON array of objects shaped
   {{"label":"<Subject 1>","definition":"English prose"}}. Return exactly one object for every
   supplied label. Define the actual visible identity, appearance, environment, or storyboard purpose.
@@ -836,6 +978,13 @@ Hard rules:
   Every later shot specifies composition, screen direction, action change, camera path and speed,
   lighting continuity, and precisely timed physical sound. Keep all labels exactly as supplied.
 - A storyboard sheet is weak_reference for action phases and composition, never a literal first frame.
+- Treat continuity_contract.effective_entrance_frame as the authoritative opening state. When a previous
+  segment exists, preserve its exit positions, facing directions, eyelines, hand occupancy, held props,
+  unfinished action, axis side, lighting, and background anchors until the new action visibly changes them.
+- A reference whose role is continuity is the previous segment's verified final frame. Use it in [Shot 1]
+  as the opening blocking and scene-geometry reference while character and scene subjects preserve identity.
+- Keep fixed doors, windows, stairs, railings, furniture, passages, and light sources in one spatial layout.
+  Camera angle changes may change visibility and left-right projection, but must not move or duplicate them.
 - Put physical/environment sounds only in overall_soundscape and music only in non_diegetic_music.
 - Always emit non_diegetic_music. Use exactly "N/A" when the segment has no non-diegetic music.
 - Keep readable visible action on screen through the segment. If the source ends on a blackout, place the
@@ -935,6 +1084,15 @@ Hard rules:
         if instruction:
             fields["instruction"] = instruction
         issues = validate_fields(fields, mode=mode, duration=duration)
+        has_continuity_picture = any(item.get("role") == "continuity" for item in manifest)
+        if continuity.get("has_previous_segment") and not has_continuity_picture:
+            issues.append(
+                {
+                    "rule": "H14",
+                    "severity": "warn",
+                    "message": "本段已继承上一段出口状态，但尚未绑定上一段真实尾帧，人物精确站位可能漂移",
+                }
+            )
         prompt_body = "\n".join(str(fields.get(key) or "") for key in required)
         tagged_dialogues = _dialogue_tag_values(prompt_body)
         missing_dialogues = [
@@ -978,6 +1136,12 @@ Hard rules:
         "duration": duration,
         "issues": issues,
         "panel_coverage": _panel_coverage(storyboard),
+        "continuity": {
+            "previous_segment_no": continuity.get("previous_segment_no"),
+            "used_previous_exit": bool(continuity.get("previous_exit_frame")),
+            "entrance_mismatches_repaired": continuity.get("entrance_mismatches_repaired") or [],
+            "continuity_picture_bound": any(item.get("role") == "continuity" for item in manifest),
+        },
         "fingerprint": fingerprint,
         "cached": False,
     }

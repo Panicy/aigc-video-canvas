@@ -34,6 +34,18 @@ type H3PromptResult = {
   duration: number
   issues: { rule: string; severity: string; message: string }[]
   cached: boolean
+  continuity?: {
+    previous_segment_no: number | null
+    used_previous_exit: boolean
+    entrance_mismatches_repaired: string[]
+    continuity_picture_bound: boolean
+  }
+}
+
+type ContinuityReference = {
+  assetId: string
+  thumbUrl: string | null
+  previousSegmentNo: number
 }
 
 function errorText(error: unknown, fallback: string): string {
@@ -92,6 +104,8 @@ export default function SceneSegmentWorkbench({
   const [framesLoading, setFramesLoading] = useState(false)
   const [firstFrameAssetId, setFirstFrameAssetId] = useState('')
   const [lastFrameAssetId, setLastFrameAssetId] = useState('')
+  const [continuityReference, setContinuityReference] = useState<ContinuityReference | null>(null)
+  const [continuityLoading, setContinuityLoading] = useState(false)
   const [h3Prompt, setH3Prompt] = useState<H3PromptResult | null>(null)
   const [h3Compiling, setH3Compiling] = useState(false)
   const [h3CompileElapsed, setH3CompileElapsed] = useState(0)
@@ -210,10 +224,17 @@ export default function SceneSegmentWorkbench({
     [segmentSettingAssets],
   )
 
-  /** 视频参考图：本段故事板优先，再补角色、场景、道具；H3 总计最多 9 张图。 */
+  /** 视频参考图：上一段真实尾帧优先，再补故事板和设定图；H3 总计最多 9 张图。 */
   const referenceAssetIds = useMemo(
-    () => [...new Set([...(storyboardAssetId ? [storyboardAssetId] : []), ...settingAssetIds])].slice(0, 9),
-    [storyboardAssetId, settingAssetIds],
+    () =>
+      [
+        ...new Set([
+          ...(continuityReference?.assetId ? [continuityReference.assetId] : []),
+          ...(storyboardAssetId ? [storyboardAssetId] : []),
+          ...settingAssetIds,
+        ]),
+      ].slice(0, 9),
+    [continuityReference?.assetId, storyboardAssetId, settingAssetIds],
   )
 
   useEffect(() => {
@@ -232,14 +253,40 @@ export default function SceneSegmentWorkbench({
     return () => window.clearInterval(timer)
   }, [h3Compiling])
 
+  const loadContinuityReference = useCallback(async () => {
+    if (seg.segment_no <= 1) {
+      setContinuityReference(null)
+      return
+    }
+    setContinuityLoading(true)
+    try {
+      const report = await api.get<SeamReport>(`/scenes/${sceneId}/seam-report`)
+      const seam = report.seams.find((item) => item.next_segment_no === seg.segment_no)
+      setContinuityReference(
+        seam?.seam_ready && seam.seam_asset_id
+          ? {
+              assetId: seam.seam_asset_id,
+              thumbUrl: seam.seam_thumb_url,
+              previousSegmentNo: seam.prev_segment_no,
+            }
+          : null,
+      )
+    } catch {
+      setContinuityReference(null)
+    } finally {
+      setContinuityLoading(false)
+    }
+  }, [sceneId, seg])
+
+  useEffect(() => {
+    void loadContinuityReference()
+  }, [loadContinuityReference])
+
   const loadFrameAssets = useCallback(async () => {
     if (!seg || feedMode !== 'frames') return
     setFramesLoading(true)
     try {
-      const [assetsResult, seamReport] = await Promise.all([
-        api.get<{ items: Asset[] }>(`/projects/${projectId}/assets?kind=image&limit=200`),
-        api.get<SeamReport>(`/scenes/${sceneId}/seam-report`).catch(() => null),
-      ])
+      const assetsResult = await api.get<{ items: Asset[] }>(`/projects/${projectId}/assets?kind=image&limit=200`)
       setFrameAssets(
         assetsResult.items.filter(
           (asset) =>
@@ -249,17 +296,14 @@ export default function SceneSegmentWorkbench({
             ),
         ),
       )
-      const previousSeam = seamReport?.seams.find(
-        (item) => item.next_segment_no === seg.segment_no && item.seam_ready,
-      )
-      setFirstFrameAssetId(firstFrameTask?.asset_id ?? previousSeam?.seam_asset_id ?? '')
+      setFirstFrameAssetId(firstFrameTask?.asset_id ?? continuityReference?.assetId ?? '')
       setLastFrameAssetId(lastFrameTask?.asset_id ?? '')
     } catch (loadError) {
       setError(errorText(loadError, '首尾帧素材加载失败'))
     } finally {
       setFramesLoading(false)
     }
-  }, [feedMode, firstFrameTask?.asset_id, lastFrameTask?.asset_id, projectId, sceneId, seg])
+  }, [continuityReference?.assetId, feedMode, firstFrameTask?.asset_id, lastFrameTask?.asset_id, projectId, seg])
 
   useEffect(() => {
     void loadFrameAssets()
@@ -302,6 +346,18 @@ export default function SceneSegmentWorkbench({
 
   const compileH3 = async (): Promise<H3PromptResult | null> => {
     if (!seg || duration === 0 || h3CompilingRef.current) return null
+    if (feedMode === 'refs' && seg.segment_no > 1) {
+      if (continuityLoading) {
+        setError('正在检查上一段尾帧，请稍后再试')
+        return null
+      }
+      if (!continuityReference) {
+        setError(
+          `第 ${seg.segment_no} 段需要先承接上一段真实尾帧\n请先生成第 ${seg.segment_no - 1} 段视频，再到下方“段缝衔接”抽取尾帧`,
+        )
+        return null
+      }
+    }
     h3CompilingRef.current = true
     setH3Compiling(true)
     setError(null)
@@ -486,7 +542,11 @@ export default function SceneSegmentWorkbench({
           <div>
             <div className="mb-2 flex items-center gap-2">
               <span className="text-[10px] font-medium text-ink">关联资产</span>
-              <span className="text-[9px] text-ink-faint">本段使用 {segmentSettingAssets.length} 张设定图{storyboardAssetId ? ' + 故事板' : ''}</span>
+              <span className="text-[9px] text-ink-faint">
+                本段使用 {segmentSettingAssets.length} 张设定图
+                {storyboardAssetId ? ' + 故事板' : ''}
+                {continuityReference ? ' + 上段尾帧' : ''}
+              </span>
             </div>
             {segmentSettingAssets.length > 0 ? (
               <div className="grid grid-cols-3 gap-1.5">
@@ -517,15 +577,44 @@ export default function SceneSegmentWorkbench({
                 {running && <span className="ml-auto text-[9px] text-accent">生成中 {task?.progress ?? 0}%</span>}
               </div>
               <div className="mt-1.5 grid grid-cols-2 gap-1">
-                <button onClick={() => setFeedMode('refs')} className={`rounded px-1.5 py-1 text-[9px] transition-colors ${feedMode === 'refs' ? 'bg-accent/15 font-medium text-accent' : 'border border-border text-ink-dim hover:text-ink'}`}>统一资产 + 故事板</button>
+                <button onClick={() => setFeedMode('refs')} className={`rounded px-1.5 py-1 text-[9px] transition-colors ${feedMode === 'refs' ? 'bg-accent/15 font-medium text-accent' : 'border border-border text-ink-dim hover:text-ink'}`}>统一资产 + 段缝</button>
                 <button onClick={() => setFeedMode('frames')} className={`rounded px-1.5 py-1 text-[9px] transition-colors ${feedMode === 'frames' ? 'bg-accent/15 font-medium text-accent' : 'border border-border text-ink-dim hover:text-ink'}`}>首尾帧控构图</button>
               </div>
             </div>
 
             {feedMode === 'refs' ? (
-              <div className="border-b border-border-soft px-2 py-1.5 text-[9px] leading-relaxed text-ink-faint">
-                当前绑定 {referenceAssetIds.length} 张参考图。
-                {storyboardAssetId ? ' 已包含本段故事板。' : storyboardAssetStale ? ' 旧故事板已过期并停用。' : storyboardAssetUnsafe ? ' 故事板未通过视频安全检查，仅作预演。' : ' 故事板图尚未生成。'}
+              <div className="space-y-1.5 border-b border-border-soft px-2 py-1.5 text-[9px] leading-relaxed text-ink-faint">
+                <p>
+                  当前绑定 {referenceAssetIds.length} 张参考图。
+                  {storyboardAssetId ? ' 已包含本段故事板。' : storyboardAssetStale ? ' 旧故事板已过期并停用。' : storyboardAssetUnsafe ? ' 故事板未通过视频安全检查，仅作预演。' : ' 故事板图尚未生成。'}
+                </p>
+                {seg.segment_no <= 1 ? (
+                  <p className="text-ok">首段按入口状态、人物和场景设定建立空间。</p>
+                ) : continuityLoading ? (
+                  <p className="text-accent">正在检查上一段尾帧…</p>
+                ) : continuityReference ? (
+                  <div className="flex items-center gap-2 rounded border border-ok/35 bg-ok/5 p-1.5 text-ok">
+                    {continuityReference.thumbUrl && (
+                      <img
+                        src={continuityReference.thumbUrl}
+                        alt={`段${continuityReference.previousSegmentNo}尾帧`}
+                        className="h-10 w-7 shrink-0 rounded object-cover"
+                      />
+                    )}
+                    <span>
+                      已自动绑定段{continuityReference.previousSegmentNo}真实尾帧，同时锁人物位置、朝向、视线、持物和场景几何。
+                    </span>
+                  </div>
+                ) : (
+                  <p className="rounded border border-warn/35 bg-warn/5 px-1.5 py-1 text-warn">
+                    尚无上一段真实尾帧；系统会继承出口状态文字，但精确站位仍可能漂移。请在下方“段缝衔接”抽取尾帧后再生成本段。
+                  </p>
+                )}
+                {h3Prompt?.continuity?.entrance_mismatches_repaired?.length ? (
+                  <p className="text-warn">
+                    已用上一段出口修正入口字段：{h3Prompt.continuity.entrance_mismatches_repaired.join('、')}
+                  </p>
+                ) : null}
               </div>
             ) : (
               <div className="space-y-1.5 border-b border-border-soft p-2">
@@ -571,7 +660,14 @@ export default function SceneSegmentWorkbench({
               </div>
               <button
                 onClick={() => void submitVideo(Boolean(videoUrl))}
-                disabled={busy || running || h3Compiling || duration === 0 || (feedMode === 'frames' && !firstFrameAssetId && !lastFrameAssetId)}
+                disabled={
+                  busy ||
+                  running ||
+                  h3Compiling ||
+                  duration === 0 ||
+                  (feedMode === 'frames' && !firstFrameAssetId && !lastFrameAssetId) ||
+                  (feedMode === 'refs' && seg.segment_no > 1 && (continuityLoading || !continuityReference))
+                }
                 className="btn-primary w-full py-1.5 text-[10px] disabled:opacity-50"
               >
                 {h3Compiling ? `编译中 ${h3CompileElapsed}s…` : busy ? '提交中…' : running ? '生成中…' : videoUrl ? '重新生成本段视频' : '生成本段视频'}
