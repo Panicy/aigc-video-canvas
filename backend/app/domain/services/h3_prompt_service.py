@@ -68,10 +68,13 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 18
+H3_COMPILER_REVISION = 19
 
 _REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video|Audio)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
+_REPEATED_ONOMATOPOEIA_RE = re.compile(
+    r"[“\"「]?([啪砰咚哐嗒哒咔])(?:\s*[、,，·]\s*\1){1,}[”\"」]?"
+)
 
 _BLACKOUT_RE = re.compile(
     r"(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black|"
@@ -542,6 +545,19 @@ def _shot_timeline(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return timeline
+
+
+def _sanitize_shot_prompt_text(value: Any, *, sound: bool = False) -> str:
+    """Turn repeated written sound effects into executable H3 direction."""
+    text = str(value or "").strip()
+
+    def replace(match: re.Match[str]) -> str:
+        count = len(re.findall(re.escape(match.group(1)), match.group(0)))
+        if sound:
+            return f"{count}次短促、自然的物体轻触声"
+        return f"连续{count}次完成对应动作"
+
+    return _REPEATED_ONOMATOPOEIA_RE.sub(replace, text)
 
 
 _STATE_CONFLICT_DIMENSIONS: tuple[tuple[str, tuple[tuple[str, re.Pattern[str]], ...]], ...] = (
@@ -1167,14 +1183,14 @@ async def _compile_h3_prompt(
             "camera_move": shot.camera_move,
             "anchor_character": shot.anchor_character,
             "narrative_function": shot.narrative_function,
-            "action": shot.action,
+            "action": _sanitize_shot_prompt_text(shot.action),
             "expression": shot.expression,
             "state_before": shot.state_before,
             "state_after": shot.state_after,
             "dialogue": shot.dialogue,
             "emphasis": shot.emphasis,
             "tone": shot.tone,
-            "sound": shot.sound,
+            "sound": _sanitize_shot_prompt_text(shot.sound, sound=True),
             "light": shot.light,
         }
         for shot in sorted(segment.shots, key=lambda item: item.shot_no)
@@ -1260,12 +1276,21 @@ async def _compile_h3_prompt(
         "shots": shots,
         "shot_timeline": shot_timeline,
         "shot_linkage_contract": shot_linkage,
-        "storyboard_panels": storyboard.get("panels") or [],
+        "storyboard_panels": [
+            {
+                **panel,
+                "description": _sanitize_shot_prompt_text(panel.get("description")),
+            }
+            for panel in (storyboard.get("panels") or [])
+            if isinstance(panel, dict)
+        ],
         "entrance_frame": storyboard.get("entrance_frame") or {},
         "exit_frame": storyboard.get("exit_frame") or {},
         "continuity_contract": continuity,
         "assets_in_request_order": manifest,
-        "upstream_seven_segment_prompt": str(cached.get("compiled_text") or ""),
+        "upstream_seven_segment_prompt": _sanitize_shot_prompt_text(
+            cached.get("compiled_text") or ""
+        ),
     }
     detail_word_min = max(80, round(duration / 15 * 280))
     system = f"""你是漫剧老李 V7.4.26 的 MiniMax H3 中文提示词编译器。
@@ -1279,6 +1304,7 @@ async def _compile_h3_prompt(
 执行规则：
 - 内容正文全程使用中文，不经过英文转译；协议字段名、引用标签、保留度标记、[Shot N]、At 00:SS.mmm 和 [Chinese] 保持原格式。
 - 原台词逐字写入 <d>[Chinese] 原文</d>；环境音与物理音只写入 overall_soundscape，配乐只写入 non_diegetic_music；没有配乐填“无配乐”。
+- 动作正文不得用“啪、啪、啪”等拟声词代替可拍摄动作；写清手、物体、方向、力度、落点与停顿。声音层写材质、音量和次数，保持自然克制。
 - [Shot 1] 不带时间码；后续镜头严格使用 shot_timeline 提供的切点，以 [Shot N] At 00:SS.mmm 开头并用中文写“镜头切至”。
 - 镜头数量、顺序、时长、动作相位、表演和剧情全部锁定，不合并、不拆分、不改序、不改时、不增写剧情。
 - 相邻镜头必须明确承接上一镜的终态：人物位置、姿态、视线、手位、持物、屏幕方向、轴线侧、光线、背景锚点和未完成动作。

@@ -253,6 +253,8 @@ function SettingsOverview({
   assets,
   preparing,
   onGenerate,
+  onUpload,
+  uploading,
   onPreview,
   onRefresh,
   refreshing,
@@ -287,6 +289,8 @@ function SettingsOverview({
   /** 正在按技能模板写提示词的 target_id（写提示词是独立的一步，比出图早） */
   preparing?: string | null
   onGenerate: (kind: SubjectKind, name: string, desc: string) => void
+  onUpload: (kind: SubjectKind, name: string, file: File) => void
+  uploading?: string | null
   onPreview: (asset: Asset, kind: SubjectKind, name: string, desc: string) => void
   /** 手动重拉：后台写完/智能体改完正文，不想等轮询就点这个 */
   onRefresh?: () => void
@@ -352,9 +356,12 @@ function SettingsOverview({
     // 完成阶段：检查 byTarget 里的任务状态，queued/submitted/running 都算进行中
     const task = gen.byTarget[sid]
     const isTaskRunning = task && isActive(task)
-    const isBusy = isPreparing || !!gen.busy[`subject-${sid}`] || isTaskRunning
+    const isUploading = uploading === sid
+    const isBusy = isPreparing || isUploading || !!gen.busy[`subject-${sid}`] || isTaskRunning
     const busyLabel = isPreparing
       ? '写提示词'
+      : isUploading
+        ? '上传中'
       : gen.busy[`subject-${sid}`] && !isTaskRunning
         ? '提交中'
         : generationStatusLabel(task)
@@ -367,18 +374,37 @@ function SettingsOverview({
           className="mt-4 h-3.5 w-3.5 shrink-0 cursor-pointer rounded border-border bg-surface accent-accent"
           title="勾选后可批量出图"
         />
-        <SubjectImageCell
-          kind={kind}
-          name={name}
-          asset={assets[sid]}
-          busy={isBusy}
-          busyLabel={busyLabel}
-          progress={isTaskRunning ? task.progress ?? 0 : undefined}
-          error={gen.errors[`subject-${sid}`]}
-          reviewStatus={assets[sid]?.review_status}
-          onGenerate={() => onGenerate(kind, name, desc)}
-          onPreview={(a) => onPreview(a, kind, name, desc)}
-        />
+        <div className="space-y-1.5">
+          <SubjectImageCell
+            kind={kind}
+            name={name}
+            asset={assets[sid]}
+            busy={isBusy}
+            busyLabel={busyLabel}
+            progress={isTaskRunning ? task.progress ?? 0 : undefined}
+            error={gen.errors[`subject-${sid}`]}
+            reviewStatus={assets[sid]?.review_status}
+            onGenerate={() => onGenerate(kind, name, desc)}
+            onPreview={(a) => onPreview(a, kind, name, desc)}
+          />
+          <label
+            className={`inline-flex cursor-pointer items-center rounded-md border border-border px-2 py-1 text-[10px] text-ink-dim transition-colors hover:border-accent/50 hover:text-accent ${isBusy ? 'pointer-events-none opacity-45' : ''}`}
+            title={`上传图片并直接绑定为“${name}”的设定资产`}
+          >
+            {isUploading ? '上传中…' : assets[sid] ? '替换上传' : '上传资产'}
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="hidden"
+              disabled={isBusy}
+              onChange={(event) => {
+                const file = event.target.files?.[0]
+                if (file) onUpload(kind, name, file)
+                event.currentTarget.value = ''
+              }}
+            />
+          </label>
+        </div>
       </div>
     )
   }
@@ -705,6 +731,7 @@ export default function ScriptReaderPage({
   /** 已生成的设定图：target_id(稳定 id) → 资产 */
   const [subjectAssets, setSubjectAssets] = useState<Record<string, Asset>>({})
   const [confirmingSubject, setConfirmingSubject] = useState<string | null>(null)
+  const [uploadingSubject, setUploadingSubject] = useState<string | null>(null)
   /** 正在按技能模板写提示词的设定项（target_id） */
   const [promptBusy, setPromptBusy] = useState<string | null>(null)
   /** 全剧设定锚点表（@CHR-001 / @SCN-001 / @PRP-001）—— 与七段式同码 */
@@ -991,6 +1018,34 @@ export default function ScriptReaderPage({
       },
       `subject-${sid}`,
     )
+  }
+
+  /** 上传现成设定图并直接绑定到当前人物 / 场景 / 道具。 */
+  const uploadSubject = async (kind: SubjectKind, name: string, file: File) => {
+    const sid = subjectId(kind, name)
+    if (uploadingSubject === sid) return
+    const anchor = kind === 'character'
+      ? anchors?.by_character[name]
+      : kind === 'scene'
+        ? anchors?.by_scene[name]
+        : anchors?.by_prop[name]
+    const form = new FormData()
+    form.append('file', file)
+    form.append('role', SUBJECT_ROLE[kind])
+    form.append('name', `${name} · 上传设定图`)
+    form.append('anchor_code', anchor ?? subjectAnchor(kind, name))
+    form.append('target_kind', 'subject')
+    form.append('target_id', sid)
+    setUploadingSubject(sid)
+    setError(null)
+    try {
+      const asset = await api.upload<Asset>(`/projects/${id}/assets/upload`, form)
+      setSubjectAssets((prev) => ({ ...prev, [sid]: asset }))
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : `“${name}”资产上传失败`)
+    } finally {
+      setUploadingSubject(null)
+    }
   }
 
   /** 设定图大图预览 */
@@ -2002,6 +2057,8 @@ export default function ScriptReaderPage({
               assets={subjectAssets}
               preparing={promptBusy}
               onGenerate={(kind, name, desc) => void generateSubject(kind, name, desc)}
+              onUpload={(kind, name, file) => void uploadSubject(kind, name, file)}
+              uploading={uploadingSubject}
               onPreview={previewSubject}
               onRefresh={() => {
                 setRefreshingAll(true)

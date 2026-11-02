@@ -14,6 +14,7 @@ from app.domain.services.h3_prompt_service import (
     _render_retention_analysis,
     _render_subject_definitions,
     _shot_linkage_report,
+    _sanitize_shot_prompt_text,
     _shot_timeline,
     _validate_shot_plan,
     format_prompt,
@@ -49,6 +50,18 @@ def test_shot_timeline_and_linkage_use_authored_cut_point() -> None:
     report = _shot_linkage_report(shots)
     assert report[0]["cut_at_seconds"] == 3.5
     assert report[0]["status"] == "ok"
+
+
+def test_h3_compiler_rewrites_repeated_written_sound_effects() -> None:
+    action = '马桂珍抬手“啪、啪、啪”把三张八筒依次拍在桌边。'
+    sound = '三张八筒“啪、啪、啪”落桌。'
+
+    assert _sanitize_shot_prompt_text(action) == (
+        '马桂珍抬手连续3次完成对应动作把三张八筒依次拍在桌边。'
+    )
+    assert _sanitize_shot_prompt_text(sound, sound=True) == (
+        '三张八筒3次短促、自然的物体轻触声落桌。'
+    )
 
 
 def test_shot_linkage_reports_state_and_camera_risks() -> None:

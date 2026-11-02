@@ -374,7 +374,14 @@ export default function SceneSegmentWorkbench({
       })
     }
     for (const p of plan.subjects.props) {
-      if (!corpus.includes(p.name) && !corpus.includes(p.anchor)) continue
+      const propText = JSON.stringify(p)
+      const isMahjongProp = /麻将|条筒|牌具|牌组/.test(propText)
+      const segmentUsesMahjong = /麻将|[一二三四五六七八九]筒|[一二三四五六七八九]条|牌墙|弃牌|胡牌|碰牌|杠牌/.test(corpus)
+      if (
+        !corpus.includes(p.name) &&
+        !corpus.includes(p.anchor) &&
+        !(isMahjongProp && segmentUsesMahjong)
+      ) continue
       const a = plan.assets[p.anchor]
       if (a?.asset_id) items.push({ ...a, anchor: p.anchor, label: p.name, kind: '道具' })
     }
