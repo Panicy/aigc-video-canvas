@@ -29,7 +29,7 @@ def test_duration_plan_uses_only_h3_durations_and_stays_close() -> None:
 
 def test_storyboard_agent_has_bounded_context_and_output() -> None:
     assert MAX_SKILL_BRIEF_CHARS <= 8000
-    assert MAX_OUTPUT_TOKENS <= 7000
+    assert MAX_OUTPUT_TOKENS is None
     brief = build_skill_brief("drama")
     assert len(brief) <= MAX_SKILL_BRIEF_CHARS
     assert "## 四、工作流程" in brief

@@ -25,7 +25,9 @@ SKILL_VERSION = "7.4.26"
 MAX_SEGMENT_SECONDS = 15
 H3_DURATIONS = tuple(range(4, 16))
 MAX_SKILL_BRIEF_CHARS = 8000
-MAX_OUTPUT_TOKENS = 7000
+# 分镜场次的推理量差异很大；Spark 会把 reasoning_content 也计入
+# completion_tokens。应用侧不再设置 max_tokens，由模型自身上下文上限负责收口。
+MAX_OUTPUT_TOKENS: int | None = None
 
 _BRIEF_CACHE: dict[str, str] = {}
 ACTION_PHASES = ("起始", "过程", "接触", "顶点", "结果", "反应", "出口")
@@ -879,8 +881,13 @@ async def design_scene(
         except (ValueError, json.JSONDecodeError) as exc:
             last_error = str(exc)
             if finish_reason == "length":
+                limit_label = (
+                    f"应用设置的 {MAX_OUTPUT_TOKENS} token"
+                    if MAX_OUTPUT_TOKENS
+                    else "模型供应商"
+                )
                 last_error = (
-                    f"模型输出达到 {MAX_OUTPUT_TOKENS} token 上限并被截断；"
+                    f"模型输出达到{limit_label}上限并被截断；"
                     f"截断位置尚未包含完整分镜合同（{last_error}）"
                 )
                 from app.domain.services import activity_log
