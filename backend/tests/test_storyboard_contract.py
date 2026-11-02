@@ -2,6 +2,9 @@ from types import SimpleNamespace
 
 from app.domain.services.storyboard_writer_service import (
     H3_DURATIONS,
+    MAX_SKILL_BRIEF_CHARS,
+    MAX_OUTPUT_TOKENS,
+    build_skill_brief,
     _duration_plan,
     _route_panel_minimum,
     _scene_route,
@@ -20,9 +23,20 @@ def test_duration_plan_uses_only_h3_durations_and_stays_close() -> None:
         assert abs(sum(plan) - source) <= max(2, round(source * 0.1))
 
 
+def test_storyboard_agent_has_bounded_context_and_output() -> None:
+    assert MAX_SKILL_BRIEF_CHARS <= 8000
+    assert MAX_OUTPUT_TOKENS <= 7000
+    brief = build_skill_brief("drama")
+    assert len(brief) <= MAX_SKILL_BRIEF_CHARS
+    assert "## 四、工作流程" in brief
+    assert "## 六、高频铁律速查" in brief
+    assert "## 七、故事板图" in brief
+
+
 def test_scene_route_selects_drama_combat_and_fantasy_contracts() -> None:
     beat = lambda text: SimpleNamespace(action=text, stage_note="", dialogue="")  # noqa: E731
     assert _scene_route([beat("她推开门，停在桌边")]) == "drama"
+    assert _scene_route([beat("她失重坠落，伸手去抓栏杆")]) == "drama"
     assert _scene_route([beat("两人在楼梯口交手格挡")]) == "combat"
     assert _scene_route([beat("他结印召出剑阵，灵力爆开")]) == "fantasy_combat"
     assert _route_panel_minimum("drama") == 4

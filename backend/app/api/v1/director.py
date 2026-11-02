@@ -225,7 +225,11 @@ async def auto_storyboard(
 ) -> dict[str, Any]:
     """按漫剧老李技能设计文字分镜、H3 生成段和故事板；已有段不覆盖。"""
     return await storyboard_service.auto_storyboard_scene(
-        session, user.id, scene_id, force=bool(payload.get("force"))
+        session,
+        user.id,
+        scene_id,
+        force=bool(payload.get("force")),
+        model=str(payload.get("model") or "").strip() or None,
     )
 
 

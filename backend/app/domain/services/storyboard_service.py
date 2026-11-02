@@ -357,7 +357,12 @@ async def beat_coverage(session: AsyncSession, episode_id: str) -> dict[str, Any
 
 
 async def design_storyboard_scene_with_skill(
-    session: AsyncSession, owner_id: str, scene_id: str, *, force: bool = False
+    session: AsyncSession,
+    owner_id: str,
+    scene_id: str,
+    *,
+    force: bool = False,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """专业拆镜工具：按老李技能设计并落库，供 Agent 调用。"""
     scene = await session.get(ScriptScene, scene_id)
@@ -441,7 +446,7 @@ async def design_storyboard_scene_with_skill(
     )
     payloads = await storyboard_writer_service.design_scene(
         session,
-        model=None,
+        model=model,
         project=project,
         episode=episode,
         scene=scene,
@@ -497,9 +502,19 @@ async def design_storyboard_scene_with_skill(
 
 
 async def auto_storyboard_scene(
-    session: AsyncSession, owner_id: str, scene_id: str, *, force: bool = False
+    session: AsyncSession,
+    owner_id: str,
+    scene_id: str,
+    *,
+    force: bool = False,
+    model: str | None = None,
 ) -> dict[str, Any]:
-    """创建真实 AgentSession，由智能体读技能、调用拆镜工具并复核产物。"""
+    """由专用拆镜智能体直接执行技能并复核产物。
+
+    通用 Agent 的多轮工具规划会在每轮重发技能地图、整集正文和工具历史，曾让
+    一场拆镜消耗 10~90 万 token。专业执行器本身已经读取 sd-storyboard-engine、
+    调用模型并执行两版门禁，因此这里不再套一层开放式 Agent 循环。
+    """
     scene = await session.get(ScriptScene, scene_id)
     if scene is None:
         raise NotFound("场不存在", code="scene_not_found")
@@ -526,8 +541,8 @@ async def auto_storyboard_scene(
     from app.domain.models.user import AppUser
     from app.domain.services import activity_log, agent_service, skill_service
 
-    # 场次按钮就是系统技能入口。若子技能已安装但项目还未单独绑定，自动补上绑定，
-    # 让 Agent 能通过 read_skill_file 真实读取，而不是把规则暗塞进提示词。
+    # 场次按钮就是系统技能入口。若子技能已安装但项目还未单独绑定，自动补上绑定；
+    # 专用执行器随后从已安装技能目录读取当前版本的关键章节。
     skill = await session.scalar(
         select(Skill).where(Skill.name == "sd-storyboard-engine", Skill.enabled.is_(True))
     )
@@ -553,11 +568,23 @@ async def auto_storyboard_scene(
         user,
         project.id,
         title=f"智能体拆镜 · 第{episode.episode_no}集第{scene.scene_no}场",
+        model=model,
     )
+    await agent_service._append(
+        session,
+        convo.id,
+        role="user",
+        content=(
+            f"按 sd-storyboard-engine V7.4.26 为第{episode.episode_no}集"
+            f"第{scene.scene_no}场生成正式分镜、H3 生成段和 CLEAN_GRID 故事板。"
+        ),
+    )
+    convo.message_count = 1
+    await session.commit()
     activity_log.record(
         "storyboard",
         f"启动拆镜智能体 · 第{episode.episode_no}集第{scene.scene_no}场",
-        "创建独立 AgentSession，准备读取技能、分析剧本、调用专业工具和质检",
+        "专用智能体直达专业拆镜执行器；单次生成，合同失败时最多修正一次",
         status="pending",
         meta={
             "agent_session_id": convo.id,
@@ -565,59 +592,47 @@ async def auto_storyboard_scene(
             "episode_no": episode.episode_no,
             "scene_id": scene.id,
             "scene_no": scene.scene_no,
-            "workflow": [
-                "读取分镜技能",
-                "读取故事板模板",
-                "分析场次与机位枚举",
-                "调用专业拆镜工具",
-                "节拍覆盖与机位质检",
-            ],
+            "model": convo.model,
+            "mode": "dedicated_storyboard_agent",
+            "max_attempts": 2,
+            "workflow": ["读取分镜技能关键章节", "生成正式分镜", "合同修正（按需）", "节拍覆盖与机位质检"],
         },
         project_id=project.id,
     )
 
-    prompt = f"""执行第{episode.episode_no}集第{scene.scene_no}场的正式技能拆镜。
-
-这是执行任务，不要只在聊天里给建议。必须按顺序使用工具：
-1. 调用 get_project，确认七锁与视频模型。
-2. 调用 get_episode(episode_id='{episode.id}')，只分析 scene_id='{scene.id}' 的原剧本节拍和台词。
-3. 调用 get_camera_enums，取得合法景别、视角和运镜。
-4. 调用 read_skill_file(skill='sd-storyboard-engine', section='四、工作流程')。
-5. 调用 read_skill_file(skill='sd-storyboard-engine', path='references/storyboard-sheet-template.md')。
-6. 只调用一次 design_storyboard_scene(scene_id='{scene.id}', force={str(force).lower()})，让专业执行器生成并保存分镜、每段不超过15秒的 H3 生成段、CLEAN_GRID 故事板和出口帧。专业执行器内部会完成初稿、时长守恒校正和一次修正版，禁止在同一会话重复调用。
-7. 查看工具返回的节拍覆盖与逐段质检。成功后用 list_segments(scene_id='{scene.id}') 复核数量；失败时原样汇报具体门禁字段和处理建议，不要再次调用工具。
-
-禁止绕过 design_storyboard_scene 自己在聊天里虚构完成结果；禁止改写原剧本台词。最后仅汇报技能读取文件、生成段数、镜头数、总时长、节拍覆盖和质检结论。"""
-
-    agent_error: dict[str, Any] | None = None
-    tool_result: dict[str, Any] | None = None
-    done_event: dict[str, Any] | None = None
-    async for event in agent_service.chat_stream(
-        session,
-        user,
-        convo.id,
-        prompt,
-    ):
-        if event.get("type") == "error":
-            agent_error = event
-        elif (
-            event.get("type") == "tool_end"
-            and event.get("name") == "design_storyboard_scene"
-            and event.get("ok")
-        ):
-            value = event.get("result")
-            tool_result = value if isinstance(value, dict) else None
-        elif event.get("type") == "done":
-            done_event = event
+    try:
+        tool_result = await design_storyboard_scene_with_skill(
+            session,
+            owner_id,
+            scene_id,
+            force=force,
+            model=model,
+        )
+    except Exception as exc:
+        message = getattr(exc, "message", None) or str(exc)
+        await agent_service._append(
+            session,
+            convo.id,
+            role="assistant",
+            content=f"拆镜未通过门禁：{message}",
+        )
+        convo.message_count = 2
+        await session.commit()
+        activity_log.record(
+            "storyboard",
+            f"专用拆镜智能体失败 · 第{episode.episode_no}集第{scene.scene_no}场",
+            str(message)[:240],
+            status="fail",
+            meta={
+                "agent_session_id": convo.id,
+                "model": convo.model,
+                "mode": "dedicated_storyboard_agent",
+            },
+            project_id=project.id,
+        )
+        raise
 
     rows = await list_segments(session, scene_id)
-    if agent_error is not None and (not rows or tool_result is None):
-        raise ValidationError(
-            "拆镜智能体执行失败，未生成正式分镜",
-            code=str(agent_error.get("code") or "storyboard_agent_failed"),
-            detail=str(agent_error.get("message") or "未知错误"),
-            hint=str(agent_error.get("hint") or "查看右侧运行日志后重试本场"),
-        )
     if not rows or tool_result is None:
         raise ValidationError(
             "拆镜智能体没有调用专业拆镜工具，未写入任何分镜",
@@ -670,6 +685,22 @@ async def auto_storyboard_scene(
 
     shots = sum(len(item.shots) for item in rows)
     duration = sum(int(item.target_duration_s or 0) for item in rows)
+    await agent_service._append(
+        session,
+        convo.id,
+        role="assistant",
+        content=(
+            f"拆镜完成：{len(rows)} 个 H3 生成段，{shots} 个镜头，"
+            f"总时长 {duration} 秒；节拍覆盖与逐段质检已通过。"
+        ),
+        loaded_files=[
+            "sd-storyboard-engine:四、工作流程",
+            "sd-storyboard-engine:六、高频铁律速查",
+            "sd-storyboard-engine:七、故事板图",
+        ],
+    )
+    convo.message_count = 2
+    await session.commit()
     activity_log.record(
         "storyboard",
         f"拆镜智能体完成 · 第{episode.episode_no}集第{scene.scene_no}场",
@@ -677,13 +708,18 @@ async def auto_storyboard_scene(
         status="ok",
         meta={
             "agent_session_id": convo.id,
-            "loaded_files": (done_event or {}).get("loaded_files") or [],
-            "tool_calls": (done_event or {}).get("tool_calls"),
+            "loaded_files": [
+                "sd-storyboard-engine:四、工作流程",
+                "sd-storyboard-engine:六、高频铁律速查",
+                "sd-storyboard-engine:七、故事板图",
+            ],
+            "tool_calls": 1,
+            "model": convo.model,
+            "mode": "dedicated_storyboard_agent",
             "segments": len(rows),
             "shots": shots,
             "duration_s": duration,
             "coverage_ready": coverage_ready,
-            "agent_report_error": agent_error,
         },
         project_id=project.id,
     )
@@ -697,9 +733,13 @@ async def auto_storyboard_scene(
         "shots": shots,
         "duration_s": duration,
         "coverage_ready": coverage_ready,
-        "engine": "agent+sd-storyboard-engine",
+        "engine": "dedicated-agent+sd-storyboard-engine",
         "skill_version": "7.4.26",
-        "loaded_files": (done_event or {}).get("loaded_files") or [],
+        "loaded_files": [
+            "sd-storyboard-engine:四、工作流程",
+            "sd-storyboard-engine:六、高频铁律速查",
+            "sd-storyboard-engine:七、故事板图",
+        ],
     }
 
 

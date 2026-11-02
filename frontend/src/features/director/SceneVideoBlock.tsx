@@ -50,6 +50,7 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
     try {
       const result = await api.post<{ agent_session_id?: string }>(`/scenes/${sceneId}/auto-storyboard`, {
         force: Boolean(plan?.segments.length),
+        model: gen.llmModel || undefined,
       })
       if (result.agent_session_id) {
         window.dispatchEvent(new CustomEvent('aidrama:agent-session-created', { detail: { sessionId: result.agent_session_id } }))

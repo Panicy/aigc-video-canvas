@@ -24,7 +24,8 @@ SKILL_NAME = "sd-storyboard-engine"
 SKILL_VERSION = "7.4.26"
 MAX_SEGMENT_SECONDS = 15
 H3_DURATIONS = tuple(range(4, 16))
-MAX_SKILL_BRIEF_CHARS = 21000
+MAX_SKILL_BRIEF_CHARS = 8000
+MAX_OUTPUT_TOKENS = 7000
 
 _BRIEF_CACHE: dict[str, str] = {}
 ACTION_PHASES = ("起始", "过程", "接触", "顶点", "结果", "反应", "出口")
@@ -33,7 +34,7 @@ _FANTASY_ACTION_WORDS = (
     "法术", "灵力", "剑气", "剑阵", "法阵", "法相", "雷劫", "御剑", "结印", "妖", "魔", "仙", "神力", "大招",
 )
 _COMBAT_WORDS = (
-    "打斗", "交手", "攻击", "格挡", "闪避", "追杀", "追逐", "搏斗", "挥拳", "踢", "斩", "劈", "刺", "砍", "撞击", "爆炸", "坠落",
+    "打斗", "交手", "攻击", "格挡", "闪避", "追杀", "追逐", "搏斗", "挥拳", "踢", "斩", "劈", "刺", "砍", "撞击", "爆炸",
 )
 
 
@@ -73,8 +74,6 @@ def build_skill_brief(route: str = "drama") -> str:
     root = Path(settings.skills_root) / SKILL_NAME
     try:
         skill = (root / "SKILL.md").read_text(encoding="utf-8")
-        sheet = (root / "references/storyboard-sheet-template.md").read_text(encoding="utf-8")
-        acting = (root / "references/shot-economy-and-acting.md").read_text(encoding="utf-8")
     except OSError as exc:
         raise ValidationError(
             "漫剧老李分镜技能未安装完整，不能生成正式分镜",
@@ -83,10 +82,13 @@ def build_skill_brief(route: str = "drama") -> str:
             hint="检查 backend/data/skills/sd-storyboard-engine 及 references",
         ) from exc
 
+    # 只投喂本任务真正执行的三章。旧流程把整份输出模板、示例和表演供给库
+    # 重复塞进 system prompt，而 JSON 数据合同里已经逐项声明这些字段，单次输入
+    # 会膨胀到 2.4~3 万字。这里仍以安装的老李技能原文为标准，但去掉重复示例。
     parts = [
-        _section(skill, "## 四、工作流程", "## 八、", 12500),
-        _section(sheet, "## 一、六条硬规则", "## 七、", 6000),
-        _section(acting, "## 五", "## 六", 4500),
+        _section(skill, "## 四、工作流程", "## 五、", 2600),
+        _section(skill, "## 六、高频铁律速查", "## 七、故事板图", 1800),
+        _section(skill, "## 七、故事板图", "## 八、", 3200),
     ]
     route_skill = ""
     route_name = {"combat": "sd-combat-engine", "fantasy_combat": "sd-xuanhuan-engine"}.get(route)
@@ -614,7 +616,7 @@ async def design_scene(
                 {"role": "user", "content": prompt},
             ],
             temperature=0.45,
-            max_tokens=10000,
+            max_tokens=MAX_OUTPUT_TOKENS,
             label=f"漫剧老李拆分镜 · 第{episode.episode_no}集第{scene.scene_no}场 · 第{attempt + 1}次",
         ):
             if event.kind == "text":
