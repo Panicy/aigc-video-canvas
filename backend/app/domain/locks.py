@@ -67,7 +67,7 @@ LOCK_DEFS: list[dict[str, Any]] = [
         "options": [
             _opt("seedance-2.5", "① Seedance 2.5", "单段上限 30s；支持首尾帧与全能参考"),
             _opt("seedance-2.0", "② Seedance 2.0", "单段上限 15s；全面禁止首尾帧"),
-            _opt("minimax-h3", "③ MiniMax H3", "格式支线，单段 4~15s，正文转英文六段式"),
+            _opt("minimax-h3", "③ MiniMax H3", "格式支线，单段 4~15s，中文正文转 H3 原生结构"),
         ],
     },
     {

@@ -89,7 +89,8 @@ def test_h3_compiler_adds_explicit_adjacent_shot_handoff() -> None:
     )
     repaired = _ensure_shot_handoffs(detail, 2)
     second = repaired.split("[Shot 2]", 1)[1]
-    assert "carries forward the preceding shot's final body pose" in second
+    assert "开场动作承接上一镜末尾的身体姿态" in second
+    assert "00:03.500" in second
 
 
 def _valid_ref_fields() -> dict[str, str]:
@@ -121,12 +122,36 @@ def test_ref_prompt_passes_native_h3_gate() -> None:
     assert validate_h3_text(text, mode="refs", duration=5) == []
 
 
-def test_h3_gate_rejects_chinese_outside_dialogue_and_seven_section_tokens() -> None:
+def test_ref_prompt_accepts_chinese_h3_content_without_translation() -> None:
+    fields = {
+        "subject_definitions": "<Subject 1>：林遥，短发，深色旧外套，右手握住磨损账本。",
+        "summary": "[reference generation] <Subject 1> 完成旧仓库内的紧张坠落动作。",
+        "retention_analysis": (
+            "<Subject 1>（出现在 [Shot 1]）：fully_preserved - "
+            "保留身份、面部结构、发型、服装、配饰与身体比例。"
+        ),
+        "detailed_description": (
+            "冷蓝侧光塑造旧仓库的纵深、铁锈材质和潮湿空气，画面保持克制写实质感。"
+            "<Subject 1> 锁定林遥的人物身份、服装和身体比例。"
+            "[Shot 1] <Subject 1> 位于二层平台边缘，身体突然失衡，右肩向后旋转，"
+            "右手仍紧握磨损账本，左手向栏杆方向伸展。镜头从中景缓慢推近，保持她从画面右侧向下运动，"
+            "冷光从高窗落在外套褶皱和铁栏杆锈迹上。她的鞋底擦过平台边缘，碎屑向下散落，"
+            "呼吸突然收紧，视线越过栏杆寻找落点，身体重量继续向下转移。"
+        ),
+        "overall_soundscape": "鞋底摩擦铁板、衣料绷紧、急促呼吸与仓库深处的金属回声。",
+        "non_diegetic_music": "低沉弦乐持续收紧。",
+    }
+
+    assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
+
+
+def test_h3_gate_allows_chinese_but_rejects_seven_section_tokens() -> None:
     fields = _valid_ref_fields()
     fields["detailed_description"] += " 【站位声明】人物不要移动。"
     text = format_prompt(fields, mode="refs")
     rules = {item["rule"] for item in validate_h3_text(text, mode="refs", duration=5)}
-    assert {"H2", "H4", "H8"}.issubset(rules)
+    assert {"H2", "H8"}.issubset(rules)
+    assert "H4" not in rules
 
 
 def test_h3_gate_allows_verbatim_chinese_dialogue_in_d_tag() -> None:
@@ -192,7 +217,8 @@ def test_h3_compile_restores_verbatim_dialogue_in_matching_shot() -> None:
     assert "<d>[Chinese] 账本留下。</d>" in first_block
     assert "<d>[Chinese] 我不会让你们得逞。</d>" in second_block
     assert second_block.index("<d>[Chinese] 我不会让你们得逞。</d>") < second_block.index("solid black")
-    assert "</d>. For the final 0.35 seconds" in second_block
+    assert "</d>。 For the final 0.35 seconds" in second_block
+    assert "0.35" in second_block
 
 
 def test_h3_compile_disables_hidden_reasoning_only_for_spark() -> None:
@@ -213,9 +239,9 @@ def test_h3_compile_adds_language_tag_to_chinese_dialogue() -> None:
 
 
 def test_h3_compile_fills_empty_non_diegetic_music_layer() -> None:
-    assert _normalize_non_diegetic_music(None) == "N/A"
-    assert _normalize_non_diegetic_music("") == "N/A"
-    assert _normalize_non_diegetic_music("Without music.") == "N/A"
+    assert _normalize_non_diegetic_music(None) == "无配乐"
+    assert _normalize_non_diegetic_music("") == "无配乐"
+    assert _normalize_non_diegetic_music("Without music.") == "无配乐"
     assert _normalize_non_diegetic_music("Low strings build tension.") == (
         "Low strings build tension."
     )
@@ -258,12 +284,12 @@ def test_ref_structured_sections_render_as_official_prose_lines() -> None:
     )
 
     assert definitions.splitlines() == [
-        "<Picture 1> is a storyboard reference for the fall",
-        "<Subject 2> is Lin Yao in a dark work jacket",
+        "<Picture 1>：a storyboard reference for the fall",
+        "<Subject 2>：Lin Yao in a dark work jacket",
     ]
     assert retention.splitlines() == [
-        "<Picture 1> (guides [Shot 1]): weak_reference - viewpoint, subject placement, action-phase order, and shot flow guide the target video.",
-        "<Subject 2> (appears in [Shot 1]): fully_preserved - identity, facial structure, hairstyle, clothing, accessories, and body proportions are retained.",
+        "<Picture 1>（指导 [Shot 1]）：weak_reference - 保留机位、主体站位、动作相位顺序与镜头流向。",
+        "<Subject 2>（出现在 [Shot 1]）：fully_preserved - 保留身份、面部结构、发型、服装、配饰与身体比例。",
     ]
 
 
@@ -283,7 +309,7 @@ def test_storyboard_reference_is_bound_in_style_opening() -> None:
         detail,
         [{"label": "<Picture 1>", "role": "storyboard"}],
     )
-    assert "<Picture 1> as weak storyboard guidance" in bound.split("[Shot 1]", 1)[0]
+    assert "使用 <Picture 1> 作为弱故事板参考" in bound.split("[Shot 1]", 1)[0]
 
 
 def test_continuity_frame_is_bound_before_first_shot() -> None:
@@ -294,7 +320,7 @@ def test_continuity_frame_is_bound_before_first_shot() -> None:
     )
     opening = bound.split("[Shot 1]", 1)[0]
     assert "<Picture 1>" in opening
-    assert "character positions, facing directions, eyelines, held props, and scene geometry" in opening
+    assert "保留人物位置、朝向、视线、持物与场景结构" in opening
 
 
 def test_continuity_video_is_bound_before_first_shot() -> None:
@@ -305,7 +331,7 @@ def test_continuity_video_is_bound_before_first_shot() -> None:
     )
 
     assert "<Video 1>" in bound
-    assert "final state enters the first shot" in bound
+    assert "以其末态进入首镜" in bound
     assert bound.index("<Video 1>") < bound.index("[Shot 1] <Subject 1>")
 
 
@@ -346,7 +372,7 @@ def test_voice_reference_is_bound_and_passes_h3_gate() -> None:
     )
     fields["detailed_description"] = bound
 
-    assert "assigned speaking character's new source dialogue uses <Audio 1>" in bound
+    assert "指定说话角色的新台词使用 <Audio 1>" in bound
     assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
 
 

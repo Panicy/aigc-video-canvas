@@ -68,13 +68,14 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 15
+H3_COMPILER_REVISION = 16
 
 _REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video|Audio)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
 
 _BLACKOUT_RE = re.compile(
-    r"(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black",
+    r"(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black|"
+    r"纯黑|全黑|黑场|切入黑场|淡出至黑",
     re.I,
 )
 _FINAL_BLACKOUT_SECONDS = r"0\.(?:[1-6]\d?|7[0-5]?)"
@@ -82,12 +83,15 @@ _FINAL_FRACTION_BLACKOUT_RE = re.compile(
     rf"(?:final|last)\s+{_FINAL_BLACKOUT_SECONDS}\s*(?:seconds?|s)\b.{{0,100}}"
     r"(?:(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black)|"
     r"(?:(?:solid|full|pure)\s+black|black(?:out|\s+screen)|fade(?:s|d)?\s+(?:fully\s+)?to\s+black)"
-    rf".{{0,100}}(?:final|last)\s+{_FINAL_BLACKOUT_SECONDS}\s*(?:seconds?|s)\b",
+    rf".{{0,100}}(?:final|last)\s+{_FINAL_BLACKOUT_SECONDS}\s*(?:seconds?|s)\b|"
+    rf"(?:最后|结尾)\s*{_FINAL_BLACKOUT_SECONDS}\s*秒.{{0,100}}(?:纯黑|全黑|黑场)|"
+    rf"(?:纯黑|全黑|黑场).{{0,100}}(?:最后|结尾)\s*{_FINAL_BLACKOUT_SECONDS}\s*秒",
     re.I | re.S,
 )
 _VISIBLE_AFTER_BLACKOUT_RE = re.compile(
     r"\b(?:dust|silhouette|figure|body|face|hand|ledger|book|light|shadow)\b.{0,80}"
-    r"\b(?:appears?|rises?|falls?|moves?|settles?|remains?|visible|seen)\b",
+    r"\b(?:appears?|rises?|falls?|moves?|settles?|remains?|visible|seen)\b|"
+    r"(?:灰尘|剪影|人物|身体|脸|手|账本|书|光|影子).{0,40}(?:出现|升起|坠落|移动|落定|仍可见)",
     re.I | re.S,
 )
 
@@ -167,14 +171,17 @@ def _ensure_source_dialogues(detail: str, shots: list[dict[str, Any]]) -> str:
         block = detail[label.start() : end]
         dialogue = dialogue_by_shot.get(int(label.group(1)))
         if dialogue and dialogue not in _dialogue_tag_values(block):
-            addition = f" The speaking subject says <d>[Chinese] {dialogue}</d>."
+            addition = f" 角色说出：<d>[Chinese] {dialogue}</d>。"
             blackout = _BLACKOUT_RE.search(block)
             if blackout:
                 # Keep the restored line before the entire blackout sentence, rather than
                 # splicing it between "cuts to" and "solid black". A decimal point in
                 # "0.35 seconds" is not a sentence boundary.
                 sentence_ends = list(
-                    re.finditer(r"[.!?](?=\s+(?:[A-Z<\[]|$))", block[: blackout.start()])
+                    re.finditer(
+                        r"[。！？]|(?<!\d)[.!?](?!\d)(?=\s|$)",
+                        block[: blackout.start()],
+                    )
                 )
                 if sentence_ends:
                     insert_at = sentence_ends[-1].end()
@@ -192,7 +199,7 @@ def _normalize_non_diegetic_music(value: Any) -> str:
     """H3 requires the music layer even when the segment has no score."""
     text = str(value or "").strip()
     if not text or _NEGATIVE_RE.search(text):
-        return "N/A"
+        return "无配乐"
     return text
 
 
@@ -233,37 +240,24 @@ def _structured_value(value: Any) -> Any:
 
 def _default_subject_definition(item: dict[str, str]) -> str:
     label = item["label"]
-    name = item.get("subject_name") or item.get("name") or "the supplied reference"
+    name = item.get("subject_name") or item.get("name") or "已提供的参考素材"
     role = item.get("role") or "reference"
     if role == "storyboard":
-        return (
-            f"{label} is the storyboard planning reference for the supplied shots, defining "
-            "viewpoint, subject placement, action-phase order, and shot progression."
-        )
+        return f"{label}：本段故事板参考，用于约束机位、主体站位、动作相位顺序与镜头推进。"
     if role == "continuity":
-        return (
-            f"{label} is the previous segment's verified final frame, defining the opening "
-            "character positions, facing directions, eyelines, held props, and scene geometry."
-        )
+        return f"{label}：上一段经确认的尾帧，用于约束开场人物位置、朝向、视线、持物与场景结构。"
     if role == "continuity_video":
-        return (
-            f"{label} is the previous segment's visual-only continuity reference, defining its final "
-            "motion phase, camera side and path, timing, screen direction, and the physical state that "
-            "enters the new segment; current source dialogue and assigned audio references define speech."
-        )
+        return f"{label}：上一段视频的连续性参考，继承末尾动作相位、机位侧、运镜路径、节奏、屏幕方向与进入本段的物理状态。"
     if role == "voice":
-        speaker = item.get("paired_subject_label") or "the assigned speaking character"
-        return (
-            f"{label} is {speaker}'s voice reference, defining voiceprint, speaking rate, breath "
-            "pattern, articulation, and emotional delivery for this segment's new dialogue."
-        )
+        speaker = item.get("paired_subject_label") or "指定说话角色"
+        return f"{label}：{speaker}的音色参考，约束本段新台词的声纹、语速、呼吸、咬字与情绪表达。"
     if role == "character":
-        return f"{label} is {name}, the featured character identity and styling reference."
+        return f"{label}：{name}，人物身份与造型参考。"
     if role == "scene":
-        return f"{label} is {name}, the environment, spatial layout, material, and lighting reference."
+        return f"{label}：{name}，环境、空间布局、材质与光线参考。"
     if role == "prop":
-        return f"{label} is {name}, the prop identity, material, wear, and scale reference."
-    return f"{label} is {name}, the supplied visual reference."
+        return f"{label}：{name}，道具外形、材质、磨损与尺度参考。"
+    return f"{label}：{name}，视觉参考。"
 
 
 def _render_subject_definitions(value: Any, manifest: list[dict[str, str]]) -> str:
@@ -293,7 +287,7 @@ def _render_subject_definitions(value: Any, manifest: list[dict[str, str]]) -> s
             lines.append(_default_subject_definition(item))
             continue
         definition = definitions.get(label, "").strip()
-        definition = re.sub(rf"^{re.escape(label)}\s*(?:is\s+|[:\-]\s*)", "", definition, flags=re.I)
+        definition = re.sub(rf"^{re.escape(label)}\s*(?:is\s+|[:：\-]\s*)", "", definition, flags=re.I)
         visual_age = str(item.get("visual_age") or "").strip()
         if visual_age:
             definition = re.sub(
@@ -303,7 +297,7 @@ def _render_subject_definitions(value: Any, manifest: list[dict[str, str]]) -> s
                 count=1,
                 flags=re.I,
             )
-        lines.append(f"{label} is {definition}" if definition else _default_subject_definition(item))
+        lines.append(f"{label}：{definition}" if definition else _default_subject_definition(item))
     return "\n".join(lines)
 
 
@@ -311,33 +305,20 @@ def _default_retention_line(item: dict[str, str], shot_count: int) -> str:
     label = item["label"]
     scope = ", ".join(f"[Shot {number}]" for number in range(1, shot_count + 1))
     if item.get("role") == "storyboard":
-        return (
-            f"{label} (guides {scope}): weak_reference - viewpoint, subject placement, "
-            "action-phase order, and shot flow guide the target video."
-        )
+        return f"{label}（指导 {scope}）：weak_reference - 保留机位、主体站位、动作相位顺序与镜头流向。"
     if item.get("role") == "continuity":
-        return (
-            f"{label} (controls the entrance of [Shot 1]): partially_preserved - character "
-            "positions, facing directions, eyelines, held props, and scene geometry are retained "
-            "until the new action visibly changes them."
-        )
+        return f"{label}（控制 [Shot 1] 入口）：partially_preserved - 保留人物位置、朝向、视线、持物与场景结构，直到新动作明确改变。"
     if item.get("role") == "continuity_video":
-        return (
-            f"{label} (controls the entrance of [Shot 1]): partially_preserved - the final motion "
-            "phase, camera side and path, timing, screen direction, and physical entrance state are retained."
-        )
+        return f"{label}（控制 [Shot 1] 入口）：partially_preserved - 保留末尾动作相位、机位侧、运镜路径、节奏、屏幕方向与入口状态。"
     if item.get("role") == "voice":
-        return (
-            f"{label} (applies to spoken dialogue): attribute_transfer - voiceprint, speaking rate, "
-            "breath pattern, articulation, and emotional delivery are transferred to the new source dialogue."
-        )
+        return f"{label}（用于本段对白）：attribute_transfer - 将声纹、语速、呼吸、咬字与情绪表达迁移到新台词。"
     role = item.get("role") or "reference"
     retained = {
-        "character": "identity, facial structure, hairstyle, clothing, accessories, and body proportions",
-        "scene": "spatial layout, architecture, materials, practical objects, and lighting direction",
-        "prop": "shape, material, wear, scale, and identifying details",
-    }.get(role, "visible identity and defining attributes")
-    return f"{label} (appears in {scope}): fully_preserved - {retained} are retained."
+        "character": "身份、面部结构、发型、服装、配饰与身体比例",
+        "scene": "空间布局、建筑结构、材质、固定物件与光线方向",
+        "prop": "外形、材质、磨损、尺度与识别细节",
+    }.get(role, "可见身份与关键特征")
+    return f"{label}（出现在 {scope}）：fully_preserved - 保留{retained}。"
 
 
 def _render_retention_analysis(value: Any, manifest: list[dict[str, str]], shot_count: int) -> str:
@@ -372,8 +353,8 @@ def _ensure_voice_summary_labels(summary: str, manifest: list[dict[str, str]]) -
         label = item.get("label") or ""
         if item.get("role") != "voice" or not label or label in value:
             continue
-        speaker = item.get("paired_subject_label") or "the assigned speaking character"
-        value += f" {label} supplies {speaker}'s voiceprint and delivery for the new dialogue."
+        speaker = item.get("paired_subject_label") or "指定说话角色"
+        value += f" {label} 为{speaker}提供本段新台词的声纹与表达方式。"
     return value
 
 
@@ -408,29 +389,14 @@ def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> 
         return detail
     bindings: list[str] = []
     if missing_continuity:
-        bindings.append(
-            "The opening composition uses "
-            + ", ".join(missing_continuity)
-            + " to retain character positions, facing directions, eyelines, held props, and scene geometry."
-        )
+        bindings.append("开场构图使用 " + "、".join(missing_continuity) + " 保留人物位置、朝向、视线、持物与场景结构。")
     if missing_continuity_videos:
-        bindings.append(
-            "The entrance motion, camera side and path, timing, and screen direction continue from "
-            + ", ".join(missing_continuity_videos)
-            + "; its final state enters the first shot, while the new segment advances into the next action."
-        )
+        bindings.append("入口动作、机位侧、运镜路径、节奏与屏幕方向承接 " + "、".join(missing_continuity_videos) + "，以其末态进入首镜并继续新动作。")
     for item in missing_voices:
-        speaker = item.get("paired_subject_label") or "the assigned speaking character"
-        bindings.append(
-            f"{speaker}'s new source dialogue uses {item['label']} for voiceprint, speaking rate, "
-            "breath pattern, articulation, and emotional delivery."
-        )
+        speaker = item.get("paired_subject_label") or "指定说话角色"
+        bindings.append(f"{speaker}的新台词使用 {item['label']} 约束声纹、语速、呼吸、咬字与情绪表达。")
     if missing_storyboards:
-        bindings.append(
-            "Shot progression uses "
-            + ", ".join(missing_storyboards)
-            + " as weak storyboard guidance for viewpoint, subject placement, action-phase order, and shot flow."
-        )
+        bindings.append("镜头推进使用 " + "、".join(missing_storyboards) + " 作为弱故事板参考，约束机位、主体站位、动作相位顺序与镜头流向。")
     binding = " ".join(bindings) + " "
     shot_start = detail.find("[Shot 1]")
     if shot_start < 0:
@@ -648,10 +614,7 @@ def _shot_linkage_report(shots: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _ensure_shot_handoffs(detail: str, shot_count: int) -> str:
     """Make every later H3 shot explicitly enter from the preceding visible end state."""
-    handoff = (
-        "The opening action carries forward the preceding shot's final body pose, gaze, "
-        "hand-and-prop state, screen direction, and unfinished motion before the new beat develops."
-    )
+    handoff = "开场动作承接上一镜末尾的身体姿态、视线、手位与道具状态、屏幕方向和未完成动作，再推进新节拍。"
     output = detail
     for shot_no in range(2, shot_count + 1):
         label = f"[Shot {shot_no}]"
@@ -660,10 +623,10 @@ def _ensure_shot_handoffs(detail: str, shot_count: int) -> str:
             continue
         end = output.find(f"[Shot {shot_no + 1}]", start) if shot_no < shot_count else len(output)
         block = output[start:end]
-        if re.search(r"\b(?:carries forward|continues from|preserves the preceding|maintains the preceding)\b", block, re.I):
+        if re.search(r"\b(?:carries forward|continues from|preserves the preceding|maintains the preceding)\b|承接上一镜", block, re.I):
             continue
-        sentence_end = block.find(". ")
-        insert_at = start + sentence_end + 2 if sentence_end >= 0 else start + len(label)
+        sentence_match = re.search(r"。|(?<!\d)\.(?!\d)(?=\s|$)", block)
+        insert_at = start + sentence_match.end() if sentence_match else start + len(label)
         prefix = output[:insert_at]
         separator = "" if not prefix or prefix[-1].isspace() else " "
         output = prefix + separator + handoff + " " + output[insert_at:]
@@ -697,7 +660,7 @@ def _validate_shot_plan(detail: str, shots: list[dict[str, Any]]) -> list[dict[s
 
 
 def _strip_allowed_cjk(text: str) -> str:
-    # 中文只允许出现在对白标签或双引号内的画内文字。
+    # 统计英文信息单位时不重复计算对白与画内文字中的中文；正文中文本身允许存在。
     text = re.sub(r"<d>.*?</d>", "", text, flags=re.S | re.I)
     text = re.sub(r'"[^"\n]*"', "", text)
     return text
@@ -714,8 +677,6 @@ def validate_fields(fields: dict[str, Any], *, mode: str, duration: int) -> list
         issues.append({"rule": "H1", "severity": "fail", "message": f"出现非 H3 字段：{extras}"})
 
     body = "\n".join(str(fields.get(key) or "") for key in required)
-    if _CJK_RE.search(_strip_allowed_cjk(body)):
-        issues.append({"rule": "H4", "severity": "fail", "message": "H3 正文含未包入 <d> 或双引号的中文"})
     if "@CHR-" in body or "@SCN-" in body or "@PRP-" in body or "【" in body:
         issues.append({"rule": "H2", "severity": "fail", "message": "H3 正文残留七段式栏名或 @ 锚点"})
     if _NEGATIVE_RE.search(body):
@@ -774,13 +735,14 @@ def validate_fields(fields: dict[str, Any], *, mode: str, duration: int) -> list
         labels = _REF_LABEL_RE.findall(definitions)
         definition_lines = [line.strip() for line in definitions.splitlines() if line.strip()]
         if not labels or any(
-            not _REF_LABEL_RE.match(line) or " is " not in line for line in definition_lines
+            not _REF_LABEL_RE.match(line) or not re.search(r"\s+is\s+|[:：]", line)
+            for line in definition_lines
         ):
             issues.append(
                 {
                     "rule": "H5",
                     "severity": "fail",
-                    "message": "subject_definitions 必须每行以 <Subject/Picture/Video/Audio N> is 定义一个实际输入",
+                    "message": "subject_definitions 必须每行以引用标签开头并定义一个实际输入",
                 }
             )
         if definitions.lstrip().startswith(("{", "[")):
@@ -802,25 +764,28 @@ def validate_fields(fields: dict[str, Any], *, mode: str, duration: int) -> list
                 issues.append({"rule": "H6", "severity": "fail", "message": f"{label} 必须有且仅有一条合法 retention_analysis"})
 
         style_opening = detail.split("[Shot 1]", 1)[0].strip()
-        if len(style_opening.split()) < 8:
+        style_units = len(_CJK_RE.findall(style_opening)) + len(
+            re.findall(r"\b[A-Za-z][\w'-]*\b", style_opening)
+        )
+        if style_units < 8:
             issues.append({"rule": "H5", "severity": "fail", "message": "Ref2VA detailed_description 必须在 [Shot 1] 前声明画面风格与引用方式"})
-        detail_words = len(re.findall(r"\b[\w'-]+\b", _strip_allowed_cjk(detail)))
-        detail_min = max(220, round(duration / 15 * 350))
-        detail_max = max(420, round(duration / 15 * 500))
-        if detail_words < detail_min or detail_words > detail_max:
+        detail_units = len(_CJK_RE.findall(detail)) + len(
+            re.findall(r"\b[A-Za-z][\w'-]*\b", _strip_allowed_cjk(detail))
+        )
+        detail_min = max(80, round(duration / 15 * 280))
+        detail_max = max(420, round(duration / 15 * 560))
+        if detail_units < detail_min or detail_units > detail_max:
             issues.append(
                 {
                     "rule": "H5",
                     "severity": "fail",
-                    "message": f"detailed_description 需 {detail_min}~{detail_max} 个英文词，当前 {detail_words}",
+                    "message": f"detailed_description 需 {detail_min}~{detail_max} 个中英文信息单位，当前 {detail_units}",
                 }
             )
 
     dialogue_tags = re.findall(r"<d>(.*?)</d>", body, flags=re.S | re.I)
     if any(_CJK_RE.search(item) and not item.strip().startswith("[Chinese]") for item in dialogue_tags):
         issues.append({"rule": "H4", "severity": "fail", "message": "中文对白必须以 <d>[Chinese] 开头"})
-    if "台词" in body or "对白" in body:
-        issues.append({"rule": "H4", "severity": "fail", "message": "H3 正文残留中文工作流词"})
     return issues
 
 
@@ -1080,18 +1045,11 @@ def _continuity_contract(
 
 def _instruction(mode: str, duration: int, shot_count: int) -> str:
     if mode == "first_last":
-        return (
-            "How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns "
-            f"with the 0.00-second mark of the target video; Picture 2 (from Shot {shot_count}) aligns "
-            f"with the {duration:.2f}-second mark of the target video."
-        )
+        return f"参考图对齐目标视频：Picture 1（来自 Shot 1）对应 0.00 秒；Picture 2（来自 Shot {shot_count}）对应 {duration:.2f} 秒。"
     if mode == "first":
-        return "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced."
+        return "目标视频 0.00 秒完整参考 <Picture 1>（来自 [Shot 1]）。"
     if mode == "last":
-        return (
-            "How the reference pictures align with the target video — "
-            f"<Picture 1> (from [Shot {shot_count}]) aligns with the {duration:.2f}-second mark of the target video."
-        )
+        return f"参考图对齐目标视频：<Picture 1>（来自 [Shot {shot_count}]）对应 {duration:.2f} 秒。"
     return ""
 
 
@@ -1274,11 +1232,11 @@ async def _compile_h3_prompt(
         "assets_in_request_order": manifest,
         "upstream_seven_segment_prompt": str(cached.get("compiled_text") or ""),
     }
-    detail_word_min = max(220, round(duration / 15 * 350))
-    detail_word_max = max(420, round(duration / 15 * 500))
+    detail_word_min = max(80, round(duration / 15 * 280))
+    detail_word_max = max(420, round(duration / 15 * 560))
     # Deterministic continuity/storyboard/voice bindings are added after model output. Reserve room
     # so those required sentences do not push an otherwise valid response over H5's upper bound.
-    voice_binding_words = 24 * len([item for item in manifest if item.get("role") == "voice"])
+    voice_binding_words = 18 * len([item for item in manifest if item.get("role") == "voice"])
     detail_generation_max = max(detail_word_min, detail_word_max - 70 - voice_binding_words)
     system = f"""You are executing the installed Manju Lao Li V7.4.26 MiniMax H3 adapter.
 The following excerpt is the runtime authority loaded from
@@ -1289,31 +1247,33 @@ P4 format conversion, so preserve the upstream action phases, performance, conti
 {skill_contract}
 </installed_skill_contract>
 
+项目语言策略覆盖规范中的英文转译条款：不要把中文分镜翻译成英文。字段名、引用标签、
+保留度标记、[Shot N] 和 At 00:SS.mmm 时间码保持 H3 协议格式，其余正文直接使用中文。
+
 Return one strict JSON object with these keys only, in this order: {json.dumps(required)}.
 
 Hard rules:
-- Write every field in English. Preserve Chinese dialogue verbatim only as <d>[Chinese] original text</d>.
-- In the visual detail field, write [Shot 1] without a timecode. Start later shots with
-  [Shot N] At 00:SS.mmm, followed by an official cut phrase such as "the camera cuts to".
+- 所有视觉、动作、表演、场景、声音和音乐描述直接写中文，不做英文转译。原台词逐字写入 <d>[Chinese] 原文</d>。
+- 视觉正文的 [Shot 1] 不带时间码；后续镜头以 [Shot N] At 00:SS.mmm 开头，随后直接用中文写“镜头切至”。
 - Use shot_timeline as a locked editorial schedule. [Shot 1] starts at 0.000 without a timecode; every
   later [Shot N] uses exactly its supplied start_seconds as At 00:SS.mmm. Do not merge, split, reorder,
   retime, or omit shots. Cover every supplied shot and storyboard action phase without adding plot.
-  Target {detail_word_min}-{detail_generation_max} words for the visual detail.
+  视觉正文目标为 {detail_word_min}-{detail_generation_max} 个中英文信息单位。
 - Treat every entry in shot_linkage_contract as a visible handoff. The preceding shot ends on its authored
   state_after; the next shot opens from that same pose, position, gaze, hand-and-prop state, screen direction,
   axis side, lighting, and unfinished action before advancing. Preserve a brief overlap of the action phase
   across the cut. State the concrete end and opening conditions in the two adjacent shot blocks.
 - For Ref2VA, subject_definitions MUST be a JSON array of objects shaped
-  {{"label":"<Subject 1>","definition":"English prose"}}. Labels may be <Subject N>, <Picture N>,
+  {{"label":"<Subject 1>","definition":"中文描述"}}. Labels may be <Subject N>, <Picture N>,
   <Video N>, or <Audio N>. Return exactly one object for every
   supplied label. Define the actual visible identity, appearance, environment, or storyboard purpose.
 - For Ref2VA, summary starts exactly with "[reference generation]", names every supplied reference
   label, and states how those inputs combine into this target video.
 - For Ref2VA, retention_analysis MUST be a JSON array of objects shaped
   {{"label":"<Subject 1>","scope":"appears in [Shot 1] and [Shot 2]",
-  "marker":"fully_preserved","detail":"English prose"}}. Return exactly one object per supplied
+  "marker":"fully_preserved","detail":"中文描述"}}. Return exactly one object per supplied
   label. marker is only fully_preserved, partially_preserved, attribute_transfer, or weak_reference.
-- For Ref2VA, detailed_description opens with 1-2 English sentences defining the visual style and
+- For Ref2VA, detailed_description opens with 1-2 Chinese sentences defining the visual style and
   how the references are used, before [Shot 1]. Each supplied label then appears in the actual shot
   description where it controls identity, environment, composition, or action-phase planning.
 - [Shot 1] begins with a named <Subject N> and establishes initial composition, body orientation,
@@ -1337,12 +1297,12 @@ Hard rules:
 - Keep fixed doors, windows, stairs, railings, furniture, passages, and light sources in one spatial layout.
   Camera angle changes may change visibility and left-right projection, but must not move or duplicate them.
 - Put physical/environment sounds only in overall_soundscape and music only in non_diegetic_music.
-- Always emit non_diegetic_music. Use exactly "N/A" when the segment has no non-diegetic music.
+- 始终输出 non_diegetic_music；本段没有画外配乐时填“无配乐”。
 - Keep readable visible action on screen through the segment. If the source ends on a blackout, place the
   cut to black only within the final 0.35 seconds and put no visible event after full black; sound may continue.
-- Use positive visible descriptions. Do not emit negative instructions, @ anchors, Chinese workflow labels,
+- Use positive visible descriptions. Do not emit negative instructions, @ anchors, workflow labels,
   internal rules, markdown, explanations, or any key outside the required list."""
-    user = "Compile this segment. Output strict JSON only:\n" + json.dumps(source, ensure_ascii=False, indent=2)
+    user = "直接把这个生成段编译成中文 H3 原生结构，只输出严格 JSON：\n" + json.dumps(source, ensure_ascii=False, indent=2)
     client = await agent_service._client_for(session, model)
     activity_log.record(
         "storyboard",
@@ -1400,26 +1360,22 @@ Hard rules:
     try:
         raw_fields = _json_object("".join(chunks))
         fields = {
-            key: _normalize_incidental_cjk(
-                _normalize_dialogue_tags(str(raw_fields.get(key) or "").strip())
-            )
+            key: _normalize_dialogue_tags(str(raw_fields.get(key) or "").strip())
             for key in required
             if key not in {"subject_definitions", "summary", "retention_analysis"}
         }
         if mode == "refs":
-            fields["subject_definitions"] = _normalize_incidental_cjk(
-                _render_subject_definitions(raw_fields.get("subject_definitions"), manifest)
+            fields["subject_definitions"] = _render_subject_definitions(
+                raw_fields.get("subject_definitions"), manifest
             )
-            fields["summary"] = _normalize_incidental_cjk(
-                _ensure_voice_summary_labels(
-                    _remove_unsupplied_storyboard_claim(
-                        _normalize_ref_summary(raw_fields.get("summary")), manifest
-                    ),
-                    manifest,
-                )
+            fields["summary"] = _ensure_voice_summary_labels(
+                _remove_unsupplied_storyboard_claim(
+                    _normalize_ref_summary(raw_fields.get("summary")), manifest
+                ),
+                manifest,
             )
-            fields["retention_analysis"] = _normalize_incidental_cjk(
-                _render_retention_analysis(raw_fields.get("retention_analysis"), manifest, len(shots))
+            fields["retention_analysis"] = _render_retention_analysis(
+                raw_fields.get("retention_analysis"), manifest, len(shots)
             )
             fields["detailed_description"] = _bind_storyboard_references(
                 fields["detailed_description"], manifest

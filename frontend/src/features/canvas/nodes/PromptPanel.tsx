@@ -390,9 +390,6 @@ export function PromptPanel({
       <div className="mt-1.5 flex flex-nowrap items-center gap-1.5">
         {footer}
         <div className="ml-auto flex items-center gap-1.5">
-          <button className="nodrag flex h-7 w-7 items-center justify-center rounded-lg bg-white/[0.06] text-ink-dim transition-colors hover:bg-white/[0.12] hover:text-ink" title="提示词翻译">
-            <Icon name="lang" className="h-3.5 w-3.5" />
-          </button>
           <button className="nodrag flex h-7 w-7 items-center justify-center rounded-lg bg-white/[0.06] text-ink-dim transition-colors hover:bg-white/[0.12] hover:text-ink" title="插入引用">
             <Icon name="link" className="h-3.5 w-3.5" />
           </button>
