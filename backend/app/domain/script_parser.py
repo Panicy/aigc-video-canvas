@@ -8,8 +8,8 @@
    对话（「沈砚秋：……」）、动作（叙述行）——正则能稳拿 90% 的结构。
 2. 零成本、零延迟、离线可用；LLM 增强作为可选后置步骤（补 desc/role）。
 3. 道具是重灾区：「他把书合上」里的「书」是不是关键道具，规则判断不了 ——
-   所以道具分两档：`《》` 书名号标记算高置信，量词结构只算候选，
-   必须经人工勾选才落库（见 props 的 confidence 字段）。
+   所以规则层只产候选；最终是否成为生产资产交给 sd-asset-engine。
+   书名号也可能只是作品名、文件名或标题，绝不能直接当高置信道具。
 
 **节拍粒度**：一行一个 beat。对话行 → dialogue，其余叙述 → action。
 不猜 emotion —— 「他心中一紧」这种情绪句规则识别误报高，留给导演台补。
@@ -121,8 +121,11 @@ def _normalize_speaker_name(raw: str) -> str:
 
 # ---------------- 道具 ----------------
 
-# 高置信：书名号标记（剧本里标器物的通行写法）
+# 书名号内容：可能是书/文件，也可能只是标题。只能做候选，不能自动落库。
 _PROP_BOOK = re.compile(r"《([^》《]{1,16})》")
+_NON_PROP_TITLE_CONTEXT = re.compile(
+    r"(?:新建|创建|修改|输入|写下|显示|片名|标题|作品名|剧名|文件名|命名|名为|叫作)\s*$"
+)
 # 低置信：量词 + 名词（只做候选，人工勾选）
 # 名词限 1~3 字：中文器物名极少超过 3 字，再长多半是「一挑三」式误截断
 _PROP_MEASURE = re.compile(
@@ -624,12 +627,16 @@ def parse_script_text(text: str) -> ParsedScript:
         # 5. 道具抽取（从当前行）
         for pm in _PROP_BOOK.finditer(s):
             name = pm.group(1).strip()
-            if name and name not in props_high:
-                props_high[name] = {
+            left_context = s[max(0, pm.start() - 18) : pm.start()]
+            # “新建标题《罗桂香的一下午》”描述的是内容命名，不是画面里的实体道具。
+            if _NON_PROP_TITLE_CONTEXT.search(left_context):
+                continue
+            if name and name not in props_high and name not in props_cand:
+                props_cand[name] = {
                     "name": name,
                     "desc": "",
-                    "confidence": "high",
-                    "source": "《》标记",
+                    "confidence": "low",
+                    "source": "书名号文本（需资产智能体确认）",
                     "scene_no": cur_scene["scene_no"],
                 }
         for pm in _PROP_MEASURE.finditer(s):

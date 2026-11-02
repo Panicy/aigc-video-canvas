@@ -158,3 +158,16 @@ def test_next_morning_is_time_not_part_of_location() -> None:
     assert scene["location"] == "刘伯家"
     assert scene["time_of_day"] == "次日上午"
 
+
+def test_work_title_in_book_marks_is_not_imported_as_a_prop() -> None:
+    parsed = parse_script_full(
+        """# 第34集｜这局，她真追上来了
+
+### 34-2 内·剪辑室·夜（45—90秒）
+▲ 小禾点开明早试稿文件，新建标题《罗桂香的一下午》，没有写逆袭神话。"""
+    )
+    episode = parsed.episodes[0].parsed
+
+    assert episode.props == []
+    assert episode.to_episode_payload(episode_no=34)["props"] == []
+
