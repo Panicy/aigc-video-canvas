@@ -462,7 +462,15 @@ export type SceneVideoPlan = {
   plan: SceneVideoPlan['segments'][number]['plan'] | null
   subjects: {
     characters: { name: string; anchor: string; desc: string; role: string }[]
-    scene: { location: string; int_ext: string; time_of_day: string; anchor: string }
+    scene: {
+      location: string
+      asset_location?: string
+      asset_zone?: string
+      asset_description?: string
+      int_ext: string
+      time_of_day: string
+      anchor: string
+    }
     props: { name: string; anchor: string; desc: string }[]
   }
   /** 锚点码 → 已生成的设定图资产 */

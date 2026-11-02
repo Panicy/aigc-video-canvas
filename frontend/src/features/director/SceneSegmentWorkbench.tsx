@@ -367,7 +367,9 @@ export default function SceneSegmentWorkbench({
       items.push({
         ...sceneAsset,
         anchor: plan.subjects.scene.anchor,
-        label: plan.subjects.scene.location,
+        label: [plan.subjects.scene.asset_location || plan.subjects.scene.location, plan.subjects.scene.asset_zone]
+          .filter(Boolean)
+          .join(' · '),
         kind: '场景',
       })
     }

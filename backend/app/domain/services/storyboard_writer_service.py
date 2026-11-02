@@ -376,6 +376,41 @@ def _compile_clean_grid_prompt(
     )[:7000]
 
 
+def bind_storyboard_scene_asset(
+    storyboard: dict[str, Any], scene_asset_ref: str
+) -> dict[str, Any]:
+    """Bind every panel to the one canonical scene asset for its script scene.
+
+    A model may describe zones such as ``牌桌北侧`` as ``图SCN-*`` references.
+    Those are blocking details, not standalone assets. Keeping them as references
+    makes the image/video pipeline look for files that do not exist.
+    """
+    bound = dict(storyboard)
+    canonical = _text(scene_asset_ref, 160)
+    panels: list[dict[str, Any]] = []
+    for raw_panel in storyboard.get("panels") or []:
+        if not isinstance(raw_panel, dict):
+            continue
+        panel = dict(raw_panel)
+        refs = [_text(item, 160) for item in panel.get("asset_refs") or []]
+        refs = [
+            ref
+            for ref in refs
+            if ref and not re.match(r"^(?:图)?@?SCN(?:[-:：]|$)", ref, flags=re.I)
+        ]
+        if canonical and canonical not in refs:
+            refs.append(canonical)
+        panel["asset_refs"] = refs
+        panels.append(panel)
+    bound["panels"] = panels
+    bound["panel_count"] = len(panels)
+    bound["clean_grid_prompt"] = _compile_clean_grid_prompt(
+        layout=_text(bound.get("layout"), 32),
+        panels=panels,
+    )
+    return bound
+
+
 def _duration_plan(source_duration_s: int) -> list[int]:
     """把剧本时长换成 H3 可提交的段长，优先精确、少段且均衡。"""
     source = max(1, int(source_duration_s or 0))
@@ -498,6 +533,7 @@ def _validate_and_normalize(
     locks: dict[str, Any],
     duration_plan: list[int] | None = None,
     route: str = "drama",
+    scene_asset_ref: str = "",
 ) -> list[dict[str, Any]]:
     """校验技能产物并转换为 ``upsert_segment`` 的输入。"""
     raw_segments = value.get("segments")
@@ -651,12 +687,9 @@ def _validate_and_normalize(
             if not isinstance(panel.get("asset_refs"), list):
                 raise ValueError(f"段{segment_no} 面板{panel_no} 的资产引用必须是数组")
             panel["camera"] = _panel_camera(shots[shot_ref - 1])
+        storyboard = bind_storyboard_scene_asset(storyboard, scene_asset_ref)
+        panels = storyboard["panels"]
         clean_prompt = _text(storyboard.get("clean_grid_prompt"), 7000)
-        if not clean_prompt:
-            clean_prompt = _compile_clean_grid_prompt(
-                layout=_text(storyboard.get("layout"), 32),
-                panels=panels,
-            )
         # “画面无字”与“无文字”语义相同，不值得让模型整场重写。平台统一补齐
         # 生图负向约束，保证下游拿到的提示词使用固定口径。
         if "无文字" not in clean_prompt:
@@ -762,6 +795,9 @@ def _source_payload(project: Any, episode: Any, scene: Any, beats: list[Any]) ->
         "scene": {
             "scene_no": scene.scene_no,
             "location": scene.location,
+            "asset_location": scene.asset_location or scene.location,
+            "asset_zone": scene.asset_zone,
+            "asset_description": scene.asset_description,
             "time_of_day": scene.time_of_day,
             "int_ext": scene.int_ext,
             "dramatic_goal": scene.dramatic_goal,
@@ -947,6 +983,11 @@ async def design_scene(
                 locks=project.locks_json or {},
                 duration_plan=duration_plan,
                 route=route,
+                scene_asset_ref=(
+                    f"图SCN-{str(scene.asset_location or scene.location or '').strip()}"
+                    if str(scene.asset_location or scene.location or "").strip()
+                    else ""
+                ),
             )
         except (ValueError, json.JSONDecodeError) as exc:
             last_error = str(exc)

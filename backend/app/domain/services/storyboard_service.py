@@ -38,6 +38,24 @@ def _storyboard_video_safe(value: Any) -> bool:
     )
 
 
+def _scene_asset_key(scene: ScriptScene | None) -> str:
+    """Return the canonical scene key used by subject anchors and assets."""
+    if scene is None:
+        return ""
+    return str(scene.asset_location or scene.location or "").strip()
+
+
+def _scene_space_label(scene: ScriptScene | None) -> str:
+    """Keep the mother scene and its playable sub-zone in spatial prompts."""
+    if scene is None:
+        return ""
+    mother = _scene_asset_key(scene)
+    zone = str(scene.asset_zone or "").strip()
+    if mother and zone and zone not in mother:
+        return f"{mother}·{zone}"
+    return mother or str(scene.location or "").strip()
+
+
 # ---------------- 读 ----------------
 
 
@@ -761,6 +779,9 @@ async def scene_video_plan(
     if episode is None:
         raise NotFound("集不存在", code="episode_not_found")
     project = await project_service.get_project(session, owner_id, episode.project_id)
+    anchors = await script_service.subject_anchors(session, project.id)
+    scene_key = _scene_asset_key(scene)
+    scene_anchor = anchors["by_scene"].get(scene_key, "")
 
     # 没拆镜就只报「需要拆镜」，不擅自建段 —— 建段是写操作，交给明确的「自动拆镜」动作
     segs = await list_segments(session, scene_id)
@@ -778,9 +799,12 @@ async def scene_video_plan(
                 "characters": [],
                 "scene": {
                     "location": str(scene.location or ""),
+                    "asset_location": scene_key,
+                    "asset_zone": str(scene.asset_zone or ""),
+                    "asset_description": str(scene.asset_description or ""),
                     "int_ext": str(scene.int_ext or ""),
                     "time_of_day": str(scene.time_of_day or ""),
-                    "anchor": "@SCN-001",
+                    "anchor": scene_anchor,
                 },
                 "props": [],
             },
@@ -814,11 +838,8 @@ async def scene_video_plan(
             "source_prompt": str((asset.meta_json or {}).get("prompt") or ""),
         }
 
-    anchors = await script_service.subject_anchors(session, project.id)
-
     # 本场用到的三类设定 + 各自的设定图资产
     cast_by_name = {c["name"]: c for c in anchors["characters"]}
-    scene_anchor = anchors["by_scene"].get(str(scene.location or ""), "@SCN-001")
 
     characters_out = []
     for name in list(scene.characters_json or []):
@@ -845,6 +866,9 @@ async def scene_video_plan(
 
     scene_out = {
         "location": str(scene.location or ""),
+        "asset_location": scene_key,
+        "asset_zone": str(scene.asset_zone or ""),
+        "asset_description": str(scene.asset_description or ""),
         "int_ext": str(scene.int_ext or ""),
         "time_of_day": str(scene.time_of_day or ""),
         "anchor": scene_anchor,
@@ -912,6 +936,13 @@ async def scene_video_plan(
         compiled = await compile_segment(session, owner_id, sg.id)
         cached = sg.seven_seg_json or {}
         storyboard = cached.get("storyboard") if isinstance(cached.get("storyboard"), dict) else None
+        if storyboard:
+            from app.domain.services import storyboard_writer_service
+
+            storyboard = storyboard_writer_service.bind_storyboard_scene_asset(
+                storyboard,
+                f"图SCN-{scene_key}" if scene_key else "",
+            )
         storyboard_asset = storyboard_asset_map.get(sg.id)
         if storyboard_asset and storyboard:
             current_prompt = str(storyboard.get("clean_grid_prompt") or "")
@@ -1012,7 +1043,7 @@ def _seg_bg_anchors(scene: ScriptScene, seg_chars: list[str]) -> dict[str, str]:
     manual = list(scene.bg_anchor_json or []) or []
     names = seg_chars or [str(c).strip() for c in (scene.characters_json or [])]
     rows = bg_anchors_mod.derive_for_scene(
-        location=str(scene.location or ""),
+        location=_scene_space_label(scene),
         int_ext=str(scene.int_ext or ""),
         time_of_day=str(scene.time_of_day or ""),
         character_names=[str(c).strip() for c in names if str(c).strip()],
@@ -1261,9 +1292,7 @@ async def compile_segment(
         characters = auto_chars
 
     # 场景资产（@SCN / @PRP）：手填优先，否则自动带出该场出现的道具
-    scene_anchor = anchors["by_scene"].get(
-        str(scene.location or "") if scene else "", "@SCN-001"
-    )
+    scene_anchor = anchors["by_scene"].get(_scene_asset_key(scene), "")
     if manual_scenes:
         scenes_assets = manual_scenes
     else:
@@ -1291,7 +1320,7 @@ async def compile_segment(
     # 禁「背景不变」泛化词。手填 blocking.positions 优先；没手填才自动生成。
     bg_manual = list(scene.bg_anchor_json if scene else []) or []
     bg_anchors = bg_anchors_mod.derive_for_scene(
-        location=str(scene.location or "") if scene else "",
+        location=_scene_space_label(scene),
         int_ext=str(scene.int_ext or "") if scene else "",
         time_of_day=str(scene.time_of_day or "") if scene else "",
         character_names=[str(c).strip() for c in (scene.characters_json or []) if str(c).strip()],

@@ -5,16 +5,22 @@ from app.domain.services.storyboard_writer_service import (
     MAX_SKILL_BRIEF_CHARS,
     MAX_OUTPUT_TOKENS,
     _close_truncated_json,
+    bind_storyboard_scene_asset,
     _json_object,
     _panel_shot_ref,
     build_skill_brief,
     _duration_plan,
     _route_panel_minimum,
     _scene_route,
+    _source_payload,
     _validate_and_normalize,
     _validate_blackout_shots,
 )
-from app.domain.services.storyboard_service import _storyboard_video_safe
+from app.domain.services.storyboard_service import (
+    _scene_asset_key,
+    _scene_space_label,
+    _storyboard_video_safe,
+)
 import pytest
 
 
@@ -35,6 +41,72 @@ def test_storyboard_agent_has_bounded_context_and_output() -> None:
     assert "## 四、工作流程" in brief
     assert "## 六、高频铁律速查" in brief
     assert "## 七、故事板图" in brief
+
+
+def test_storyboard_uses_canonical_scene_asset_and_keeps_sub_zone() -> None:
+    scene = SimpleNamespace(
+        asset_location="公司办公区",
+        asset_zone="体验厅",
+        location="公司体验厅",
+    )
+    assert _scene_asset_key(scene) == "公司办公区"
+    assert _scene_space_label(scene) == "公司办公区·体验厅"
+
+
+def test_storyboard_source_includes_scene_asset_contract() -> None:
+    project = SimpleNamespace(name="项目", story_summary="故事", locks_json={})
+    episode = SimpleNamespace(episode_no=1, title="标题", logline="梗概")
+    scene = SimpleNamespace(
+        scene_no=1,
+        location="公司体验厅",
+        asset_location="公司办公区",
+        asset_zone="体验厅",
+        asset_description="入口在南侧，牌桌位于中央。",
+        time_of_day="日",
+        int_ext="内景",
+        dramatic_goal="立规则",
+        power_geometry="段成居主位",
+        characters_json=["段成"],
+        bg_anchor_json=[],
+    )
+    beat = SimpleNamespace(
+        beat_no=1,
+        kind="action",
+        characters_json=["段成"],
+        dialogue="",
+        action="段成走到牌桌边。",
+        stage_note="",
+        tone="",
+        est_seconds=4,
+    )
+    source = _source_payload(project, episode, scene, [beat])
+    assert '"location":"公司体验厅"' in source
+    assert '"asset_location":"公司办公区"' in source
+    assert '"asset_zone":"体验厅"' in source
+    assert '"asset_description":"入口在南侧，牌桌位于中央。"' in source
+
+
+def test_storyboard_scene_refs_are_bound_to_current_canonical_asset() -> None:
+    storyboard = bind_storyboard_scene_asset(
+        {
+            "layout": "2×2",
+            "panels": [
+                {
+                    "panel_id": "段1-P1",
+                    "phase": "起始",
+                    "camera": "中景·平视·固定",
+                    "description": "段成站在牌桌北侧。",
+                    "blocking_and_gaze": "看向门边。",
+                    "asset_refs": ["图CHR-段成", "图SCN-牌桌北侧", "图SCN-规则卡"],
+                }
+            ],
+        },
+        "图SCN-公司办公区",
+    )
+    refs = storyboard["panels"][0]["asset_refs"]
+    assert refs == ["图CHR-段成", "图SCN-公司办公区"]
+    assert "图SCN-牌桌北侧" not in storyboard["clean_grid_prompt"]
+    assert "图SCN-公司办公区" in storyboard["clean_grid_prompt"]
 
 
 def test_storyboard_json_repairs_missing_member_and_array_commas() -> None:

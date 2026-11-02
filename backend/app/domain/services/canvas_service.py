@@ -1730,7 +1730,9 @@ async def sync_project_from_canvas(
         props = [dict(x) for x in (episode.props_json or []) if isinstance(x, dict)]
         scenes_by_location: dict[str, list[ScriptScene]] = {}
         for scene in episode.scenes:
-            scenes_by_location.setdefault(str(scene.location or ""), []).append(scene)
+            scene_key = str(scene.asset_location or scene.location or "").strip()
+            if scene_key:
+                scenes_by_location.setdefault(scene_key, []).append(scene)
         setting_state[episode_id] = {
             "episode": episode,
             "cast": {str(x.get("name") or ""): x for x in cast},
