@@ -199,6 +199,7 @@ export default function SceneSegmentWorkbench({
   seg,
   gen,
   voiceAssets,
+  onAssetsChanged,
 }: {
   projectId: string
   scene: Scene
@@ -206,6 +207,7 @@ export default function SceneSegmentWorkbench({
   seg: SceneVideoPlan['segments'][number]
   gen: ReturnType<typeof useGeneration>
   voiceAssets: Asset[]
+  onAssetsChanged?: () => Promise<void> | void
 }) {
   const sceneId = scene.id
   const [error, setError] = useState<string | null>(null)
@@ -232,6 +234,7 @@ export default function SceneSegmentWorkbench({
   const [cutPreviews, setCutPreviews] = useState<CutPreview[]>([])
   const [cutPreviewBusy, setCutPreviewBusy] = useState(false)
   const [cutPreviewError, setCutPreviewError] = useState<string | null>(null)
+  const [confirmingAssetId, setConfirmingAssetId] = useState<string | null>(null)
 
   const firstFrameTask = seg
     ? gen.tasks.find(
@@ -355,14 +358,21 @@ export default function SceneSegmentWorkbench({
       asset_id: string
       url: string | null
       thumb_url: string | null
+      confirmed: boolean
     }[] = []
+    const resolveAsset = (anchor: string) => {
+      const confirmed = plan.assets[anchor]
+      if (confirmed?.asset_id) return { ...confirmed, confirmed: true }
+      const pending = plan.pending_assets?.[anchor]
+      return pending?.asset_id ? { ...pending, confirmed: false } : null
+    }
     const corpus = JSON.stringify({ shots: seg.shots, storyboard: seg.storyboard })
     for (const c of plan.subjects.characters) {
       if (!corpus.includes(c.name) && !corpus.includes(c.anchor)) continue
-      const a = plan.assets[c.anchor]
+      const a = resolveAsset(c.anchor)
       if (a?.asset_id) items.push({ ...a, anchor: c.anchor, label: c.name, kind: '人物' })
     }
-    const sceneAsset = plan.assets[plan.subjects.scene.anchor]
+    const sceneAsset = resolveAsset(plan.subjects.scene.anchor)
     if (sceneAsset?.asset_id) {
       items.push({
         ...sceneAsset,
@@ -382,16 +392,34 @@ export default function SceneSegmentWorkbench({
         !corpus.includes(p.anchor) &&
         !(isMahjongProp && segmentUsesMahjong)
       ) continue
-      const a = plan.assets[p.anchor]
+      const a = resolveAsset(p.anchor)
       if (a?.asset_id) items.push({ ...a, anchor: p.anchor, label: p.name, kind: '道具' })
     }
     return items.filter((item, index) => items.findIndex((other) => other.asset_id === item.asset_id) === index).slice(0, 9)
   }, [plan, seg])
 
   const settingAssetIds = useMemo(
-    () => segmentSettingAssets.map((item) => item.asset_id),
+    () => segmentSettingAssets.filter((item) => item.confirmed).map((item) => item.asset_id),
     [segmentSettingAssets],
   )
+  const pendingSettingAssets = useMemo(
+    () => segmentSettingAssets.filter((item) => !item.confirmed),
+    [segmentSettingAssets],
+  )
+
+  const confirmSettingAsset = useCallback(async (assetId: string) => {
+    if (confirmingAssetId) return
+    setConfirmingAssetId(assetId)
+    setError(null)
+    try {
+      await api.post<Asset>(`/assets/${assetId}/confirm`, {})
+      await onAssetsChanged?.()
+    } catch (confirmError) {
+      setError(errorText(confirmError, '设定图确认失败'))
+    } finally {
+      setConfirmingAssetId(null)
+    }
+  }, [confirmingAssetId, onAssetsChanged])
 
   const speakingCharacters = useMemo(() => {
     const speakers = new Set<string>()
@@ -933,7 +961,8 @@ export default function SceneSegmentWorkbench({
             <div className="mb-2 flex items-center gap-2">
               <span className="text-[10px] font-medium text-ink">关联资产</span>
               <span className="text-[9px] text-ink-faint">
-                本段使用 {segmentSettingAssets.length} 张设定图
+                已确认 {settingAssetIds.length} 张设定图
+                {pendingSettingAssets.length ? ` · 待确认 ${pendingSettingAssets.length} 张` : ''}
                 {storyboardAssetId ? ' + 故事板' : ''}
                 {continuityReference ? ' + 上段尾帧' : ''}
                 {referenceVideoAssetId ? ' + 上段视频' : ''}
@@ -942,7 +971,7 @@ export default function SceneSegmentWorkbench({
             {segmentSettingAssets.length > 0 ? (
               <div className="grid grid-cols-3 gap-1.5">
                 {segmentSettingAssets.map((asset) => (
-                  <div key={asset.asset_id} className="overflow-hidden rounded border border-border-soft bg-surface/60" title={`${asset.kind} · ${asset.label} · ${asset.anchor}`}>
+                  <div key={asset.asset_id} className={`overflow-hidden rounded border bg-surface/60 ${asset.confirmed ? 'border-border-soft' : 'border-warn/55'}`} title={`${asset.kind} · ${asset.label} · ${asset.anchor}`}>
                     {asset.thumb_url || asset.url ? (
                     <img src={asset.thumb_url || asset.url || ''} alt={asset.label} className="aspect-[4/3] w-full max-w-full object-cover" />
                     ) : (
@@ -950,13 +979,30 @@ export default function SceneSegmentWorkbench({
                     )}
                     <div className="px-1.5 py-1">
                       <p className="truncate text-[9px] text-ink">{asset.label}</p>
-                      <p className="text-[8px] text-ink-faint">{asset.kind}</p>
+                      <div className="flex items-center gap-1">
+                        <p className={`text-[8px] ${asset.confirmed ? 'text-ink-faint' : 'text-warn'}`}>{asset.kind}{asset.confirmed ? '' : ' · 待确认'}</p>
+                        {!asset.confirmed && (
+                          <button
+                            type="button"
+                            className="ml-auto rounded border border-warn/45 px-1 py-0.5 text-[8px] text-warn hover:bg-warn/10 disabled:opacity-50"
+                            disabled={Boolean(confirmingAssetId)}
+                            onClick={() => void confirmSettingAsset(asset.asset_id)}
+                          >
+                            {confirmingAssetId === asset.asset_id ? '确认中…' : '确认使用'}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 ))}
               </div>
             ) : (
               <div className="rounded border border-dashed border-warn/40 bg-warn/5 px-2 py-3 text-center text-[9px] text-warn">本段还没有可用的角色 / 场景 / 道具设定图</div>
+            )}
+            {pendingSettingAssets.length > 0 && (
+              <p className="mt-1.5 rounded border border-warn/30 bg-warn/5 px-2 py-1.5 text-[8px] leading-relaxed text-warn">
+                待确认设定图已经关联到本段，但确认前不会投喂视频模型。请先预览图片，再点“确认使用”。
+              </p>
             )}
           </div>
 

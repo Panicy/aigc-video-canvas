@@ -17,6 +17,7 @@ from app.domain.services.storyboard_writer_service import (
     _validate_blackout_shots,
 )
 from app.domain.services.storyboard_service import (
+    _scene_anchor_key,
     _scene_asset_key,
     _scene_space_label,
     _storyboard_video_safe,
@@ -50,6 +51,7 @@ def test_storyboard_lists_authored_scene_and_keeps_parent_as_metadata() -> None:
         location="公司体验厅",
     )
     assert _scene_asset_key(scene) == "公司体验厅"
+    assert _scene_anchor_key(scene) == "公司办公区"
     assert _scene_space_label(scene) == "公司体验厅（所属空间 公司办公区）"
 
 

@@ -45,6 +45,18 @@ def _scene_asset_key(scene: ScriptScene | None) -> str:
     return str(scene.location or scene.asset_location or "").strip()
 
 
+def _scene_anchor_key(scene: ScriptScene | None) -> str:
+    """Return the shared setting asset key for the authored scene.
+
+    ``location`` identifies the exact playable area (for example 公司体验厅),
+    while ``asset_location`` identifies the parent space whose approved setting
+    image is reused by all of its zones (for example 公司办公区).
+    """
+    if scene is None:
+        return ""
+    return str(scene.asset_location or scene.location or "").strip()
+
+
 def _scene_space_label(scene: ScriptScene | None) -> str:
     """Keep the authored scene name authoritative while retaining grouping as metadata."""
     if scene is None:
@@ -785,7 +797,8 @@ async def scene_video_plan(
     project = await project_service.get_project(session, owner_id, episode.project_id)
     anchors = await script_service.subject_anchors(session, project.id)
     scene_key = _scene_asset_key(scene)
-    scene_anchor = anchors["by_scene"].get(scene_key, "")
+    scene_anchor_key = _scene_anchor_key(scene)
+    scene_anchor = anchors["by_scene"].get(scene_anchor_key, "")
 
     # 没拆镜就只报「需要拆镜」，不擅自建段 —— 建段是写操作，交给明确的「自动拆镜」动作
     segs = await list_segments(session, scene_id)
@@ -803,7 +816,7 @@ async def scene_video_plan(
                 "characters": [],
                 "scene": {
                     "location": str(scene.location or ""),
-                    "asset_location": scene_key,
+                    "asset_location": scene_anchor_key,
                     "asset_zone": str(scene.asset_zone or ""),
                     "asset_description": str(scene.asset_description or ""),
                     "int_ext": str(scene.int_ext or ""),
@@ -870,7 +883,7 @@ async def scene_video_plan(
 
     scene_out = {
         "location": str(scene.location or ""),
-        "asset_location": scene_key,
+        "asset_location": scene_anchor_key,
         "asset_zone": str(scene.asset_zone or ""),
         "asset_description": str(scene.asset_description or ""),
         "int_ext": str(scene.int_ext or ""),
@@ -884,6 +897,7 @@ async def scene_video_plan(
     if scene_anchor:
         wanted.append(scene_anchor)
     asset_map: dict[str, dict[str, Any]] = {}
+    pending_asset_map: dict[str, dict[str, Any]] = {}
     if wanted:
         rows = await session.scalars(
             select(Asset)
@@ -895,6 +909,17 @@ async def scene_video_plan(
             .order_by(Asset.created_at.desc())
         )
         for a in rows:
+            if (
+                asset_service.subject_review_status(a)
+                == asset_service.SUBJECT_REVIEW_PENDING
+            ):
+                if a.anchor_code and a.anchor_code not in pending_asset_map:
+                    pending_asset_map[a.anchor_code] = {
+                        "asset_id": a.id,
+                        "url": None,
+                        "thumb_url": None,
+                    }
+                continue
             if not asset_service.is_confirmed_subject_asset(a):
                 continue
             if a.anchor_code and a.anchor_code not in asset_map:
@@ -908,6 +933,17 @@ async def scene_video_plan(
         a = await asset_service.get_asset(session, asset_map[code]["asset_id"])
         urls = asset_service.signed_urls(a)
         asset_map[code] = {
+            "asset_id": a.id,
+            "url": urls[0],
+            "thumb_url": urls[1],
+        }
+
+    for code in list(pending_asset_map):
+        a = await asset_service.get_asset(
+            session, pending_asset_map[code]["asset_id"]
+        )
+        urls = asset_service.signed_urls(a)
+        pending_asset_map[code] = {
             "asset_id": a.id,
             "url": urls[0],
             "thumb_url": urls[1],
@@ -945,7 +981,7 @@ async def scene_video_plan(
 
             storyboard = storyboard_writer_service.bind_storyboard_scene_asset(
                 storyboard,
-                f"图SCN-{scene_key}" if scene_key else "",
+                f"图SCN-{scene_anchor_key}" if scene_anchor_key else "",
             )
         storyboard_asset = storyboard_asset_map.get(sg.id)
         if storyboard_asset and storyboard:
@@ -1018,6 +1054,7 @@ async def scene_video_plan(
             "props": props_out,
         },
         "assets": asset_map,
+        "pending_assets": pending_asset_map,
         "limits": {"max_segment_seconds": MAX_SEGMENT_SECONDS},
     }
 
@@ -1296,7 +1333,7 @@ async def compile_segment(
         characters = auto_chars
 
     # 场景资产（@SCN / @PRP）：手填优先，否则自动带出该场出现的道具
-    scene_anchor = anchors["by_scene"].get(_scene_asset_key(scene), "")
+    scene_anchor = anchors["by_scene"].get(_scene_anchor_key(scene), "")
     if manual_scenes:
         scenes_assets = manual_scenes
     else:

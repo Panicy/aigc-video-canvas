@@ -475,6 +475,8 @@ export type SceneVideoPlan = {
   }
   /** 锚点码 → 已生成的设定图资产 */
   assets: Record<string, { asset_id: string; url: string | null; thumb_url: string | null }>
+  /** 锚点码 → 已生成但仍需人工确认的设定图；只展示，不投入视频生成。 */
+  pending_assets?: Record<string, { asset_id: string; url: string | null; thumb_url: string | null }>
   limits: { max_segment_seconds: number }
 }
 

@@ -130,6 +130,7 @@ export default function SceneVideoBlock({ projectId, scene, gen, onPlanChanged }
               seg={segment}
               gen={gen}
               voiceAssets={voiceAssets}
+              onAssetsChanged={load}
             />
           ))}
           {gen.error && <p className="rounded border border-bad/40 bg-bad/10 px-2 py-1 text-[10px] text-bad">{gen.error}</p>}
