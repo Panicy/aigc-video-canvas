@@ -272,10 +272,11 @@ function SettingsOverview({
   cast: (CastMember & { mentions: number })[]
   scenes: {
     location: string
+    asset_location: string
+    zone: string
     int_ext: string
     time_of_day: string
     desc: string
-    zones: string[]
     eps: number[]
     count: number
   }[]
@@ -574,9 +575,9 @@ function SettingsOverview({
                     {promptBtn('scene', sc.location, sc.desc || [sc.int_ext, sc.time_of_day].filter(Boolean).join(' '))}
                   </span>
                 </div>
-                {!!sc.zones.length && (
+                {!!sc.asset_location && sc.asset_location !== sc.location && (
                   <p className="mt-1 text-[10.5px] leading-relaxed text-ink-dim">
-                    子区域：{sc.zones.join('、')}
+                    所属空间：{sc.asset_location}{sc.zone ? ` · ${sc.zone}` : ''}
                   </p>
                 )}
                 {sc.desc && <p className="mt-1 text-[11px] leading-relaxed text-ink-dim">{sc.desc}</p>}
@@ -1102,10 +1103,11 @@ export default function ScriptReaderPage({
       string,
       {
         location: string
+        asset_location: string
+        zone: string
         int_ext: string
         time_of_day: string
         desc: string
-        zones: string[]
         eps: number[]
         count: number
       }
@@ -1135,22 +1137,23 @@ export default function ScriptReaderPage({
       for (const sc of d.scenes ?? []) {
         // 占位地点（第 N 场）不进总览
         if (!sc.location || /^第 \d+ 场$/.test(sc.location)) continue
-        const location = sc.asset_location?.trim() || sc.location
+        const location = sc.location.trim()
+        const assetLocation = sc.asset_location?.trim() || location
         const zone = sc.asset_zone?.trim()
         const desc = sc.asset_description?.trim()
         const ex = sceneMap.get(location)
         if (ex) {
           ex.count += 1
           if (!ex.eps.includes(e.episode_no)) ex.eps.push(e.episode_no)
-          if (zone && !ex.zones.includes(zone)) ex.zones.push(zone)
           if (desc && !ex.desc) ex.desc = desc
         } else {
           sceneMap.set(location, {
             location,
+            asset_location: assetLocation,
+            zone,
             int_ext: sc.int_ext,
             time_of_day: sc.time_of_day,
             desc: desc || '',
-            zones: zone ? [zone] : [],
             eps: [e.episode_no],
             count: 1,
           })

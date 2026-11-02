@@ -478,10 +478,10 @@ def collect_settings(
             }
         )
 
-    # ---- 场景（按资产智能体给出的母场景归并；未拆解时退回原场头）----
+    # ---- 场景（逐个原始场头列出；母场景关系只作为空间元数据）----
     scene_items: dict[str, dict[str, Any]] = {}
     for sc in scenes:
-        loc = _txt(getattr(sc, "asset_location", "")) or _txt(getattr(sc, "location", ""))
+        loc = _txt(getattr(sc, "location", "")) or _txt(getattr(sc, "asset_location", ""))
         if not loc:
             continue
         tod = _txt(getattr(sc, "time_of_day", ""))
@@ -608,7 +608,7 @@ async def _assets_for_episode(
                 subject_prompt_service.subject_id("character", _txt(cast.get("name")))
             )
     for scene in episode.scenes or []:
-        location = _txt(getattr(scene, "asset_location", "")) or _txt(scene.location)
+        location = _txt(scene.location) or _txt(getattr(scene, "asset_location", ""))
         if location:
             subject_ids.add(subject_prompt_service.subject_id("scene", location))
     for prop in episode.props_json or []:

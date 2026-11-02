@@ -154,7 +154,7 @@ def _scene_contract_from_rows(rows: list[tuple[int, ScriptScene]]) -> dict[str, 
 
 
 async def scene_spatial_contracts(session: Any, project_id: str) -> list[dict[str, Any]]:
-    """返回全项目每个场景的自动空间分析，供资产页展示和审阅。"""
+    """逐个原始场头返回空间分析，不再把子区域折叠成母场景一项。"""
     result = await session.execute(
         select(ScriptEpisode.episode_no, ScriptScene)
         .join(ScriptScene, ScriptScene.episode_id == ScriptEpisode.id)
@@ -164,7 +164,7 @@ async def scene_spatial_contracts(session: Any, project_id: str) -> list[dict[st
     )
     grouped: dict[str, list[tuple[int, ScriptScene]]] = {}
     for episode_no, scene in result.all():
-        location = (scene.asset_location or scene.location or "").strip()
+        location = (scene.location or scene.asset_location or "").strip()
         if location:
             grouped.setdefault(location, []).append((episode_no, scene))
     return [

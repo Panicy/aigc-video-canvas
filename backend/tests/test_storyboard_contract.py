@@ -43,14 +43,14 @@ def test_storyboard_agent_has_bounded_context_and_output() -> None:
     assert "## 七、故事板图" in brief
 
 
-def test_storyboard_uses_canonical_scene_asset_and_keeps_sub_zone() -> None:
+def test_storyboard_lists_authored_scene_and_keeps_parent_as_metadata() -> None:
     scene = SimpleNamespace(
         asset_location="公司办公区",
         asset_zone="体验厅",
         location="公司体验厅",
     )
-    assert _scene_asset_key(scene) == "公司办公区"
-    assert _scene_space_label(scene) == "公司办公区·体验厅"
+    assert _scene_asset_key(scene) == "公司体验厅"
+    assert _scene_space_label(scene) == "公司体验厅（所属空间 公司办公区）"
 
 
 def test_storyboard_source_includes_scene_asset_contract() -> None:

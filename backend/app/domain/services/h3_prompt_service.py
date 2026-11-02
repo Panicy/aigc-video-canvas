@@ -68,7 +68,7 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 16
+H3_COMPILER_REVISION = 17
 
 _REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video|Audio)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
@@ -98,7 +98,12 @@ _VISIBLE_AFTER_BLACKOUT_RE = re.compile(
 
 @lru_cache(maxsize=1)
 def _h3_skill_contract() -> str:
-    """Load the installed Lao Li H3 authority instead of impersonating it in one sentence."""
+    """Verify the installed skill and expose its Chinese runtime contract.
+
+    The upstream reference contains an English rewrite branch. This project deliberately disables that
+    branch: Lao Li's shot, continuity, asset and sound rules remain authoritative, while content prose is
+    emitted directly in Chinese.
+    """
     path = settings.skills_root / "short-drama-director" / "references" / "h3-adapter.md"
     try:
         text = path.read_text(encoding="utf-8")
@@ -108,7 +113,15 @@ def _h3_skill_contract() -> str:
     end = text.find("## 五、")
     if start < 0 or end <= start:
         raise RuntimeError("漫剧老李 h3-adapter.md 结构不完整")
-    return text[start:end].strip()
+    return """漫剧老李 H3 中文运行合同：
+1. 保留上游分镜的镜头数量、顺序、切点、动作相位、人物表演、原台词与段缝连续性，不扩写剧情。
+2. 每个镜头写清主体、构图、景别、机位、屏幕方向、动作变化、运镜、光线和物理声音。
+3. 人物、场景、道具、故事板、前段尾帧或视频、人物音色均按真实引用标签绑定；故事板只作动作相位与构图参考。
+4. 相邻镜头继承人物站位、身体姿态、视线、手位、持物、轴线、背景锚点与未完成动作。
+5. 固定门窗、楼梯、栏杆、家具、通道和光源保持同一空间结构，机位变化不改变物理布局。
+6. 环境音与物理音写入 overall_soundscape，配乐写入 non_diegetic_music，原台词逐字写入 <d>[Chinese] 原文</d>。
+7. 正文只写可见、可听的正向内容，不输出工作流名称、输入模式、载荷参数、内部规则、Markdown 或解释。
+8. 内容正文直接使用中文；仅字段名、引用标签、保留度标记、[Shot N]、At 00:SS.mmm 与 [Chinese] 保持协议格式。"""
 
 
 def _compile_extra_body(client: Any) -> dict[str, Any] | None:
@@ -412,6 +425,7 @@ def _clean_workflow_language(text: str) -> str:
         text,
         flags=re.I,
     )
+    value = re.sub(r"\b(?:Ref2VA|I2VA|FL2VA|L2VA)\b", "", value, flags=re.I)
     value = re.sub(r"\b(?:asset|character) plate\b", "character reference", value, flags=re.I)
     value = re.sub(r"\b(?:nine-grid )?scene plate\b", "scene reference", value, flags=re.I)
     value = re.sub(r"\bslot-compressed\b", "multi-view", value, flags=re.I)
@@ -773,13 +787,12 @@ def validate_fields(fields: dict[str, Any], *, mode: str, duration: int) -> list
             re.findall(r"\b[A-Za-z][\w'-]*\b", _strip_allowed_cjk(detail))
         )
         detail_min = max(80, round(duration / 15 * 280))
-        detail_max = max(420, round(duration / 15 * 560))
-        if detail_units < detail_min or detail_units > detail_max:
+        if detail_units < detail_min:
             issues.append(
                 {
                     "rule": "H5",
                     "severity": "fail",
-                    "message": f"detailed_description 需 {detail_min}~{detail_max} 个中英文信息单位，当前 {detail_units}",
+                    "message": f"detailed_description 至少需 {detail_min} 个中英文信息单位，当前 {detail_units}",
                 }
             )
 
@@ -879,9 +892,12 @@ async def _asset_manifest(
         )
     )
     for scene in scenes:
-        location = str(scene.asset_location or scene.location or "").strip()
+        location = str(scene.location or scene.asset_location or "").strip()
         if location:
             subject_names[subject_id("scene", location)] = location
+        mother = str(scene.asset_location or "").strip()
+        if mother:
+            subject_names.setdefault(subject_id("scene", mother), mother)
     output: list[dict[str, str]] = []
     if mode != "refs":
         for number, asset_id in enumerate([x for x in [first_frame_asset_id, last_frame_asset_id] if x], 1):
@@ -1233,75 +1249,31 @@ async def _compile_h3_prompt(
         "upstream_seven_segment_prompt": str(cached.get("compiled_text") or ""),
     }
     detail_word_min = max(80, round(duration / 15 * 280))
-    detail_word_max = max(420, round(duration / 15 * 560))
-    # Deterministic continuity/storyboard/voice bindings are added after model output. Reserve room
-    # so those required sentences do not push an otherwise valid response over H5's upper bound.
-    voice_binding_words = 18 * len([item for item in manifest if item.get("role") == "voice"])
-    detail_generation_max = max(detail_word_min, detail_word_max - 70 - voice_binding_words)
-    system = f"""You are executing the installed Manju Lao Li V7.4.26 MiniMax H3 adapter.
-The following excerpt is the runtime authority loaded from
-short-drama-director/references/h3-adapter.md. Apply it to the supplied locked storyboard; this is a
-P4 format conversion, so preserve the upstream action phases, performance, continuity, and dialogue.
+    system = f"""你是漫剧老李 V7.4.26 的 MiniMax H3 中文提示词编译器。
 
-<installed_skill_contract>
+<漫剧老李中文运行合同>
 {skill_contract}
-</installed_skill_contract>
+</漫剧老李中文运行合同>
 
-项目语言策略覆盖规范中的英文转译条款：不要把中文分镜翻译成英文。字段名、引用标签、
-保留度标记、[Shot N] 和 At 00:SS.mmm 时间码保持 H3 协议格式，其余正文直接使用中文。
+只输出一个严格 JSON 对象，字段仅限并按顺序排列：{json.dumps(required)}。
 
-Return one strict JSON object with these keys only, in this order: {json.dumps(required)}.
-
-Hard rules:
-- 所有视觉、动作、表演、场景、声音和音乐描述直接写中文，不做英文转译。原台词逐字写入 <d>[Chinese] 原文</d>。
-- 视觉正文的 [Shot 1] 不带时间码；后续镜头以 [Shot N] At 00:SS.mmm 开头，随后直接用中文写“镜头切至”。
-- Use shot_timeline as a locked editorial schedule. [Shot 1] starts at 0.000 without a timecode; every
-  later [Shot N] uses exactly its supplied start_seconds as At 00:SS.mmm. Do not merge, split, reorder,
-  retime, or omit shots. Cover every supplied shot and storyboard action phase without adding plot.
-  视觉正文目标为 {detail_word_min}-{detail_generation_max} 个中英文信息单位。
-- Treat every entry in shot_linkage_contract as a visible handoff. The preceding shot ends on its authored
-  state_after; the next shot opens from that same pose, position, gaze, hand-and-prop state, screen direction,
-  axis side, lighting, and unfinished action before advancing. Preserve a brief overlap of the action phase
-  across the cut. State the concrete end and opening conditions in the two adjacent shot blocks.
-- For Ref2VA, subject_definitions MUST be a JSON array of objects shaped
-  {{"label":"<Subject 1>","definition":"中文描述"}}. Labels may be <Subject N>, <Picture N>,
-  <Video N>, or <Audio N>. Return exactly one object for every
-  supplied label. Define the actual visible identity, appearance, environment, or storyboard purpose.
-- For Ref2VA, summary starts exactly with "[reference generation]", names every supplied reference
-  label, and states how those inputs combine into this target video.
-- For Ref2VA, retention_analysis MUST be a JSON array of objects shaped
-  {{"label":"<Subject 1>","scope":"appears in [Shot 1] and [Shot 2]",
-  "marker":"fully_preserved","detail":"中文描述"}}. Return exactly one object per supplied
-  label. marker is only fully_preserved, partially_preserved, attribute_transfer, or weak_reference.
-- For Ref2VA, detailed_description opens with 1-2 Chinese sentences defining the visual style and
-  how the references are used, before [Shot 1]. Each supplied label then appears in the actual shot
-  description where it controls identity, environment, composition, or action-phase planning.
-- [Shot 1] begins with a named <Subject N> and establishes initial composition, body orientation,
-  visible appearance, environment anchors, lighting direction, and the exact starting action state.
-  Every later shot specifies composition, screen direction, action change, camera path and speed,
-  lighting continuity, and precisely timed physical sound. Keep all labels exactly as supplied.
-- A storyboard sheet is weak_reference for action phases and composition, never a literal first frame.
-- Treat continuity_contract.effective_entrance_frame as the authoritative opening state. When a previous
-  segment exists, preserve its exit positions, facing directions, eyelines, hand occupancy, held props,
-  unfinished action, axis side, lighting, and background anchors until the new action visibly changes them.
-- A reference whose role is continuity is the previous segment's verified final frame. Use it in [Shot 1]
-  as the opening blocking and scene-geometry reference while character and scene subjects preserve identity.
-- A reference whose role is continuity_video is the previous segment video. Use only its ending motion
-  phase, camera side and path, timing, screen direction, and final physical state to enter [Shot 1].
-  Continue into the new action rather than replaying the previous clip; identity and environment remain
-  controlled by the supplied character and scene references. Treat its soundtrack as non-authoritative;
-  current source dialogue, assigned voice references, and overall_soundscape define the output audio.
-- A reference whose role is voice supplies the named character's voiceprint, speaking rate, breath
-  pattern, articulation, and emotional delivery. The spoken content is the exact new source dialogue
-  supplied in the matching shot; align lip movement and performance to that line.
-- Keep fixed doors, windows, stairs, railings, furniture, passages, and light sources in one spatial layout.
-  Camera angle changes may change visibility and left-right projection, but must not move or duplicate them.
-- Put physical/environment sounds only in overall_soundscape and music only in non_diegetic_music.
-- 始终输出 non_diegetic_music；本段没有画外配乐时填“无配乐”。
-- Keep readable visible action on screen through the segment. If the source ends on a blackout, place the
-  cut to black only within the final 0.35 seconds and put no visible event after full black; sound may continue.
-- Use positive visible descriptions. Do not emit negative instructions, @ anchors, workflow labels,
-  internal rules, markdown, explanations, or any key outside the required list."""
+执行规则：
+- 内容正文全程使用中文，不经过英文转译；协议字段名、引用标签、保留度标记、[Shot N]、At 00:SS.mmm 和 [Chinese] 保持原格式。
+- 原台词逐字写入 <d>[Chinese] 原文</d>；环境音与物理音只写入 overall_soundscape，配乐只写入 non_diegetic_music；没有配乐填“无配乐”。
+- [Shot 1] 不带时间码；后续镜头严格使用 shot_timeline 提供的切点，以 [Shot N] At 00:SS.mmm 开头并用中文写“镜头切至”。
+- 镜头数量、顺序、时长、动作相位、表演和剧情全部锁定，不合并、不拆分、不改序、不改时、不增写剧情。
+- 相邻镜头必须明确承接上一镜的终态：人物位置、姿态、视线、手位、持物、屏幕方向、轴线侧、光线、背景锚点和未完成动作。
+- subject_definitions 返回对象数组，每项结构为 {{"label":"<Subject 1>","definition":"中文描述"}}，真实定义每个输入引用。
+- summary 以 [reference generation] 开头，列出所有输入标签，并用中文说明这些素材如何共同生成本段。
+- retention_analysis 返回对象数组，每项包含 label、scope、marker、detail；marker 仅可使用合法保留度标记，其他内容写中文。
+- detailed_description 在 [Shot 1] 前用一至两句中文声明画面风格与引用方式，正文至少 {detail_word_min} 个中英文信息单位，不设上限。
+- 每个输入标签必须在实际受其控制的镜头中出现；故事板仅约束机位、主体站位、动作相位顺序和镜头流向。
+- 首镜写清具名主体、初始构图、身体朝向、外观、环境锚点、光线方向和动作起态；后续镜头补齐构图、屏幕方向、动作变化、运镜路径与速度、光线连续性和物理声音。
+- continuity_contract.effective_entrance_frame 是权威入口状态；上一段尾帧或视频只提供入口站位、空间结构、末尾动作相位、机位侧、运镜路径、节奏和屏幕方向。
+- 人物音频引用约束对应角色的新台词声纹、语速、呼吸、咬字和情绪表达。
+- 固定门窗、楼梯、栏杆、家具、通道与光源保持同一空间布局；视角改变只改变遮挡和投影关系。
+- 若原分镜以黑场收尾，黑场只放在最后 0.35 秒内，纯黑之后只允许声音继续。
+- 正文只写正向可见或可听内容；不得输出输入模式名、投喂操作、载荷参数、内部规则、@ 锚点、七段式栏名、Markdown 或解释。"""
     user = "直接把这个生成段编译成中文 H3 原生结构，只输出严格 JSON：\n" + json.dumps(source, ensure_ascii=False, indent=2)
     client = await agent_service._client_for(session, model)
     activity_log.record(

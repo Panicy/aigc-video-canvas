@@ -39,21 +39,25 @@ def _storyboard_video_safe(value: Any) -> bool:
 
 
 def _scene_asset_key(scene: ScriptScene | None) -> str:
-    """Return the canonical scene key used by subject anchors and assets."""
+    """Return the authored scene header used by subject anchors and assets."""
     if scene is None:
         return ""
-    return str(scene.asset_location or scene.location or "").strip()
+    return str(scene.location or scene.asset_location or "").strip()
 
 
 def _scene_space_label(scene: ScriptScene | None) -> str:
-    """Keep the mother scene and its playable sub-zone in spatial prompts."""
+    """Keep the authored scene name authoritative while retaining grouping as metadata."""
     if scene is None:
         return ""
-    mother = _scene_asset_key(scene)
+    location = _scene_asset_key(scene)
+    mother = str(scene.asset_location or "").strip()
     zone = str(scene.asset_zone or "").strip()
-    if mother and zone and zone not in mother:
-        return f"{mother}·{zone}"
-    return mother or str(scene.location or "").strip()
+    if mother and mother != location:
+        relation = f"所属空间 {mother}"
+        if zone and zone not in location:
+            relation += f"·{zone}"
+        return f"{location}（{relation}）"
+    return location
 
 
 # ---------------- 读 ----------------

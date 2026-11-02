@@ -145,6 +145,13 @@ def test_ref_prompt_accepts_chinese_h3_content_without_translation() -> None:
     assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5) == []
 
 
+def test_ref_prompt_does_not_reject_complete_chinese_detail_for_being_long() -> None:
+    fields = _valid_ref_fields()
+    fields["detailed_description"] += " 冷蓝侧光固定仓库空间与人物位置。" * 120
+
+    assert validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=15) == []
+
+
 def test_h3_gate_allows_chinese_but_rejects_seven_section_tokens() -> None:
     fields = _valid_ref_fields()
     fields["detailed_description"] += " 【站位声明】人物不要移动。"
@@ -438,6 +445,7 @@ def test_compiler_cleans_workflow_terms_and_duplicate_shot_labels() -> None:
     )
     cleaned = _dedupe_shot_labels(_clean_workflow_language(text))
     assert "9:16" not in cleaned
+    assert "Ref2VA" not in cleaned
     assert "24 FPS" not in cleaned
     assert "no visible event" not in cleaned
     assert cleaned.count("[Shot 2]") == 1
