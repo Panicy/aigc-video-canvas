@@ -71,7 +71,9 @@ _ACTION_MARK = re.compile(r"^\s*[▲△]\s*")
 _CONTINUITY_WORDS = ("连续", "接上", "同上")
 
 _TIME_WORDS = (
-    "次日清晨|次日早|翌日清晨|翌日早|凌晨|黎明|清晨|早晨|早上|上午|午前|中午|午后|下午|"
+    "次日清晨|次日上午|次日中午|次日下午|次日傍晚|次日夜|次日早|"
+    "翌日清晨|翌日上午|翌日中午|翌日下午|翌日傍晚|翌日夜|翌日早|"
+    "凌晨|黎明|清晨|早晨|早上|上午|午前|中午|午后|下午|"
     "傍晚|黄昏|日落|入夜|深夜|夜间|夜里|夜|日|白天|日中|稍后"
 )
 _TIME_RE = re.compile(_TIME_WORDS)
@@ -561,6 +563,7 @@ def parse_script_text(text: str) -> ParsedScript:
         # 加到台词行上（「▲ 阿青：今日只当见证。」）—— 那行其实是台词，
         # 先剥掉记号再判对话，否则台词被当成动作，角色表里就少一个人。
         s_body = _ACTION_MARK.sub("", s).strip() or s
+        had_action_mark = bool(_ACTION_MARK.match(s))
         m = _DIALOGUE.match(s_body)
         raw_speaker = m.group(1).strip() if m else ""
         if raw_speaker and re.search(r"[/／]", raw_speaker):
@@ -579,6 +582,9 @@ def parse_script_text(text: str) -> ParsedScript:
             and speaker not in _NON_SPEAKER
             and not _PROP_BOOK.search(speaker)
             and not is_narration
+            # 「▲ 当前阶段总分：……」这类带冒号的动作说明不是人物台词。
+            # 若模型误给台词加了 ▲，只放行此前已经作为说话人出现过的名字。
+            and (not had_action_mark or speaker in cast_counter)
         )
         if is_speaker and _MULTI_SPEAKER.match(speaker):
             speakers = [x.strip() for x in re.split(r"\s*/\s*", speaker) if x.strip()]

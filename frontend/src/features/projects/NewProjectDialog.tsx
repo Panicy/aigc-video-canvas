@@ -324,6 +324,11 @@ export default function NewProjectDialog({
           throw new Error(`项目已创建，但有分集导入失败：${result.failed.slice(0, 3).join('；')}`)
         }
         importedEpisodes = result.okNos.length
+        // 规则解析只负责忠实落正文；人物 / 母场景 / 关键道具随后由
+        // 漫剧老李 sd-asset-engine 在后台做三清单语义拆解。
+        void api.post(`/projects/${created.id}/asset-analysis`, {}).catch(() => {
+          /* 项目与正文已经创建成功；资产页可手动重试，不让模型配置阻断导入。 */
+        })
       }
       onCreated(created, { idea: idea.trim(), importedEpisodes })
     } catch (err) {

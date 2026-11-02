@@ -129,3 +129,32 @@ def test_parse_scene_time_range_from_round_trip_scene_head() -> None:
     assert (scene["source_start_s"], scene["source_end_s"]) == (15, 42)
     assert sum(beat["est_seconds"] for beat in scene["beats"]) == 27
 
+
+def test_action_label_with_colon_is_not_parsed_as_a_character() -> None:
+    parsed = parse_script_full(
+        """# 第1集｜计分
+
+### 01-1 内·茶室·日（0—30秒）
+周野：继续。
+▲ 当前阶段总分：周野161分，罗衡158分。
+▲ 两份响应同时亮开：结果一致。"""
+    )
+    episode = parsed.episodes[0].parsed
+
+    assert [item["name"] for item in episode.cast] == ["周野"]
+    actions = [beat["action"] for scene in episode.scenes for beat in scene["beats"] if beat["action"]]
+    assert actions == [
+        "当前阶段总分：周野161分，罗衡158分。",
+        "两份响应同时亮开：结果一致。",
+    ]
+
+
+def test_next_morning_is_time_not_part_of_location() -> None:
+    parsed = parse_script_full(
+        """# 第1集｜登门\n\n### 01-1 内·刘伯家·次日上午（0—30秒）\n▲ 刘伯开门。"""
+    )
+    scene = parsed.episodes[0].parsed.scenes[0]
+
+    assert scene["location"] == "刘伯家"
+    assert scene["time_of_day"] == "次日上午"
+

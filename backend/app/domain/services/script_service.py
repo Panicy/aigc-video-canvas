@@ -116,6 +116,9 @@ async def _upsert_scene(
     scene.source_end_s = max(0, int(payload.get("source_end_s") or 0))
     if scene.source_end_s <= scene.source_start_s:
         scene.source_start_s = scene.source_end_s = 0
+    scene.asset_location = str(payload.get("asset_location") or "")[:128]
+    scene.asset_zone = str(payload.get("asset_zone") or "")[:128]
+    scene.asset_description = str(payload.get("asset_description") or "")[:8000]
     scene.dramatic_goal = _require_text(payload.get("dramatic_goal"), "dramatic_goal")
     scene.power_geometry = _require_text(payload.get("power_geometry"), "power_geometry")
     if payload.get("asset_prompt") is not None:
@@ -374,7 +377,12 @@ async def subject_anchors(session: AsyncSession, project_id: str) -> dict[str, A
             if not isinstance(c, dict):
                 continue
             name = str(c.get("name") or "").strip()
-            if not name or name in c_seen:
+            if not name:
+                continue
+            if name in c_seen:
+                next(
+                    item for item in characters if item["name"] == name
+                )["episodes"].append(ep.episode_no)
                 continue
             c_seen.add(name)
             characters.append(
@@ -388,8 +396,13 @@ async def subject_anchors(session: AsyncSession, project_id: str) -> dict[str, A
                 }
             )
         for sc in ep.scenes:
-            loc = str(sc.location or "").strip()
-            if not loc or loc in s_seen:
+            loc = str(sc.asset_location or sc.location or "").strip()
+            if not loc:
+                continue
+            if loc in s_seen:
+                scene_item = next(item for item in scenes if item["location"] == loc)
+                if ep.episode_no not in scene_item["episodes"]:
+                    scene_item["episodes"].append(ep.episode_no)
                 continue
             s_seen.add(loc)
             scenes.append(
@@ -398,6 +411,7 @@ async def subject_anchors(session: AsyncSession, project_id: str) -> dict[str, A
                     "anchor": f"{SCENE_PREFIX}{len(scenes) + 1:03d}",
                     "int_ext": str(sc.int_ext or ""),
                     "time_of_day": str(sc.time_of_day or ""),
+                    "desc": str(sc.asset_description or ""),
                     "episodes": [ep.episode_no],
                 }
             )
@@ -405,7 +419,12 @@ async def subject_anchors(session: AsyncSession, project_id: str) -> dict[str, A
             if not isinstance(p, dict):
                 continue
             name = str(p.get("name") or "").strip()
-            if not name or name in p_seen:
+            if not name:
+                continue
+            if name in p_seen:
+                prop_item = next(item for item in props if item["name"] == name)
+                if ep.episode_no not in prop_item["episodes"]:
+                    prop_item["episodes"].append(ep.episode_no)
                 continue
             p_seen.add(name)
             props.append(

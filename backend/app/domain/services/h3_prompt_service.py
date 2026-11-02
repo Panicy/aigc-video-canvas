@@ -901,8 +901,9 @@ async def _asset_manifest(
         )
     )
     for scene in scenes:
-        if scene.location:
-            subject_names[subject_id("scene", scene.location)] = scene.location
+        location = str(scene.asset_location or scene.location or "").strip()
+        if location:
+            subject_names[subject_id("scene", location)] = location
     output: list[dict[str, str]] = []
     if mode != "refs":
         for number, asset_id in enumerate([x for x in [first_frame_asset_id, last_frame_asset_id] if x], 1):

@@ -69,6 +69,11 @@ class ScriptScene(Base, IdMixin, TimestampMixin):
     # 上传剧本场头里的权威时码，如（30—65秒）。0, 0 表示原文未提供。
     source_start_s: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     source_end_s: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # sd-asset-engine 语义拆解后的母场景与子区域。location 始终保留原剧本场头，
+    # asset_location 用于把「周记茶室 / 茶室门厅 / 茶室柜台」归到同一空间资产。
+    asset_location: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    asset_zone: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    asset_description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     dramatic_goal: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # 权力几何：谁在上位、谁被压迫，用空间表达
     power_geometry: Mapped[str] = mapped_column(Text, nullable=False, default="")

@@ -264,10 +264,20 @@ function SettingsOverview({
   voiceProfiles,
   onVoiceAssetsChanged,
   sceneContracts,
+  onAnalyzeAssets,
+  analyzingAssets,
 }: {
   projectId: string
   cast: (CastMember & { mentions: number })[]
-  scenes: { location: string; int_ext: string; time_of_day: string; eps: number[]; count: number }[]
+  scenes: {
+    location: string
+    int_ext: string
+    time_of_day: string
+    desc: string
+    zones: string[]
+    eps: number[]
+    count: number
+  }[]
   props: (PropItem & { eps: number[] })[]
   gen: ReturnType<typeof useGeneration>
   /** target_id → 已生成的设定图资产 */
@@ -291,6 +301,8 @@ function SettingsOverview({
   voiceProfiles: Record<string, { gender: VoiceGender; ageLabel: string }>
   onVoiceAssetsChanged: () => Promise<void>
   sceneContracts: Record<string, SceneSpatialContract>
+  onAnalyzeAssets?: () => void
+  analyzingAssets?: boolean
 }) {
   const [tab, setTab] = useState<'cast' | 'scene' | 'prop'>('cast')
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -317,7 +329,7 @@ function SettingsOverview({
     if (tab === 'cast') cast.forEach((c) => collect('character', c.name, c.desc ?? ''))
     else if (tab === 'scene')
       scenes.forEach((sc) =>
-        collect('scene', sc.location, [sc.int_ext, sc.time_of_day].filter(Boolean).join(' ')),
+        collect('scene', sc.location, sc.desc || [sc.int_ext, sc.time_of_day].filter(Boolean).join(' ')),
       )
     else props.forEach((p) => collect('prop', p.name, p.desc ?? ''))
     // 逐个触发（串行，避免并发烧额度）
@@ -385,6 +397,16 @@ function SettingsOverview({
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <h2 className="section-title">设定总览</h2>
         <span className="text-[11px] text-ink-faint">人物 · 场景 · 道具一并预览，可直接出设定图</span>
+        {onAnalyzeAssets && (
+          <button
+            className="btn-secondary ml-auto shrink-0"
+            onClick={onAnalyzeAssets}
+            disabled={analyzingAssets}
+            title="按漫剧老李 sd-asset-engine 重新提取人物、母场景与关键道具"
+          >
+            {analyzingAssets ? '智能体拆解中…' : '重新拆解三清单'}
+          </button>
+        )}
         <label className="ml-2 flex items-center gap-1 text-[11px] text-ink-faint">
           生图模型
           <select
@@ -538,7 +560,7 @@ function SettingsOverview({
             const contract = sceneContracts[sc.location]
             return (
             <div key={sc.location} className="card-flat flex flex-col gap-2 p-3">
-              {cell('scene', sc.location, [sc.int_ext, sc.time_of_day].filter(Boolean).join(' '))}
+              {cell('scene', sc.location, sc.desc || [sc.int_ext, sc.time_of_day].filter(Boolean).join(' '))}
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[13px] font-medium">{sc.location}</span>
@@ -547,9 +569,15 @@ function SettingsOverview({
                     {sc.time_of_day && <span className="tag">{sc.time_of_day}</span>}
                   </div>
                   <span className="ml-auto">
-                    {promptBtn('scene', sc.location, [sc.int_ext, sc.time_of_day].filter(Boolean).join(' '))}
+                    {promptBtn('scene', sc.location, sc.desc || [sc.int_ext, sc.time_of_day].filter(Boolean).join(' '))}
                   </span>
                 </div>
+                {!!sc.zones.length && (
+                  <p className="mt-1 text-[10.5px] leading-relaxed text-ink-dim">
+                    子区域：{sc.zones.join('、')}
+                  </p>
+                )}
+                {sc.desc && <p className="mt-1 text-[11px] leading-relaxed text-ink-dim">{sc.desc}</p>}
                 <div className="mt-1 font-mono text-[10px] text-ink-faint">
                   {sc.count} 场 · 第 {sc.eps.join('/')} 集
                 </div>
@@ -636,6 +664,8 @@ export default function ScriptReaderPage({
   /** 手动刷新闸门：+1 就强制重拉所有集的详情（设定总览/正文都靠它） */
   const [refreshTick, setRefreshTick] = useState(0)
   const [refreshingAll, setRefreshingAll] = useState(false)
+  /** 上传后或手动触发的漫剧老李三清单语义拆解 */
+  const [assetAnalyzing, setAssetAnalyzing] = useState(false)
   /** 运行日志面板开关 */
   const [activityOpen, setActivityOpen] = useState(false)
   /** 上次出图的提示词有没有走兜底（走兜底要明说） */
@@ -736,6 +766,53 @@ export default function ScriptReaderPage({
     void load()
   }, [load])
 
+  /** 项目创建后会自动启动三清单拆解；进入页面时恢复它的运行态。 */
+  useEffect(() => {
+    if (!active) return
+    let alive = true
+    void api
+      .get<{ running: boolean }>(`/projects/${id}/asset-analysis-status`)
+      .then((result) => {
+        if (alive) setAssetAnalyzing(result.running)
+      })
+      .catch(() => undefined)
+    return () => {
+      alive = false
+    }
+  }, [id, active])
+
+  /** 拆解完成后重拉剧集详情、锚点和空间合同，页面直接切到语义三清单。 */
+  useEffect(() => {
+    if (!assetAnalyzing || !active) return
+    let alive = true
+    const check = async () => {
+      const result = await api
+        .get<{ running: boolean }>(`/projects/${id}/asset-analysis-status`)
+        .catch(() => null)
+      if (!alive || !result || result.running) return
+      setAssetAnalyzing(false)
+      await load(true)
+      setRefreshTick((tick) => tick + 1)
+    }
+    const timer = window.setInterval(() => void check(), 2500)
+    return () => {
+      alive = false
+      window.clearInterval(timer)
+    }
+  }, [assetAnalyzing, active, id, load])
+
+  const analyzeAssets = async () => {
+    setError(null)
+    setAssetAnalyzing(true)
+    setActivityOpen(true)
+    try {
+      await api.post(`/projects/${id}/asset-analysis`, { model: gen.llmModel })
+    } catch (err) {
+      setAssetAnalyzing(false)
+      setError(err instanceof ApiError ? err.message : '资产拆解启动失败')
+    }
+  }
+
   /**
    * 大纲/正文都在后台跑：只要「有正文的集数」还没到计划集数，就每 4s 静默拉一次。
    * 注意不能用 episodes.length 判断 —— 大纲集也在 episodes 里，会误以为已经写完了。
@@ -820,7 +897,7 @@ export default function ScriptReaderPage({
     return () => {
       alive = false
     }
-  }, [id])
+  }, [id, refreshTick])
 
   const reloadVoiceAssets = useCallback(async () => {
     const result = await api.get<{ items: Asset[] }>(`/projects/${id}/assets?kind=audio&limit=200`)
@@ -1002,7 +1079,15 @@ export default function ScriptReaderPage({
     const castMap = new Map<string, CastMember & { mentions: number }>()
     const sceneMap = new Map<
       string,
-      { location: string; int_ext: string; time_of_day: string; eps: number[]; count: number }
+      {
+        location: string
+        int_ext: string
+        time_of_day: string
+        desc: string
+        zones: string[]
+        eps: number[]
+        count: number
+      }
     >()
     const propMap = new Map<string, PropItem & { eps: number[] }>()
     for (const e of episodes) {
@@ -1029,15 +1114,22 @@ export default function ScriptReaderPage({
       for (const sc of d.scenes ?? []) {
         // 占位地点（第 N 场）不进总览
         if (!sc.location || /^第 \d+ 场$/.test(sc.location)) continue
-        const ex = sceneMap.get(sc.location)
+        const location = sc.asset_location?.trim() || sc.location
+        const zone = sc.asset_zone?.trim()
+        const desc = sc.asset_description?.trim()
+        const ex = sceneMap.get(location)
         if (ex) {
           ex.count += 1
           if (!ex.eps.includes(e.episode_no)) ex.eps.push(e.episode_no)
+          if (zone && !ex.zones.includes(zone)) ex.zones.push(zone)
+          if (desc && !ex.desc) ex.desc = desc
         } else {
-          sceneMap.set(sc.location, {
-            location: sc.location,
+          sceneMap.set(location, {
+            location,
             int_ext: sc.int_ext,
             time_of_day: sc.time_of_day,
+            desc: desc || '',
+            zones: zone ? [zone] : [],
             eps: [e.episode_no],
             count: 1,
           })
@@ -1898,6 +1990,8 @@ export default function ScriptReaderPage({
               voiceProfiles={voiceProfiles}
               onVoiceAssetsChanged={reloadVoiceAssets}
               sceneContracts={sceneContracts}
+              onAnalyzeAssets={() => void analyzeAssets()}
+              analyzingAssets={assetAnalyzing}
             />
 
             {/* 全本连续滚动：集 → 场 → 节拍 */}

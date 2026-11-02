@@ -138,6 +138,9 @@ export type Scene = {
   int_ext: string
   source_start_s: number
   source_end_s: number
+  asset_location: string
+  asset_zone: string
+  asset_description: string
   dramatic_goal: string
   power_geometry: string
   characters: string[]
@@ -282,6 +285,7 @@ export type SubjectAnchors = {
     anchor: string
     int_ext: string
     time_of_day: string
+    desc: string
     episodes: number[]
   }[]
   props: {

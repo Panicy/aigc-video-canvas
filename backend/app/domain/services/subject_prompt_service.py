@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
@@ -120,7 +120,14 @@ def _scene_contract_from_rows(rows: list[tuple[int, ScriptScene]]) -> dict[str, 
     for episode_no, scene in rows:
         if episode_no not in episodes:
             episodes.append(episode_no)
-        for item in (scene.int_ext, scene.time_of_day, scene.dramatic_goal, scene.power_geometry):
+        for item in (
+            scene.int_ext,
+            scene.time_of_day,
+            getattr(scene, "asset_zone", ""),
+            getattr(scene, "asset_description", ""),
+            scene.dramatic_goal,
+            scene.power_geometry,
+        ):
             value = (item or "").strip()
             if value and value not in context:
                 context.append(value)
@@ -157,7 +164,7 @@ async def scene_spatial_contracts(session: Any, project_id: str) -> list[dict[st
     )
     grouped: dict[str, list[tuple[int, ScriptScene]]] = {}
     for episode_no, scene in result.all():
-        location = (scene.location or "").strip()
+        location = (scene.asset_location or scene.location or "").strip()
         if location:
             grouped.setdefault(location, []).append((episode_no, scene))
     return [
@@ -177,7 +184,13 @@ async def _scene_description_from_script(
     rows = await session.execute(
         select(ScriptEpisode.episode_no, ScriptScene)
         .join(ScriptScene, ScriptScene.episode_id == ScriptEpisode.id)
-        .where(ScriptEpisode.project_id == project_id, ScriptScene.location == location)
+        .where(
+            ScriptEpisode.project_id == project_id,
+            or_(
+                ScriptScene.asset_location == location,
+                ScriptScene.location == location,
+            ),
+        )
         .order_by(ScriptEpisode.episode_no, ScriptScene.scene_no)
         .options(selectinload(ScriptScene.beats))
     )

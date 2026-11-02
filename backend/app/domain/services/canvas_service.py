@@ -478,37 +478,44 @@ def collect_settings(
             }
         )
 
-    # ---- 场景（按 location 去重，用第一次出现的时刻/内外景做描述）----
-    seen_loc: set[str] = set()
+    # ---- 场景（按资产智能体给出的母场景归并；未拆解时退回原场头）----
+    scene_items: dict[str, dict[str, Any]] = {}
     for sc in scenes:
-        loc = _txt(getattr(sc, "location", ""))
-        if not loc or loc in seen_loc:
+        loc = _txt(getattr(sc, "asset_location", "")) or _txt(getattr(sc, "location", ""))
+        if not loc:
             continue
-        seen_loc.add(loc)
         tod = _txt(getattr(sc, "time_of_day", ""))
         ie = _txt(getattr(sc, "int_ext", ""))
         goal = _txt(getattr(sc, "dramatic_goal", ""))
+        hit = [str(seg.id) for seg in segments if str(seg.scene_id) == str(sc.id)]
+        current = scene_items.get(loc)
+        if current is not None:
+            current["segments"] = _dedupe([*current["segments"], *hit])
+            continue
         bits = [loc]
         if tod:
             bits.append(tod)
         if ie:
             bits.append(ie)
         prompt = _txt(getattr(sc, "asset_prompt", ""))
+        description = _txt(getattr(sc, "asset_description", ""))
         if not prompt:
-            prompt = "，".join(bits) + "。"
+            prompt = (description + "。") if description else ("，".join(bits) + "。")
             if goal:
                 prompt += f"{goal}。"
             prompt += "电影感场景概念图，环境空镜，不出现人物，无文字"
-        hit = [str(seg.id) for seg in segments if str(seg.scene_id) == str(sc.id)]
+        scene_items[loc] = {"segments": hit, "prompt": prompt}
+
+    for loc, scene_item in scene_items.items():
         items.append(
             {
                 "key": f"scene:{loc}",
                 "kind": "scene",
                 "title": f"场景 · {loc}",
-                "segments": hit,
+                "segments": scene_item["segments"],
                 "data": {
                     "title": f"场景 · {loc}",
-                    "prompt": prompt,
+                    "prompt": scene_item["prompt"],
                     "aspect_ratio": "16:9",
                     "model": "gpt-image-2.5",
                     "status": "idle",
@@ -601,8 +608,9 @@ async def _assets_for_episode(
                 subject_prompt_service.subject_id("character", _txt(cast.get("name")))
             )
     for scene in episode.scenes or []:
-        if _txt(scene.location):
-            subject_ids.add(subject_prompt_service.subject_id("scene", _txt(scene.location)))
+        location = _txt(getattr(scene, "asset_location", "")) or _txt(scene.location)
+        if location:
+            subject_ids.add(subject_prompt_service.subject_id("scene", location))
     for prop in episode.props_json or []:
         if isinstance(prop, dict) and _txt(prop.get("name")):
             subject_ids.add(
@@ -1525,6 +1533,9 @@ def _legacy_episode_payload(episode: ScriptEpisode, content: str) -> dict[str, A
                 "int_ext": getattr(old, "int_ext", "内景") or "内景",
                 "dramatic_goal": getattr(old, "dramatic_goal", "") or "",
                 "power_geometry": getattr(old, "power_geometry", "") or "",
+                "asset_location": getattr(old, "asset_location", "") or "",
+                "asset_zone": getattr(old, "asset_zone", "") or "",
+                "asset_description": getattr(old, "asset_description", "") or "",
                 "asset_prompt": getattr(old, "asset_prompt", "") or "",
                 "characters": list(getattr(old, "characters_json", None) or []),
                 "beats": [],
@@ -1594,6 +1605,11 @@ def _episode_payload_from_canvas(
         scene["beats"] = beats
         scene["dramatic_goal"] = dramatic_goal or getattr(old, "dramatic_goal", "")
         scene["power_geometry"] = str(scene.get("power_geometry") or getattr(old, "power_geometry", ""))
+        scene["asset_location"] = str(scene.get("asset_location") or getattr(old, "asset_location", ""))
+        scene["asset_zone"] = str(scene.get("asset_zone") or getattr(old, "asset_zone", ""))
+        scene["asset_description"] = str(
+            scene.get("asset_description") or getattr(old, "asset_description", "")
+        )
         scene["asset_prompt"] = str(scene.get("asset_prompt") or getattr(old, "asset_prompt", ""))
         scene["status"] = str(scene.get("status") or getattr(old, "status", "draft"))
         scene["characters"] = list(

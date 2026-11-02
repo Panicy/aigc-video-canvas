@@ -22,7 +22,7 @@ from app.domain.schemas.project import (
     SubjectPromptOut,
     WriteScriptIn,
 )
-from app.domain.services import agent_service, canvas_service, project_service
+from app.domain.services import agent_service, asset_analysis_service, canvas_service, project_service
 from app.domain.services import subject_prompt_service
 from app.logging import get_logger
 
@@ -42,12 +42,39 @@ _WRITING: set[str] = set()
 # “正在写第几集 / 哪几集正在等待补跑”。任务结束后保留最后结果，
 # 下一轮写作开始时再覆盖，避免失败集瞬间退回成看不出原因的普通“大纲”。
 _SCRIPT_PROGRESS: dict[str, dict[str, Any]] = {}
+# 上传剧本后的 sd-asset-engine 三清单拆解独立运行，不阻塞项目创建和正文阅读。
+_ASSET_ANALYZING: set[str] = set()
 
 
 def _spawn(coro: Any) -> None:
     task = asyncio.create_task(coro)
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+async def _analyze_assets(user_id: str, project_id: str, model: str | None) -> None:
+    from app.domain.services import activity_log
+
+    token = activity_log.project_id_var.set(project_id)
+    try:
+        async with session_scope() as session:
+            await project_service.get_project(session, user_id, project_id)
+            await asset_analysis_service.analyze_project_assets(
+                session, project_id=project_id, model=model
+            )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("资产三清单拆解失败 project=%s: %s", project_id, exc)
+        activity_log.record(
+            "asset",
+            "漫剧老李三清单失败",
+            str(exc)[:300],
+            status="fail",
+            project_id=project_id,
+            meta={"skill": "sd-asset-engine", "model": model or "default"},
+        )
+    finally:
+        activity_log.project_id_var.reset(token)
+        _ASSET_ANALYZING.discard(project_id)
 
 
 def estimate_script_seconds(text: str) -> int:
@@ -1183,6 +1210,36 @@ async def build_subject_prompt(
     finally:
         activity_log.project_id_var.reset(activity_token)
     return SubjectPromptOut(prompt=prompt, source=source, fallback_reason=reason)
+
+
+@router.post("/projects/{project_id}/asset-analysis", status_code=202)
+async def analyze_project_assets(
+    project_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """后台执行 sd-asset-engine Step 1~3，生成角色/母场景/关键道具三清单。"""
+    await project_service.get_project(session, user.id, project_id)
+    if project_id in _ASSET_ANALYZING:
+        return {"started": False, "running": True, "message": "资产智能体正在拆解"}
+    model = str((payload or {}).get("model") or "").strip() or None
+    _ASSET_ANALYZING.add(project_id)
+    _spawn(_analyze_assets(user.id, project_id, model))
+    return {
+        "started": True,
+        "running": True,
+        "message": "已启动漫剧老李三清单拆解",
+        "skill": "sd-asset-engine",
+    }
+
+
+@router.get("/projects/{project_id}/asset-analysis-status")
+async def asset_analysis_status(
+    project_id: str, user: CurrentUser, session: SessionDep
+) -> dict[str, Any]:
+    await project_service.get_project(session, user.id, project_id)
+    return {"running": project_id in _ASSET_ANALYZING, "skill": "sd-asset-engine"}
 
 
 @router.get("/projects/{project_id}", response_model=ProjectOut)
