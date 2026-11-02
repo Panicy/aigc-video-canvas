@@ -57,6 +57,18 @@ def test_storyboard_json_repairs_panel_array_closed_with_object_brace() -> None:
     assert board["entrance_frame"]["axis"] == "左右"
 
 
+def test_storyboard_json_repairs_missing_segment_closer_at_document_tail() -> None:
+    value = _json_object(
+        '{"segments":[{"storyboard":{"exit_frame":{'
+        '"axis":"麻将桌与门边之间。",'
+        '"unfinished_action":"段成话未说完，规则争议悬而未决。"'
+        '}}]}'
+    )
+    exit_frame = value["segments"][0]["storyboard"]["exit_frame"]
+    assert exit_frame["axis"] == "麻将桌与门边之间。"
+    assert exit_frame["unfinished_action"].startswith("段成话未说完")
+
+
 def test_storyboard_panel_global_shot_number_is_mapped_to_segment_local_number() -> None:
     assert _panel_shot_ref(2, shot_count=3, shot_offset=4) == 2
     assert _panel_shot_ref(5, shot_count=3, shot_offset=4) == 1

@@ -204,7 +204,29 @@ def _repair_missing_json_commas(text: str, *, limit: int = 12) -> tuple[str, lis
                 if stack:
                     expected = "}" if stack[-1] == "{" else "]"
                     if token != expected:
-                        candidate = candidate[: exc.pos] + expected + candidate[exc.pos + 1 :]
+                        target = "[" if token == "]" else "{"
+                        following = exc.pos + 1
+                        while following < len(candidate) and candidate[following].isspace():
+                            following += 1
+                        if following < len(candidate) and candidate[following] == ",":
+                            # A comma means the next member still belongs to
+                            # the current container: this closer itself was
+                            # mistyped (``}`` instead of ``]`` or vice versa).
+                            candidate = candidate[: exc.pos] + expected + candidate[exc.pos + 1 :]
+                        elif target in stack:
+                            # The model often emits a valid outer closer while
+                            # forgetting one or more inner closers, for example
+                            # ``... exit_frame }} ] }`` with the segment ``}``
+                            # missing. Keep the outer token and close only the
+                            # containers nested inside its matching opener.
+                            target_index = len(stack) - 1 - stack[::-1].index(target)
+                            missing = "".join(
+                                "}" if opener == "{" else "]"
+                                for opener in reversed(stack[target_index + 1 :])
+                            )
+                            candidate = candidate[: exc.pos] + missing + candidate[exc.pos :]
+                        else:
+                            candidate = candidate[: exc.pos] + expected + candidate[exc.pos + 1 :]
                         repaired_at.append(exc.pos)
                         continue
             if token not in {'"', "{", "["}:
