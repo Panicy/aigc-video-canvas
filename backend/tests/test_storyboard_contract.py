@@ -6,6 +6,7 @@ from app.domain.services.storyboard_writer_service import (
     MAX_OUTPUT_TOKENS,
     _close_truncated_json,
     _json_object,
+    _panel_shot_ref,
     build_skill_brief,
     _duration_plan,
     _route_panel_minimum,
@@ -43,6 +44,23 @@ def test_storyboard_json_repairs_missing_member_and_array_commas() -> None:
     )
     assert value["scene_plan"]["axis"] == "左到右"
     assert [item["beat_start"] for item in value["segments"][0]["shots"]] == [1, 2]
+
+
+def test_storyboard_json_repairs_panel_array_closed_with_object_brace() -> None:
+    value = _json_object(
+        '{"segments":[{"storyboard":{"panels":['
+        '{"phase":"出口","asset_refs":["图CHR-段成"]}}'
+        ',"entrance_frame":{"axis":"左右"}}}]}'
+    )
+    board = value["segments"][0]["storyboard"]
+    assert board["panels"][0]["phase"] == "出口"
+    assert board["entrance_frame"]["axis"] == "左右"
+
+
+def test_storyboard_panel_global_shot_number_is_mapped_to_segment_local_number() -> None:
+    assert _panel_shot_ref(2, shot_count=3, shot_offset=4) == 2
+    assert _panel_shot_ref(5, shot_count=3, shot_offset=4) == 1
+    assert _panel_shot_ref(8, shot_count=3, shot_offset=4) == 0
 
 
 def test_storyboard_json_does_not_hide_non_delimiter_damage() -> None:

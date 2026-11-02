@@ -109,11 +109,36 @@ def build_skill_brief(route: str = "drama") -> str:
 
 
 def _repair_missing_json_commas(text: str, *, limit: int = 12) -> tuple[str, list[int]]:
-    """修复模型长 JSON 中常见的相邻成员/数组项漏逗号。
+    """修复模型长 JSON 中常见的漏逗号与 ``]``/``}`` 误写。
 
-    只响应 ``Expecting ',' delimiter``，并且下一个 token 必须是字符串、对象或数组；
+    只响应 ``Expecting ',' delimiter``；括号替换必须与当前词法容器严格匹配。
     修复后仍由标准 ``json.loads`` 完整验证，绝不绕过后续分镜合同。
     """
+
+    def container_stack(value: str, stop: int) -> list[str]:
+        stack: list[str] = []
+        in_string = False
+        escaped = False
+        pairs = {"}": "{", "]": "["}
+        for char in value[:stop]:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char in "[{":
+                stack.append(char)
+            elif char in "]}":
+                if not stack or stack[-1] != pairs[char]:
+                    return []
+                stack.pop()
+        return stack
+
     candidate = re.sub(r",\s*([}\]])", r"\1", text)
     repaired_at: list[int] = []
     for _ in range(limit):
@@ -124,6 +149,14 @@ def _repair_missing_json_commas(text: str, *, limit: int = 12) -> tuple[str, lis
             if exc.msg != "Expecting ',' delimiter" or exc.pos >= len(candidate):
                 return candidate, []
             token = candidate[exc.pos]
+            if token in "]}":
+                stack = container_stack(candidate, exc.pos)
+                if stack:
+                    expected = "}" if stack[-1] == "{" else "]"
+                    if token != expected:
+                        candidate = candidate[: exc.pos] + expected + candidate[exc.pos + 1 :]
+                        repaired_at.append(exc.pos)
+                        continue
             if token not in {'"', "{", "["}:
                 return candidate, []
             previous = exc.pos - 1
@@ -227,6 +260,16 @@ def _panel_camera(shot: dict[str, Any]) -> str:
         )
         if value
     )
+
+
+def _panel_shot_ref(value: Any, *, shot_count: int, shot_offset: int) -> int:
+    """接受段内镜号，也兼容模型偶尔输出的全场累计镜号。"""
+    ref = _int(value)
+    if 1 <= ref <= shot_count:
+        return ref
+    if shot_offset < ref <= shot_offset + shot_count:
+        return ref - shot_offset
+    return 0
 
 
 def _compile_clean_grid_prompt(
@@ -400,6 +443,7 @@ def _validate_and_normalize(
     payloads: list[dict[str, Any]] = []
     output_dialogues: list[str] = []
     previous_exit: dict[str, Any] | None = None
+    shot_offset = 0
 
     for segment_no, raw_seg in enumerate(raw_segments, start=1):
         if not isinstance(raw_seg, dict):
@@ -521,9 +565,17 @@ def _validate_and_normalize(
                 raise ValueError(f"段{segment_no} 面板{panel_no} 缺少动作相位、镜头信息、站位或资产引用")
             expected_panel_id = f"段{segment_no}-P{panel_no}"
             panel["panel_id"] = expected_panel_id
-            shot_ref = _int(panel.get("shot_no"))
-            if shot_ref <= 0 or shot_ref > len(shots):
-                raise ValueError(f"段{segment_no} 面板{panel_no} 引用了不存在的镜头 {shot_ref}")
+            raw_shot_ref = _int(panel.get("shot_no"))
+            shot_ref = _panel_shot_ref(
+                raw_shot_ref,
+                shot_count=len(shots),
+                shot_offset=shot_offset,
+            )
+            if shot_ref <= 0:
+                raise ValueError(
+                    f"段{segment_no} 面板{panel_no} 引用了不存在的镜头 {raw_shot_ref}"
+                )
+            panel["shot_no"] = shot_ref
             if not isinstance(panel.get("asset_refs"), list):
                 raise ValueError(f"段{segment_no} 面板{panel_no} 的资产引用必须是数组")
             panel["camera"] = _panel_camera(shots[shot_ref - 1])
@@ -599,6 +651,7 @@ def _validate_and_normalize(
             }
         )
         previous_exit = exit_frame
+        shot_offset += len(shots)
 
     if sorted(covered) != expected or len(covered) != len(expected):
         missing = sorted(set(expected) - set(covered))
@@ -784,7 +837,7 @@ async def design_scene(
                 activity_log.record(
                     "storyboard",
                     f"自动修复模型 JSON · 第{episode.episode_no}集第{scene.scene_no}场",
-                    f"本地补齐 {len(json_repairs)} 处缺失逗号，不追加模型调用",
+                    f"本地修复 {len(json_repairs)} 处 JSON 分隔符或括号，不追加模型调用",
                     status="info",
                     meta={
                         "episode_no": episode.episode_no,
