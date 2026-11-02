@@ -100,6 +100,10 @@ export function ImageLightbox({
   busy,
   progress,
   statusLabel,
+  title = '分镜图',
+  reviewStatus,
+  onConfirm,
+  confirming,
 }: {
   task: GenerationTask
   onClose: () => void
@@ -107,6 +111,10 @@ export function ImageLightbox({
   busy?: boolean
   progress?: number
   statusLabel?: string
+  title?: string
+  reviewStatus?: 'pending' | 'confirmed' | 'superseded' | null
+  onConfirm?: () => void
+  confirming?: boolean
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -132,7 +140,7 @@ export function ImageLightbox({
           {task.asset_url ? (
             <img
               src={task.asset_url}
-              alt="分镜图"
+              alt={title}
               className="max-h-[78vh] max-w-full rounded object-contain"
             />
           ) : (
@@ -151,7 +159,20 @@ export function ImageLightbox({
 
         <aside className="flex w-72 shrink-0 flex-col border-l border-border">
           <div className="flex items-center justify-between border-b border-border px-3 py-2">
-            <span className="text-xs font-medium text-ink">分镜图</span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-ink">{title}</span>
+              {reviewStatus && (
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[9px] ${
+                    reviewStatus === 'confirmed'
+                      ? 'bg-ok/15 text-ok'
+                      : 'bg-warn/15 text-warn'
+                  }`}
+                >
+                  {reviewStatus === 'confirmed' ? '已确认采用' : '待确认'}
+                </span>
+              )}
+            </div>
             <button
               onClick={onClose}
               className="rounded px-1.5 text-ink-faint hover:bg-surface-2 hover:text-ink"
@@ -191,15 +212,26 @@ export function ImageLightbox({
           </div>
 
           <div className="border-t border-border p-3">
+            {onConfirm && reviewStatus !== 'confirmed' && (
+              <button
+                onClick={onConfirm}
+                disabled={busy || confirming}
+                className="btn-primary mb-2 w-full text-xs disabled:opacity-50"
+              >
+                {confirming ? '确认中…' : '确认采用'}
+              </button>
+            )}
             <button
               onClick={onRegenerate}
               disabled={busy}
-              className="btn-primary w-full text-xs disabled:opacity-50"
+              className={`${onConfirm ? 'btn-secondary' : 'btn-primary'} w-full text-xs disabled:opacity-50`}
             >
               {busy ? `${statusLabel || '生成中'}${typeof progress === 'number' ? ` ${progress}%` : '…'}` : '重新生成'}
             </button>
             <p className="mt-2 text-[10px] leading-relaxed text-ink-faint">
-              重新生成会再扣一次积分，旧图仍留在资产库。
+              {onConfirm
+                ? '确认后才会作为分镜、画布和 H3 的正式参考。重新生成会再扣一次积分。'
+                : '重新生成会再扣一次积分，旧图仍留在资产库。'}
             </p>
           </div>
         </aside>

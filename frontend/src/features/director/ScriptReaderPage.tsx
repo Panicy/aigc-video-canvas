@@ -14,6 +14,7 @@ import type {
   SubjectAnchors,
 } from '@/api/types'
 import {
+  SUBJECT_LABEL,
   SUBJECT_ROLE,
   SubjectImageCell,
   subjectAnchor,
@@ -373,6 +374,7 @@ function SettingsOverview({
           busyLabel={busyLabel}
           progress={isTaskRunning ? task.progress ?? 0 : undefined}
           error={gen.errors[`subject-${sid}`]}
+          reviewStatus={assets[sid]?.review_status}
           onGenerate={() => onGenerate(kind, name, desc)}
           onPreview={(a) => onPreview(a, kind, name, desc)}
         />
@@ -701,6 +703,7 @@ export default function ScriptReaderPage({
   const epRefs = useRef<Map<number, HTMLElement>>(new Map())
   /** 已生成的设定图：target_id(稳定 id) → 资产 */
   const [subjectAssets, setSubjectAssets] = useState<Record<string, Asset>>({})
+  const [confirmingSubject, setConfirmingSubject] = useState<string | null>(null)
   /** 正在按技能模板写提示词的设定项（target_id） */
   const [promptBusy, setPromptBusy] = useState<string | null>(null)
   /** 全剧设定锚点表（@CHR-001 / @SCN-001 / @PRP-001）—— 与七段式同码 */
@@ -997,6 +1000,24 @@ export default function ScriptReaderPage({
     desc: string,
   ) => setSubjectPreview({ asset, kind, name, desc })
 
+  /** 只有人工确认后，这张设定图才能进入画布、分镜和 H3 参考链。 */
+  const confirmSubject = async (asset: Asset) => {
+    if (!asset.target_id || confirmingSubject === asset.id) return
+    setConfirmingSubject(asset.id)
+    setError(null)
+    try {
+      const confirmed = await api.post<Asset>(`/assets/${asset.id}/confirm`, {})
+      setSubjectAssets((prev) => ({ ...prev, [confirmed.target_id!]: confirmed }))
+      setSubjectPreview((prev) =>
+        prev && prev.asset.id === confirmed.id ? { ...prev, asset: confirmed } : prev,
+      )
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '设定图确认失败')
+    } finally {
+      setConfirmingSubject(null)
+    }
+  }
+
   /** 只看提示词：走同一个 subject-prompt 接口，不花出图额度 */
   const showPrompt = async (kind: SubjectKind, name: string, desc: string) => {
     setPromptView({ kind, name, desc, text: '', source: '', reason: '', busy: true })
@@ -1241,14 +1262,18 @@ export default function ScriptReaderPage({
         if (!a || !alive || !a.target_id) continue
         const meta = subjectMeta.get(a.target_id)
         if (meta) {
-          await api
-            .patch(`/assets/${a.id}/target`, {
+          const bound = await api
+            .patch<Asset>(`/assets/${a.id}/target`, {
               target_kind: 'subject',
               target_id: a.target_id,
               role: SUBJECT_ROLE[meta.kind],
               anchor_code: meta.anchor,
             })
             .catch(() => null)
+          if (bound) {
+            setSubjectAssets((prev) => ({ ...prev, [a.target_id!]: bound }))
+            continue
+          }
         }
         setSubjectAssets((prev) => ({ ...prev, [a.target_id!]: a }))
       }
@@ -2242,6 +2267,18 @@ export default function ScriptReaderPage({
               ? '提交中'
               : generationStatusLabel(subjectPreviewTask)
           }
+          title={`${SUBJECT_LABEL[subjectPreview.kind]}设定图 · ${subjectPreview.name}`}
+          reviewStatus={
+            subjectPreview.asset.source === 'generated'
+              ? subjectPreview.asset.review_status
+              : 'confirmed'
+          }
+          onConfirm={
+            subjectPreview.asset.source === 'generated'
+              ? () => void confirmSubject(subjectPreview.asset)
+              : undefined
+          }
+          confirming={confirmingSubject === subjectPreview.asset.id}
         />
       )}
 

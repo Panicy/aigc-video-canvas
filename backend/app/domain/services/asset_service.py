@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.db.base import utcnow
 from app.domain.models.asset import Asset
 from app.domain.models.user import AppUser
 from app.domain.services import project_service
@@ -54,6 +55,38 @@ ROLES = {
     "seam",
     "other",
 }
+
+SUBJECT_REVIEW_PENDING = "pending"
+SUBJECT_REVIEW_CONFIRMED = "confirmed"
+SUBJECT_REVIEW_SUPERSEDED = "superseded"
+
+
+def subject_review_status(asset: Asset) -> str | None:
+    """设定图的人工确认状态。
+
+    旧版已生成设定图没有 review_status，按「待确认」处理，
+    避免历史误图继续被画布、分镜或 H3 当成正式参考。
+    """
+    if (
+        asset.kind != "image"
+        or asset.target_kind != "subject"
+        or asset.source != "generated"
+    ):
+        return None
+    value = str((asset.meta_json or {}).get("review_status") or "").strip().lower()
+    if value in {
+        SUBJECT_REVIEW_PENDING,
+        SUBJECT_REVIEW_CONFIRMED,
+        SUBJECT_REVIEW_SUPERSEDED,
+    }:
+        return value
+    return SUBJECT_REVIEW_PENDING
+
+
+def is_confirmed_subject_asset(asset: Asset) -> bool:
+    """非设定素材不受此门限；设定图只有人工确认后才可投入生产。"""
+    status = subject_review_status(asset)
+    return status is None or status == SUBJECT_REVIEW_CONFIRMED
 
 
 def kind_of(mime: str, filename: str = "") -> str:
@@ -162,6 +195,9 @@ async def register_generated(
     meta: dict[str, Any] | None = None,
 ) -> Asset:
     """生成物落盘后登记。调用方负责 commit。"""
+    asset_meta = dict(meta or {})
+    if kind == "image" and target_kind == "subject":
+        asset_meta["review_status"] = SUBJECT_REVIEW_PENDING
     asset = Asset(
         id=asset_id,
         project_id=project_id,
@@ -183,7 +219,7 @@ async def register_generated(
         task_id=task_id,
         remote_url=remote_url[:1024] if remote_url else None,
         remote_expires_at=remote_expires_at,
-        meta_json=meta,
+        meta_json=asset_meta,
     )
     session.add(asset)
     return asset
@@ -264,6 +300,60 @@ async def bind_target(
     return asset
 
 
+async def confirm_subject_asset(
+    session: AsyncSession,
+    owner: AppUser,
+    asset_id: str,
+) -> Asset:
+    """确认一张设定图为该人物/场景/道具当前正式参考。
+
+    同一 target 只保留一张 confirmed；旧版降为 superseded，
+    仍保留在资产库中供回看。
+    """
+    asset = await get_owned_asset(session, owner, asset_id)
+    if (
+        asset.kind != "image"
+        or asset.source != "generated"
+        or asset.target_kind != "subject"
+        or not asset.target_id
+    ):
+        raise ValidationError(
+            "只有人物、场景和道具设定图需要确认",
+            code="subject_confirmation_not_applicable",
+        )
+
+    others = list(
+        await session.scalars(
+            select(Asset).where(
+                Asset.project_id == asset.project_id,
+                Asset.kind == "image",
+                Asset.target_kind == "subject",
+                Asset.target_id == asset.target_id,
+                Asset.status == "ready",
+                Asset.id != asset.id,
+            )
+        )
+    )
+    for previous in others:
+        if subject_review_status(previous) == SUBJECT_REVIEW_CONFIRMED:
+            previous.meta_json = {
+                **(previous.meta_json or {}),
+                "review_status": SUBJECT_REVIEW_SUPERSEDED,
+                "superseded_at": utcnow().isoformat(),
+                "superseded_by": asset.id,
+            }
+
+    asset.meta_json = {
+        **(asset.meta_json or {}),
+        "review_status": SUBJECT_REVIEW_CONFIRMED,
+        "confirmed_at": utcnow().isoformat(),
+        "confirmed_by": owner.id,
+    }
+    await session.commit()
+    await session.refresh(asset)
+    return asset
+
+
 async def storage_state(session: AsyncSession, project_id: str) -> dict[str, Any]:
     total_bytes = await session.scalar(
         select(func.coalesce(func.sum(Asset.bytes), 0)).where(
@@ -323,6 +413,7 @@ def asset_out(asset: Asset, *, with_urls: bool = True) -> dict[str, Any]:
         "url": raw,
         "thumb_url": thumb,
         "meta": asset.meta_json or {},
+        "review_status": subject_review_status(asset),
         "created_at": asset.created_at.isoformat(),
     }
 

@@ -146,6 +146,7 @@ export function SubjectImageCell({
   busyLabel = '出图中',
   progress,
   error,
+  reviewStatus,
   onGenerate,
   onPreview,
 }: {
@@ -158,47 +159,67 @@ export function SubjectImageCell({
   progress?: number
   /** 该卡片最近的出图失败信息（按 target_id 维护），空则无 */
   error?: string
+  reviewStatus?: Asset['review_status']
   onGenerate: () => void
   onPreview: (asset: Asset) => void
 }) {
   const aspect = subjectAspect(kind)
-  const box =
-    aspect === '1:1' ? 'aspect-square w-full max-w-[150px]' : 'aspect-video w-full max-w-[240px]'
+  const width = aspect === '1:1' ? 'w-full max-w-[150px]' : 'w-full max-w-[240px]'
+  const frame = aspect === '1:1' ? 'aspect-square w-full' : 'aspect-video w-full'
+  const confirmed = asset?.source !== 'generated' || reviewStatus === 'confirmed'
 
   if (asset?.thumb_url) {
     return (
-      <button
-        type="button"
-        onClick={() => onPreview(asset)}
-        disabled={busy}
-        title="点击看大图"
-        className={`${box} group relative overflow-hidden rounded border border-border transition hover:border-accent`}
-      >
-        <img
-          src={asset.thumb_url}
-          alt={`${name} 设定图`}
-          className="h-full w-full object-cover"
-        />
-        {busy && (
-          <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/70" aria-live="polite">
-            <span className="h-4 w-4 animate-spin rounded-full border-2 border-accent border-t-transparent" />
-            <span className="text-[9px] text-accent">{busyLabel}{typeof progress === 'number' ? ` ${progress}%` : '…'}</span>
-            <span className="text-[8px] text-white/55">完成后自动替换</span>
+      <div className={`${width} space-y-1`}>
+        <button
+          type="button"
+          onClick={() => onPreview(asset)}
+          disabled={busy}
+          title={confirmed ? '已确认，点击看大图' : '待确认，点击查看并采用'}
+          className={`${frame} group relative overflow-hidden rounded border transition ${
+            confirmed
+              ? 'border-ok/45 hover:border-ok'
+              : 'border-warn/60 hover:border-warn'
+          }`}
+        >
+          <img
+            src={asset.thumb_url}
+            alt={`${name} 设定图`}
+            className="h-full w-full object-cover"
+          />
+          <span
+            className={`absolute left-1.5 top-1.5 rounded px-1.5 py-0.5 text-[8px] font-medium backdrop-blur ${
+              confirmed
+                ? 'bg-ok/85 text-black'
+                : 'bg-warn/90 text-black'
+            }`}
+          >
+            {confirmed ? '已采用' : '待确认'}
           </span>
+          {busy && (
+            <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/70" aria-live="polite">
+              <span className="h-4 w-4 animate-spin rounded-full border-2 border-accent border-t-transparent" />
+              <span className="text-[9px] text-accent">{busyLabel}{typeof progress === 'number' ? ` ${progress}%` : '…'}</span>
+              <span className="text-[8px] text-white/55">新图完成后需再确认</span>
+            </span>
+          )}
+          {!busy && (
+            <span className="absolute inset-x-0 bottom-0 hidden bg-black/70 py-1 text-center text-[9px] text-white group-hover:block">
+              {confirmed ? '查看大图' : '查看并确认'}
+            </span>
+          )}
+        </button>
+        {!confirmed && !busy && (
+          <p className="text-[9px] leading-tight text-warn">确认后才会用于分镜与视频</p>
         )}
-        {!busy && (
-          <span className="absolute inset-0 hidden items-center justify-center bg-black/50 text-[10px] text-white group-hover:flex">
-            查看
-          </span>
-        )}
-      </button>
+      </div>
     )
   }
 
   if (busy) {
     return (
       <div
-        className={`${box} flex flex-col items-center justify-center gap-1 rounded border border-accent/40 bg-accent/5`}
+        className={`${width} ${frame} flex flex-col items-center justify-center gap-1 rounded border border-accent/40 bg-accent/5`}
         title={
           busyLabel === '写提示词'
             ? '正在按 sd-asset-engine 模板写提示词，首次约 1 分钟（同一角色再次出图会秒过）'
@@ -216,7 +237,7 @@ export function SubjectImageCell({
   if (error) {
     return (
       <div
-        className={`${box} flex flex-col items-center justify-center gap-1 rounded border border-bad/50 bg-bad/5 p-1`}
+        className={`${width} ${frame} flex flex-col items-center justify-center gap-1 rounded border border-bad/50 bg-bad/5 p-1`}
         title={error}
       >
         <span className="line-clamp-3 px-1 text-center text-[9px] leading-tight text-bad">
@@ -238,7 +259,7 @@ export function SubjectImageCell({
       type="button"
       onClick={onGenerate}
       title={`为「${name}」生成${SUBJECT_LABEL[kind]}设定图`}
-      className={`${box} flex flex-col items-center justify-center gap-0.5 rounded border border-dashed border-border text-[10px] text-ink-faint transition hover:border-accent/60 hover:text-accent`}
+      className={`${width} ${frame} flex flex-col items-center justify-center gap-0.5 rounded border border-dashed border-border text-[10px] text-ink-faint transition hover:border-accent/60 hover:text-accent`}
     >
       <span className="text-[15px] leading-none">+</span>
       <span>出图</span>

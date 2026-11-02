@@ -561,6 +561,7 @@ export type Asset = {
   url: string | null
   thumb_url: string | null
   meta: Record<string, unknown>
+  review_status: 'pending' | 'confirmed' | 'superseded' | null
   created_at: string
 }
 

@@ -212,6 +212,17 @@ async def bind_target(
     return asset_service.asset_out(asset)
 
 
+@router.post("/assets/{asset_id}/confirm")
+async def confirm_subject_asset(
+    asset_id: str,
+    user: CurrentUser,
+    session: SessionDep,
+) -> dict[str, Any]:
+    """将人物/场景/道具设定图确认为正式生产参考。"""
+    asset = await asset_service.confirm_subject_asset(session, user, asset_id)
+    return asset_service.asset_out(asset)
+
+
 @router.delete("/assets/{asset_id}", status_code=204)
 async def delete_asset(asset_id: str, user: CurrentUser, session: SessionDep) -> None:
     await asset_service.delete_asset(session, user, asset_id)
@@ -224,7 +235,12 @@ async def asset_coverage(
     """素材接线单视角：按锚点分组统计，哪些槽位还是空的。"""
     rows, _ = await asset_service.list_assets(session, project_id, limit=300)
     buckets: dict[str, list[dict[str, Any]]] = {}
+    pending = 0
     for a in rows:
+        if asset_service.subject_review_status(a) == asset_service.SUBJECT_REVIEW_PENDING:
+            pending += 1
+        if not asset_service.is_confirmed_subject_asset(a):
+            continue
         key = a.anchor_code or f"_{a.role}"
         buckets.setdefault(key, []).append(
             {"id": a.id, "name": a.name, "role": a.role, "width": a.width, "height": a.height}
@@ -232,4 +248,6 @@ async def asset_coverage(
     return {
         "anchors": buckets,
         "total": len(rows),
+        "confirmed_total": sum(len(items) for items in buckets.values()),
+        "pending_confirmation": pending,
     }

@@ -823,6 +823,8 @@ async def scene_video_plan(
             .order_by(Asset.created_at.desc())
         )
         for a in rows:
+            if not asset_service.is_confirmed_subject_asset(a):
+                continue
             if a.anchor_code and a.anchor_code not in asset_map:
                 asset_map[a.anchor_code] = {
                     "asset_id": a.id,

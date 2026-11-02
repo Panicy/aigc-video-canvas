@@ -626,8 +626,11 @@ async def _assets_for_episode(
     return [
         asset
         for asset in rows
-        if str(asset.target_id or "") in subject_ids | segment_ids | shot_ids
-        or asset.id in {str(seg.render_asset_id) for seg in segments if seg.render_asset_id}
+        if asset_service.is_confirmed_subject_asset(asset)
+        and (
+            str(asset.target_id or "") in subject_ids | segment_ids | shot_ids
+            or asset.id in {str(seg.render_asset_id) for seg in segments if seg.render_asset_id}
+        )
     ]
 
 
@@ -1191,13 +1194,17 @@ async def sync_canvas_from_project(
                 current["episodes"].append(episode.id)
         episode_setting_keys[episode.id] = keys
 
-    assets = list(
-        await session.scalars(
-            select(Asset)
-            .where(Asset.project_id == canvas.project_id, Asset.status == "ready")
-            .order_by(Asset.created_at)
+    assets = [
+        asset
+        for asset in list(
+            await session.scalars(
+                select(Asset)
+                .where(Asset.project_id == canvas.project_id, Asset.status == "ready")
+                .order_by(Asset.created_at)
+            )
         )
-    )
+        if asset_service.is_confirmed_subject_asset(asset)
+    ]
     nodes = (canvas.doc_json or {}).get("nodes") or []
     edges = (canvas.doc_json or {}).get("edges") or []
     by_episode = {

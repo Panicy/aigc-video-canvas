@@ -24,6 +24,7 @@ from app.domain import catalog
 from app.domain.models.asset import Asset
 from app.domain.models.script import ScriptEpisode, ScriptScene
 from app.domain.models.storyboard import StoryboardSegment
+from app.domain.services import asset_service
 from app.errors import AppError, NotFound, ValidationError
 
 REF_FIELDS = (
@@ -880,6 +881,18 @@ async def _asset_manifest(
         return []
     rows = list(await session.scalars(select(Asset).where(Asset.id.in_(ids), Asset.project_id == project_id)))
     by_id = {row.id: row for row in rows}
+    unconfirmed = [
+        row
+        for row in rows
+        if row.id in reference_asset_ids and not asset_service.is_confirmed_subject_asset(row)
+    ]
+    if unconfirmed:
+        raise ValidationError(
+            "存在尚未确认的设定图，不能作为 H3 正式参考",
+            code="subject_asset_not_confirmed",
+            detail={"asset_ids": [row.id for row in unconfirmed]},
+            hint="请先在设定总览中打开图片并点「确认采用」",
+        )
     # target_id is the stable subject id generated from kind + name. Resolve it back to a
     # human name so the compiler can map <Subject N> to the correct character/scene/prop.
     from app.domain.services.subject_prompt_service import subject_id
