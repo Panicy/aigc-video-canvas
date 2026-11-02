@@ -81,6 +81,11 @@ _BOUNDARY_RE = re.compile(
 )
 _ROUTE_RE = re.compile(r"追逐|追赶|逃跑|逃生|撤离|冲出|冲进|跑向|穿过|通道|走廊|出口|入口|转角")
 _COVER_RE = re.compile(r"躲在|藏在|藏身|掩体|遮挡位|作为遮挡")
+_FUNCTIONAL_SETPIECE_RE = re.compile(
+    r"麻将|牌桌|牌墙|弃牌|胡牌|碰牌|杠牌|规则牌|规则卡|"
+    r"直播|摄像机|摄影机|机位|清洁车|推车|"
+    r"办公桌|会议桌|柜台|前台|显示屏|大屏|货架|座椅|椅子"
+)
 _SPATIAL_ACTION_RE = re.compile(
     r"下坠|坠落|跌落|摔下|跳下|跃下|掉下去|平台|高台|台阶|楼梯|二层|楼上|楼下|上层|下层|"
     r"栏杆|扶手|翻越|攀爬|悬崖|天台|井口|坑口|追逐|追赶|逃跑|逃生|撤离|冲出|冲进|跑向|"
@@ -108,6 +113,14 @@ def _derive_scene_requirements(text: str) -> list[str]:
         add("移动调度成立：保留连续、无死路的追逐/逃生路线，入口、出口、转角与主要通道不得被货架或家具封死。")
     if _COVER_RE.search(text):
         add("遮挡调度成立：提供位置固定、尺度合理的掩体或遮挡位，不临时移动主要陈设。")
+    if re.search(r"麻将|牌桌|牌墙|弃牌|胡牌|碰牌|杠牌|规则牌|规则卡", text):
+        add(
+            "麻将剧情功能成立：固定麻将桌、四方座位、牌墙/弃牌可见区与规则展示位；保留人物进出、围观和摄影机取景通道，俯视平面图必须能验证相对位置。"
+        )
+    if re.search(r"直播|摄像机|摄影机|机位", text):
+        add("拍摄功能成立：预留不穿帮的主机位、反打位与设备退让区，机位不能堵住人物入口和主要行动线。")
+    if re.search(r"清洁车|推车", text):
+        add("服务动线成立：入口到工作区保留清洁车/推车可连续通行的净宽，不与人物主调度线互相封堵。")
     return requirements
 
 
@@ -137,7 +150,9 @@ def _scene_contract_from_rows(rows: list[tuple[int, ScriptScene]]) -> dict[str, 
                 for value in (beat.action or "", beat.stage_note or "")
                 if value and value.strip()
             )
-            if not line or not _SPATIAL_ACTION_RE.search(line):
+            if not line or not (
+                _SPATIAL_ACTION_RE.search(line) or _FUNCTIONAL_SETPIECE_RE.search(line)
+            ):
                 continue
             all_spatial_actions.append(line)
             marked = f"第{episode_no}集：{line[:180]}"
@@ -202,7 +217,43 @@ async def _scene_description_from_script(
     context = contract["context"]
     requirements = contract["requirements"]
     evidence = contract["evidence"]
-    parts = [base_desc.strip(), f"场景用途与氛围：{'；'.join(context[:8])}" if context else ""]
+    parent_names = list(
+        dict.fromkeys(
+            str(getattr(scene, "asset_location", "") or "").strip()
+            for _, scene in scenes
+            if str(getattr(scene, "asset_location", "") or "").strip()
+        )
+    )
+    zones = list(
+        dict.fromkeys(
+            str(getattr(scene, "asset_zone", "") or "").strip()
+            for _, scene in scenes
+            if str(getattr(scene, "asset_zone", "") or "").strip()
+        )
+    )
+    is_child = any(
+        str(getattr(scene, "location", "") or "").strip() == location
+        and str(getattr(scene, "asset_location", "") or "").strip()
+        and str(getattr(scene, "asset_location", "") or "").strip() != location
+        for _, scene in scenes
+    )
+    hierarchy = ""
+    if is_child:
+        hierarchy = (
+            f"资产层级：这是子场景“{location}”的可执行空间设定板，所属母场景为"
+            f"“{' / '.join(parent_names[:3])}”。继承母场景的建筑材质、光线方向和统一风格，"
+            "但必须优先画清本场入口、人物站位区、关键道具落位、行动通道和摄影区域；不能只给一个泛化母场景走廊。"
+        )
+    elif zones:
+        hierarchy = (
+            f"资产层级：这是母场景“{location}”的空间母版，负责锁定整体拓扑、材质、光线与子区连接。"
+            f"需要容纳的子区域包括：{'、'.join(zones[:10])}；母图不替代各子场景的近景生产板。"
+        )
+    parts = [
+        base_desc.strip(),
+        hierarchy,
+        f"场景用途与氛围：{'；'.join(context[:8])}" if context else "",
+    ]
     if requirements:
         parts.append("剧情空间硬约束（必须进入建筑结构和俯视平面图）：" + "".join(requirements))
     if evidence:

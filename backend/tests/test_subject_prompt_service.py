@@ -78,3 +78,14 @@ def test_scene_requirements_ignore_non_spatial_word_collisions() -> None:
     )
 
     assert requirements == []
+
+
+def test_scene_requirements_reserve_functional_mahjong_and_camera_layout() -> None:
+    requirements = _derive_scene_requirements(
+        "体验厅中央摆麻将桌与规则卡，四人围桌，观众机位持续录制，清洁车从入口经过。"
+    )
+    text = "".join(requirements)
+
+    assert "麻将桌、四方座位" in text
+    assert "主机位、反打位" in text
+    assert "清洁车/推车" in text

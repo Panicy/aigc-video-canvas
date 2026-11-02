@@ -798,7 +798,9 @@ async def scene_video_plan(
     anchors = await script_service.subject_anchors(session, project.id)
     scene_key = _scene_asset_key(scene)
     scene_anchor_key = _scene_anchor_key(scene)
-    scene_anchor = anchors["by_scene"].get(scene_anchor_key, "")
+    parent_scene_anchor = anchors["by_scene"].get(scene_anchor_key, "")
+    view_scene_anchor = anchors.get("by_scene_view", {}).get(scene_key, "")
+    scene_anchor = view_scene_anchor or parent_scene_anchor
 
     # 没拆镜就只报「需要拆镜」，不擅自建段 —— 建段是写操作，交给明确的「自动拆镜」动作
     segs = await list_segments(session, scene_id)
@@ -822,6 +824,8 @@ async def scene_video_plan(
                     "int_ext": str(scene.int_ext or ""),
                     "time_of_day": str(scene.time_of_day or ""),
                     "anchor": scene_anchor,
+                    "parent_anchor": parent_scene_anchor,
+                    "view_anchor": view_scene_anchor or scene_anchor,
                 },
                 "props": [],
             },
@@ -889,13 +893,16 @@ async def scene_video_plan(
         "int_ext": str(scene.int_ext or ""),
         "time_of_day": str(scene.time_of_day or ""),
         "anchor": scene_anchor,
+        "parent_anchor": parent_scene_anchor,
+        "view_anchor": view_scene_anchor or scene_anchor,
     }
 
     # 设定图：按锚点码找同项目下的资产
     wanted = [c["anchor"] for c in characters_out if c["anchor"]]
     wanted += [p["anchor"] for p in props_out if p["anchor"]]
-    if scene_anchor:
-        wanted.append(scene_anchor)
+    for anchor in (parent_scene_anchor, view_scene_anchor):
+        if anchor and anchor not in wanted:
+            wanted.append(anchor)
     asset_map: dict[str, dict[str, Any]] = {}
     pending_asset_map: dict[str, dict[str, Any]] = {}
     if wanted:
@@ -981,7 +988,7 @@ async def scene_video_plan(
 
             storyboard = storyboard_writer_service.bind_storyboard_scene_asset(
                 storyboard,
-                f"图SCN-{scene_anchor_key}" if scene_anchor_key else "",
+                f"图SCN-{scene_key}" if scene_key else "",
             )
         storyboard_asset = storyboard_asset_map.get(sg.id)
         if storyboard_asset and storyboard:
@@ -1332,19 +1339,33 @@ async def compile_segment(
             )
         characters = auto_chars
 
-    # 场景资产（@SCN / @PRP）：手填优先，否则自动带出该场出现的道具
-    scene_anchor = anchors["by_scene"].get(_scene_anchor_key(scene), "")
+    # 场景资产（@SCN / @PRP）：子场景负责当前可执行空间，母场景补充共享拓扑。
+    # 两者不能折叠，否则 H3 只看到整栋/整层的泛化环境，当前场次的桌椅、入口和
+    # 摄影区域就会漂移。
+    parent_scene_key = _scene_anchor_key(scene)
+    view_scene_key = _scene_asset_key(scene)
+    parent_scene_anchor = anchors["by_scene"].get(parent_scene_key, "")
+    view_scene_anchor = anchors.get("by_scene_view", {}).get(view_scene_key, "")
+    scene_anchor = view_scene_anchor or parent_scene_anchor
     if manual_scenes:
         scenes_assets = manual_scenes
     else:
-        scenes_assets = [
+        scenes_assets = []
+        if parent_scene_anchor and parent_scene_anchor != scene_anchor:
+            scenes_assets.append(
+                {
+                    "anchor": parent_scene_anchor,
+                    "desc": f"母场景 {parent_scene_key}：锁定共享拓扑、材质、光线与子区连接",
+                }
+            )
+        scenes_assets.extend([
             {
                 "anchor": p["anchor"],
                 "desc": f"{p['name']}：{p['desc']}" if p.get("desc") else p["name"],
             }
             for p in anchors["props"]
             if scene is not None and int(p.get("scene_no") or 0) == int(scene.scene_no or 0)
-        ]
+        ])
 
     raw_blocking = cached.get("blocking")
     if isinstance(raw_blocking, dict):

@@ -372,14 +372,27 @@ export default function SceneSegmentWorkbench({
       const a = resolveAsset(c.anchor)
       if (a?.asset_id) items.push({ ...a, anchor: c.anchor, label: c.name, kind: '人物' })
     }
-    const sceneAsset = resolveAsset(plan.subjects.scene.anchor)
-    if (sceneAsset?.asset_id) {
+    const sceneSubject = plan.subjects.scene
+    const viewAnchor = sceneSubject.view_anchor || sceneSubject.anchor
+    const parentAnchor = sceneSubject.parent_anchor || sceneSubject.anchor
+    const hasSeparateSceneView = Boolean(viewAnchor && parentAnchor && viewAnchor !== parentAnchor)
+    const sceneReferences = hasSeparateSceneView ? [
+      {
+        anchor: viewAnchor,
+        label: `子场景 · ${[sceneSubject.location, sceneSubject.asset_zone].filter(Boolean).join(' · ')}`,
+      },
+      {
+        anchor: parentAnchor,
+        label: `母场景 · ${sceneSubject.asset_location || sceneSubject.location}`,
+      },
+    ] : [{ anchor: viewAnchor || parentAnchor, label: `场景 · ${sceneSubject.location}` }]
+    for (const sceneReference of sceneReferences) {
+      const sceneAsset = resolveAsset(sceneReference.anchor)
+      if (!sceneAsset?.asset_id) continue
       items.push({
         ...sceneAsset,
-        anchor: plan.subjects.scene.anchor,
-        label: [plan.subjects.scene.asset_location || plan.subjects.scene.location, plan.subjects.scene.asset_zone]
-          .filter(Boolean)
-          .join(' · '),
+        anchor: sceneReference.anchor,
+        label: sceneReference.label,
         kind: '场景',
       })
     }
@@ -397,6 +410,25 @@ export default function SceneSegmentWorkbench({
     }
     return items.filter((item, index) => items.findIndex((other) => other.asset_id === item.asset_id) === index).slice(0, 9)
   }, [plan, seg])
+
+  const missingSceneReferences = useMemo(() => {
+    if (!plan) return []
+    const sceneSubject = plan.subjects.scene
+    const resolveExists = (anchor: string) => Boolean(
+      anchor && (plan.assets[anchor]?.asset_id || plan.pending_assets?.[anchor]?.asset_id),
+    )
+    const viewAnchor = sceneSubject.view_anchor || sceneSubject.anchor
+    const parentAnchor = sceneSubject.parent_anchor || sceneSubject.anchor
+    const hasSeparateSceneView = Boolean(viewAnchor && parentAnchor && viewAnchor !== parentAnchor)
+    const refs = hasSeparateSceneView ? [
+      { anchor: viewAnchor, label: `子场景“${sceneSubject.location}”` },
+      { anchor: parentAnchor, label: `母场景“${sceneSubject.asset_location || sceneSubject.location}”` },
+    ] : [{ anchor: viewAnchor || parentAnchor, label: `场景“${sceneSubject.location}”` }]
+    return refs
+      .filter((item, index, all) => item.anchor && all.findIndex((other) => other.anchor === item.anchor) === index)
+      .filter((item) => !resolveExists(item.anchor))
+      .map((item) => item.label)
+  }, [plan])
 
   const settingAssetIds = useMemo(
     () => segmentSettingAssets.filter((item) => item.confirmed).map((item) => item.asset_id),
@@ -1002,6 +1034,11 @@ export default function SceneSegmentWorkbench({
             {pendingSettingAssets.length > 0 && (
               <p className="mt-1.5 rounded border border-warn/30 bg-warn/5 px-2 py-1.5 text-[8px] leading-relaxed text-warn">
                 待确认设定图已经关联到本段，但确认前不会投喂视频模型。请先预览图片，再点“确认使用”。
+              </p>
+            )}
+            {missingSceneReferences.length > 0 && (
+              <p className="mt-1.5 rounded border border-warn/30 bg-warn/5 px-2 py-1.5 text-[8px] leading-relaxed text-warn">
+                缺少{missingSceneReferences.join('、')}设定图。当前段无法同时锁定整体拓扑和本场可执行区域，请回到剧本场次生成或上传后再提交视频。
               </p>
             )}
           </div>

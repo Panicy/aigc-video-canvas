@@ -288,6 +288,16 @@ export type SubjectAnchors = {
     desc: string
     episodes: number[]
   }[]
+  scene_views: {
+    location: string
+    asset_location: string
+    zone: string
+    anchor: string
+    int_ext: string
+    time_of_day: string
+    desc: string
+    episodes: number[]
+  }[]
   props: {
     name: string
     anchor: string
@@ -298,6 +308,7 @@ export type SubjectAnchors = {
   }[]
   by_character: Record<string, string>
   by_scene: Record<string, string>
+  by_scene_view: Record<string, string>
   by_prop: Record<string, string>
 }
 
@@ -470,6 +481,8 @@ export type SceneVideoPlan = {
       int_ext: string
       time_of_day: string
       anchor: string
+      parent_anchor?: string
+      view_anchor?: string
     }
     props: { name: string; anchor: string; desc: string }[]
   }

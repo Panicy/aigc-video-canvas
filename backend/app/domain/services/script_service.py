@@ -367,9 +367,12 @@ async def subject_anchors(session: AsyncSession, project_id: str) -> dict[str, A
 
     characters: list[dict[str, Any]] = []
     scenes: list[dict[str, Any]] = []
+    scene_views: list[dict[str, Any]] = []
     props: list[dict[str, Any]] = []
     c_seen: set[str] = set()
     s_seen: set[str] = set()
+    sv_seen: set[str] = set()
+    scene_view_counts: dict[str, int] = {}
     p_seen: set[str] = set()
 
     for ep in eps:
@@ -403,12 +406,42 @@ async def subject_anchors(session: AsyncSession, project_id: str) -> dict[str, A
                 scene_item = next(item for item in scenes if item["location"] == loc)
                 if ep.episode_no not in scene_item["episodes"]:
                     scene_item["episodes"].append(ep.episode_no)
-                continue
-            s_seen.add(loc)
-            scenes.append(
-                {
+            else:
+                s_seen.add(loc)
+                scene_item = {
                     "location": loc,
                     "anchor": f"{SCENE_PREFIX}{len(scenes) + 1:03d}",
+                    "int_ext": str(sc.int_ext or ""),
+                    "time_of_day": str(sc.time_of_day or ""),
+                    "desc": str(sc.asset_description or ""),
+                    "episodes": [ep.episode_no],
+                }
+                scenes.append(scene_item)
+            # A parent scene plate freezes the shared building topology/material/light, while
+            # an authored location plate freezes the exact playable zone used by this scene.
+            # Keep both identities: collapsing "公司体验厅" into "公司办公区" made H3 receive
+            # a generic office plate without the mahjong table, entrances or blocking area.
+            view_location = str(sc.location or loc).strip()
+            if view_location in sv_seen:
+                view_item = next(
+                    item for item in scene_views if item["location"] == view_location
+                )
+                if ep.episode_no not in view_item["episodes"]:
+                    view_item["episodes"].append(ep.episode_no)
+                continue
+            sv_seen.add(view_location)
+            parent_anchor = scene_item["anchor"]
+            if view_location == loc:
+                view_anchor = parent_anchor
+            else:
+                scene_view_counts[loc] = scene_view_counts.get(loc, 0) + 1
+                view_anchor = f"{parent_anchor}-V{scene_view_counts[loc]:02d}"
+            scene_views.append(
+                {
+                    "location": view_location,
+                    "asset_location": loc,
+                    "zone": str(sc.asset_zone or ""),
+                    "anchor": view_anchor,
                     "int_ext": str(sc.int_ext or ""),
                     "time_of_day": str(sc.time_of_day or ""),
                     "desc": str(sc.asset_description or ""),
@@ -441,9 +474,11 @@ async def subject_anchors(session: AsyncSession, project_id: str) -> dict[str, A
     return {
         "characters": characters,
         "scenes": scenes,
+        "scene_views": scene_views,
         "props": props,
         "by_character": {c["name"]: c["anchor"] for c in characters},
         "by_scene": {s["location"]: s["anchor"] for s in scenes},
+        "by_scene_view": {s["location"]: s["anchor"] for s in scene_views},
         "by_prop": {p["name"]: p["anchor"] for p in props},
     }
 

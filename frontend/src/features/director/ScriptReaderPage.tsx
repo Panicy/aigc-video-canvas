@@ -49,22 +49,38 @@ function SceneCard({
   scene,
   index,
   gen,
-  sceneAsset,
+  parentSceneAsset,
+  childSceneAsset,
   onPreviewSceneAsset,
+  onGenerateSceneAsset,
 }: {
   projectId: string
   scene: Scene
   index: number
   gen: ReturnType<typeof useGeneration>
-  sceneAsset?: Asset
-  onPreviewSceneAsset?: (asset: Asset) => void
+  parentSceneAsset?: Asset
+  childSceneAsset?: Asset
+  onPreviewSceneAsset?: (asset: Asset, name: string, desc: string) => void
+  onGenerateSceneAsset?: (name: string, desc: string) => void
 }) {
   const beats = scene.beats ?? []
   const sourceDuration = Math.max(0, (scene.source_end_s || 0) - (scene.source_start_s || 0))
-  const sceneAssetName = scene.asset_location?.trim() || scene.location || `第 ${index + 1} 场`
-  const sceneAssetConfirmed = Boolean(
-    sceneAsset && (sceneAsset.source !== 'generated' || sceneAsset.review_status === 'confirmed'),
-  )
+  const parentSceneName = scene.asset_location?.trim() || scene.location || `第 ${index + 1} 场`
+  const childSceneName = scene.location?.trim() || parentSceneName
+  const hasSeparateChildScene = childSceneName !== parentSceneName
+  const sceneDesc = scene.asset_description || [scene.int_ext, scene.time_of_day].filter(Boolean).join(' ')
+  const childSceneDesc = [
+    `所属母场景：${parentSceneName}`,
+    scene.asset_zone ? `当前子区域：${scene.asset_zone}` : '',
+    sceneDesc,
+    scene.dramatic_goal ? `本场戏剧任务：${scene.dramatic_goal}` : '',
+  ].filter(Boolean).join('；')
+  const sceneAssetRows = [
+    { level: hasSeparateChildScene ? '母场景' : '场景', name: parentSceneName, desc: sceneDesc, asset: parentSceneAsset },
+    ...(hasSeparateChildScene
+      ? [{ level: '子场景', name: childSceneName, desc: childSceneDesc, asset: childSceneAsset }]
+      : []),
+  ]
 
   return (
     <section className="card-flat p-5" data-scene-id={scene.id}>
@@ -93,40 +109,67 @@ function SceneCard({
         </span>
       </div>
 
-      <button
-        type="button"
-        disabled={!sceneAsset}
-        onClick={() => sceneAsset && onPreviewSceneAsset?.(sceneAsset)}
-        className={`mb-3 flex w-full min-w-0 items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition ${
-          sceneAsset
-            ? sceneAssetConfirmed
-              ? 'border-ok/25 bg-ok/[0.045] hover:border-ok/50'
-              : 'border-warn/35 bg-warn/[0.055] hover:border-warn/60'
-            : 'cursor-default border-border-soft bg-canvas/50'
-        }`}
-        title={sceneAsset ? '点击预览场景设定图' : '请先在设定总览生成或上传场景图'}
-      >
-        {sceneAsset?.thumb_url ? (
-          <img src={sceneAsset.thumb_url} alt={`${sceneAssetName} 场景设定图`} className="h-10 w-16 shrink-0 rounded object-cover" />
-        ) : (
-          <span className="flex h-10 w-16 shrink-0 items-center justify-center rounded border border-dashed border-border text-[9px] text-ink-faint">无场景图</span>
-        )}
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[10px] text-ink-faint">场景关联</span>
-          <span className="block truncate text-[11px] text-ink">
-            {sceneAssetName}{scene.asset_zone ? ` · ${scene.asset_zone}` : ''}
-          </span>
-        </span>
-        <span className={`shrink-0 rounded px-2 py-1 text-[9px] ${
-          sceneAssetConfirmed
-            ? 'bg-ok/12 text-ok'
-            : sceneAsset
-              ? 'bg-warn/12 text-warn'
-              : 'bg-white/[0.05] text-ink-faint'
-        }`}>
-          {sceneAssetConfirmed ? '已关联' : sceneAsset ? '待确认' : '未出图'}
-        </span>
-      </button>
+      <div className="mb-3 grid gap-2 sm:grid-cols-2">
+        {sceneAssetRows.map((row) => {
+          const confirmed = Boolean(row.asset && (row.asset.source !== 'generated' || row.asset.review_status === 'confirmed'))
+          const sid = subjectId('scene', row.name)
+          const task = gen.byTarget[sid]
+          const busy = Boolean(gen.busy[`subject-${sid}`] || (task && isActive(task)))
+          return (
+            <div
+              key={`${row.level}-${row.name}`}
+              className={`flex min-w-0 items-center gap-2 rounded-lg border px-2.5 py-2 ${
+                row.asset
+                  ? confirmed
+                    ? 'border-ok/25 bg-ok/[0.045]'
+                    : 'border-warn/35 bg-warn/[0.055]'
+                  : row.level === '子场景'
+                    ? 'border-warn/35 bg-warn/[0.035]'
+                    : 'border-border-soft bg-canvas/50'
+              }`}
+            >
+              <button
+                type="button"
+                disabled={!row.asset}
+                onClick={() => row.asset && onPreviewSceneAsset?.(row.asset, row.name, row.desc)}
+                className="flex min-w-0 flex-1 items-center gap-2 text-left disabled:cursor-default"
+                title={row.asset ? `预览${row.level}设定图` : `${row.level}尚未出图`}
+              >
+                {row.asset?.thumb_url ? (
+                  <img src={row.asset.thumb_url} alt={`${row.name} 场景设定图`} className="h-10 w-16 shrink-0 rounded object-cover" />
+                ) : (
+                  <span className="flex h-10 w-16 shrink-0 items-center justify-center rounded border border-dashed border-border text-[9px] text-ink-faint">无场景图</span>
+                )}
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[10px] text-ink-faint">{row.level}</span>
+                  <span className="block truncate text-[11px] text-ink">
+                    {row.name}{row.level === '子场景' && scene.asset_zone ? ` · ${scene.asset_zone}` : ''}
+                  </span>
+                </span>
+              </button>
+              {row.asset ? (
+                <span className={`shrink-0 rounded px-2 py-1 text-[9px] ${confirmed ? 'bg-ok/12 text-ok' : 'bg-warn/12 text-warn'}`}>
+                  {confirmed ? '已关联' : '待确认'}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="shrink-0 rounded-md border border-accent/35 px-2 py-1 text-[9px] text-accent transition hover:bg-accent/10 disabled:opacity-50"
+                  disabled={busy}
+                  onClick={() => onGenerateSceneAsset?.(row.name, row.desc)}
+                >
+                  {busy ? '生成中…' : '生成设定图'}
+                </button>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      {hasSeparateChildScene && !childSceneAsset && (
+        <p className="mb-3 rounded-md border border-warn/25 bg-warn/[0.04] px-2.5 py-2 text-[10px] leading-relaxed text-warn">
+          当前只有母场景，不能完整约束本场入口、站位、关键道具与摄影区域；生成子场景后会与母图一起绑定到本场视频。
+        </p>
+      )}
 
       {scene.dramatic_goal && (
         <p className="mb-4 border-l-2 border-accent/40 pl-3 text-[12.5px] leading-relaxed text-ink-dim">
@@ -1070,7 +1113,7 @@ export default function ScriptReaderPage({
     const anchor = kind === 'character'
       ? anchors?.by_character[name]
       : kind === 'scene'
-        ? anchors?.by_scene[name]
+        ? anchors?.by_scene_view?.[name] ?? anchors?.by_scene[name]
         : anchors?.by_prop[name]
     const form = new FormData()
     form.append('file', file)
@@ -1331,7 +1374,7 @@ export default function ScriptReaderPage({
       m.set(subjectId('scene', s.location), {
         kind: 'scene',
         name: s.location,
-        anchor: anchors?.by_scene[s.location] ?? subjectAnchor('scene', s.location),
+        anchor: anchors?.by_scene_view?.[s.location] ?? anchors?.by_scene[s.location] ?? subjectAnchor('scene', s.location),
       })
     }
     for (const p of overview.props) {
@@ -2222,13 +2265,10 @@ export default function ScriptReaderPage({
                           scene={sc}
                           index={i}
                           gen={gen}
-                          sceneAsset={subjectAssets[subjectId('scene', sc.asset_location?.trim() || sc.location)]}
-                          onPreviewSceneAsset={(asset) => previewSubject(
-                            asset,
-                            'scene',
-                            sc.asset_location?.trim() || sc.location,
-                            sc.asset_description || [sc.int_ext, sc.time_of_day].filter(Boolean).join(' '),
-                          )}
+                          parentSceneAsset={subjectAssets[subjectId('scene', sc.asset_location?.trim() || sc.location)]}
+                          childSceneAsset={subjectAssets[subjectId('scene', sc.location)]}
+                          onPreviewSceneAsset={(asset, name, desc) => previewSubject(asset, 'scene', name, desc)}
+                          onGenerateSceneAsset={(name, desc) => void generateSubject('scene', name, desc)}
                         />
                       ))}
                     </div>
