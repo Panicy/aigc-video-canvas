@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from app.domain.services.asset_analysis_service import _normalise_result
+from app.domain.services.asset_analysis_service import _ensure_theme_props, _normalise_result
 
 
 def test_normalise_three_lists_keeps_only_source_backed_entities() -> None:
@@ -68,3 +68,18 @@ def test_normalise_three_lists_keeps_only_source_backed_entities() -> None:
     assert result["scenes"][1]["name"] == "赛场"
     assert result["props"][0]["aliases"] == ["旧报名表", "报名表"]
     assert [item["name"] for item in result["props"]] == ["旧报名表"]
+
+
+def test_mahjong_theme_keeps_gameplay_system_assets() -> None:
+    props = _ensure_theme_props(
+        [],
+        "四人坐到牌桌前，砌好牌墙后掷骰，换三张并定缺，桌边摆着计分筹码。",
+    )
+
+    assert [item["name"] for item in props] == [
+        "麻将牌组",
+        "麻将桌与牌墙布局",
+        "麻将骰子",
+        "麻将计分筹码",
+    ]
+    assert all(item["priority"] == "high" for item in props)

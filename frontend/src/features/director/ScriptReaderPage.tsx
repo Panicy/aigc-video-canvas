@@ -405,7 +405,7 @@ function SettingsOverview({
             className="btn-secondary ml-auto shrink-0"
             onClick={onAnalyzeAssets}
             disabled={analyzingAssets}
-            title="按漫剧老李 sd-asset-engine 重新提取人物、母场景与关键道具"
+            title="按漫剧老李 sd-asset-engine 重新提取人物、全部场景与题材核心道具"
           >
             {analyzingAssets ? '智能体拆解中…' : '重新拆解三清单'}
           </button>

@@ -1221,7 +1221,7 @@ async def analyze_project_assets(
     session: SessionDep,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """后台执行 sd-asset-engine Step 1~3，生成角色/母场景/关键道具三清单。"""
+    """后台执行 sd-asset-engine Step 1~3，生成角色、全部场景和关键道具三清单。"""
     await project_service.get_project(session, user.id, project_id)
     if project_id in _ASSET_ANALYZING:
         return {"started": False, "running": True, "message": "资产智能体正在拆解"}

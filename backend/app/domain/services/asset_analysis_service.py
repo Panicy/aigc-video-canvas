@@ -26,6 +26,31 @@ _LEGACY_TIME_SUFFIX = re.compile(
     r"翌日?(?:清晨|早|上午|中午|下午|傍晚|夜))$"
 )
 _BOUNDARY_ZONE_SUFFIXES = ("门口", "入口", "出口", "侧门", "后门", "门厅")
+_MAHJONG_THEME_RE = re.compile(
+    r"麻将|牌桌|牌墙|手牌|胡牌|杠牌|碰牌|换三张|定缺|血流成河|血战到底"
+)
+_MAHJONG_OPTIONAL_PROPS = (
+    (
+        re.compile(r"骰子|掷骰"),
+        {
+            "name": "麻将骰子",
+            "aliases": ["麻将骰子", "骰子", "掷骰"],
+            "desc": "麻将开局使用的一对骰子，固定点数样式、材质、尺寸与磨损状态。",
+            "priority": "high",
+            "theme": "mahjong",
+        },
+    ),
+    (
+        re.compile(r"筹码|计分牌|积分牌|筹码盒"),
+        {
+            "name": "麻将计分筹码",
+            "aliases": ["麻将计分筹码", "筹码", "计分牌", "积分牌", "筹码盒"],
+            "desc": "本剧麻将对局使用的计分筹码与收纳盒，固定颜色分值、数量层级和摆放规则。",
+            "priority": "high",
+            "theme": "mahjong",
+        },
+    ),
+)
 
 
 def _json_object(raw: str) -> dict[str, Any]:
@@ -241,6 +266,41 @@ def _normalise_result(
     return {"characters": characters, "scenes": scenes, "props": props}
 
 
+def _ensure_theme_props(props: list[dict[str, Any]], corpus: str) -> list[dict[str, Any]]:
+    """Gameplay systems are production assets even when the model mistakes them for ordinary decor."""
+    if not _MAHJONG_THEME_RE.search(corpus):
+        return props
+    required: list[dict[str, Any]] = [
+        {
+            "name": "麻将牌组",
+            "aliases": ["麻将牌组", "麻将牌", "麻将", "牌墙", "手牌", "牌面", "换三张", "定缺"],
+            "desc": "完整麻将牌组，锁定牌背颜色、万筒条与字牌样式、牌面尺寸和磨损；牌墙、手牌、弃牌区中的同一张牌保持一致。",
+            "priority": "high",
+            "theme": "mahjong",
+        },
+        {
+            "name": "麻将桌与牌墙布局",
+            "aliases": ["麻将桌与牌墙布局", "麻将桌", "牌桌", "麻将机", "自动麻将机"],
+            "desc": "四人麻将桌生产资产，锁定桌面材质、四方座位、牌墙方位、弃牌区、庄位与操作区域，服务俯视和多机位连续性。",
+            "priority": "high",
+            "theme": "mahjong",
+        },
+    ]
+    required.extend(item for pattern, item in _MAHJONG_OPTIONAL_PROPS if pattern.search(corpus))
+    existing = {str(item.get("name") or "").strip() for item in props}
+    existing_aliases = {
+        str(alias).strip()
+        for item in props
+        for alias in item.get("aliases") or []
+        if str(alias).strip()
+    }
+    for item in required:
+        if item["name"] in existing or any(alias in existing_aliases for alias in item["aliases"]):
+            continue
+        props.append(item)
+    return props
+
+
 def _episode_corpus(episode: ScriptEpisode) -> str:
     return "\n".join(
         [episode.title or ""]
@@ -397,6 +457,8 @@ async def analyze_project_assets(
                     "‘赛场报到处/海选牌桌/复赛牌桌/决赛候场区’若属于同一赛事中心，"
                     "也应只保留一个母场景。每个输入场头必须且只能出现一次。\n"
                     "道具：只保留需要独立制作、会影响情节或连续性的可移动物件；"
+                    "题材核心玩法物件必须保留为 high：麻将题材至少包含麻将牌组、麻将桌与牌墙布局；"
+                    "正文出现骰子、筹码或计分牌时也必须分别列出，不能按普通布景过滤；"
                     "抽象名词、动作、分数、规则概念不能当道具；"
                     "书名号中的视频标题、作品名、章节名、文件名也不是道具，"
                     "除非正文明确描述角色拿取、翻阅或交接对应的实体物件。\n"
@@ -418,6 +480,7 @@ async def analyze_project_assets(
         candidate_names=candidate_names,
         source_locations=source_locations,
     )
+    result["props"] = _ensure_theme_props(result["props"], source)
     # 智能体可以把多人合为群像，但不能让规则解析确认的人物从资产清单消失。
     covered_names = {
         source_name
@@ -494,6 +557,10 @@ async def analyze_project_assets(
                     int(scene.scene_no)
                     for scene in episode.scenes or []
                     if any(alias in _scene_text(scene) for alias in item["aliases"])
+                    or (
+                        item.get("theme") == "mahjong"
+                        and _MAHJONG_THEME_RE.search(_scene_text(scene))
+                    )
                 ),
                 0,
             )
@@ -527,7 +594,7 @@ async def analyze_project_assets(
     activity_log.record(
         "asset",
         "漫剧老李三清单完成",
-        f"人物 {summary['characters']} · 母场景 {summary['scenes']} · 关键道具 {summary['props']}",
+        f"人物 {summary['characters']} · 场景 {summary['scenes']} · 关键道具 {summary['props']}",
         status="ok",
         project_id=project_id,
         meta=summary,
