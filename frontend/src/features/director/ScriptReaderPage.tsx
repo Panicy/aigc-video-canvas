@@ -51,6 +51,8 @@ function SceneCard({
   gen,
   parentSceneAsset,
   childSceneAsset,
+  siblingSceneNames,
+  siblingSceneAssets,
   onPreviewSceneAsset,
   onGenerateSceneAsset,
 }: {
@@ -60,8 +62,10 @@ function SceneCard({
   gen: ReturnType<typeof useGeneration>
   parentSceneAsset?: Asset
   childSceneAsset?: Asset
+  siblingSceneNames?: string[]
+  siblingSceneAssets?: Asset[]
   onPreviewSceneAsset?: (asset: Asset, name: string, desc: string) => void
-  onGenerateSceneAsset?: (name: string, desc: string) => void
+  onGenerateSceneAsset?: (name: string, desc: string, referenceAssetIds?: string[]) => void
 }) {
   const beats = scene.beats ?? []
   const sourceDuration = Math.max(0, (scene.source_end_s || 0) - (scene.source_start_s || 0))
@@ -75,8 +79,27 @@ function SceneCard({
     sceneDesc,
     scene.dramatic_goal ? `本场戏剧任务：${scene.dramatic_goal}` : '',
   ].filter(Boolean).join('；')
+  const confirmedParentAsset = parentSceneAsset && (
+    parentSceneAsset.source !== 'generated' || parentSceneAsset.review_status === 'confirmed'
+  ) ? parentSceneAsset : undefined
+  const confirmedSiblingAssets = (siblingSceneAssets ?? []).filter(
+    (asset) => asset.source !== 'generated' || asset.review_status === 'confirmed',
+  ).slice(0, 8)
+  const parentSceneSid = subjectId('scene', parentSceneName)
+  const parentSceneTask = gen.byTarget[parentSceneSid]
+  const rebuildingParentScene = Boolean(
+    gen.busy[`subject-${parentSceneSid}`] || (parentSceneTask && isActive(parentSceneTask)),
+  )
+  const parentMasterDesc = [
+    sceneDesc,
+    `这是“${parentSceneName}”空间母版，负责锁定整体拓扑、公共材质、光线方向与子区连接`,
+    siblingSceneNames?.length ? `必须容纳并连接这些子场景：${siblingSceneNames.join('、')}` : '',
+    confirmedSiblingAssets.length
+      ? `结合 ${confirmedSiblingAssets.length} 张已确认子场景图重建；保留各子场景已锁定的门窗、材质和关键陈设，不把它们改成互不相干的空间`
+      : '先按全剧场头与动作建立权威平面拓扑，后续子场景从这张母版继承',
+  ].filter(Boolean).join('；')
   const sceneAssetRows = [
-    { level: hasSeparateChildScene ? '母场景' : '场景', name: parentSceneName, desc: sceneDesc, asset: parentSceneAsset },
+    { level: hasSeparateChildScene ? '母场景' : '场景', name: parentSceneName, desc: hasSeparateChildScene ? parentMasterDesc : sceneDesc, asset: parentSceneAsset },
     ...(hasSeparateChildScene
       ? [{ level: '子场景', name: childSceneName, desc: childSceneDesc, asset: childSceneAsset }]
       : []),
@@ -156,7 +179,15 @@ function SceneCard({
                   type="button"
                   className="shrink-0 rounded-md border border-accent/35 px-2 py-1 text-[9px] text-accent transition hover:bg-accent/10 disabled:opacity-50"
                   disabled={busy}
-                  onClick={() => onGenerateSceneAsset?.(row.name, row.desc)}
+                  onClick={() => onGenerateSceneAsset?.(
+                    row.name,
+                    row.desc,
+                    row.level === '子场景' && confirmedParentAsset
+                      ? [confirmedParentAsset.id]
+                      : row.level === '母场景'
+                        ? confirmedSiblingAssets.map((asset) => asset.id)
+                        : [],
+                  )}
                 >
                   {busy ? '生成中…' : '生成设定图'}
                 </button>
@@ -169,6 +200,29 @@ function SceneCard({
         <p className="mb-3 rounded-md border border-warn/25 bg-warn/[0.04] px-2.5 py-2 text-[10px] leading-relaxed text-warn">
           当前只有母场景，不能完整约束本场入口、站位、关键道具与摄影区域；生成子场景后会与母图一起绑定到本场视频。
         </p>
+      )}
+      {hasSeparateChildScene && parentSceneAsset && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-accent/20 bg-accent/[0.035] px-2.5 py-2 text-[10px] leading-relaxed text-ink-dim">
+          <span className="min-w-0 flex-1">
+            母场景用于解释全部子区域的连接关系。当前可结合 {confirmedSiblingAssets.length} 张已确认子场景图重建空间母版。
+          </span>
+          <button
+            type="button"
+            className="shrink-0 rounded-md border border-accent/35 px-2.5 py-1 text-accent transition hover:bg-accent/10 disabled:opacity-50"
+            disabled={rebuildingParentScene}
+            onClick={() => onGenerateSceneAsset?.(
+              parentSceneName,
+              parentMasterDesc,
+              confirmedSiblingAssets.map((asset) => asset.id),
+            )}
+          >
+            {rebuildingParentScene
+              ? '母图生成中…'
+              : confirmedSiblingAssets.length
+                ? '结合子场景重建母图'
+                : '按子区域重建母图'}
+          </button>
+        </div>
       )}
 
       {scene.dramatic_goal && (
@@ -1063,6 +1117,7 @@ export default function ScriptReaderPage({
     name: string,
     desc: string,
     presetPrompt?: string,
+    referenceAssetIds: string[] = [],
   ) => {
     const sid = subjectId(kind, name)
     const ratio = subjectAspect(kind)
@@ -1100,6 +1155,7 @@ export default function ScriptReaderPage({
         targetKind: 'subject',
         targetId: sid,
         aspectRatio: ratio,
+        referenceAssetIds: referenceAssetIds.slice(0, 8),
         force: true,
       },
       `subject-${sid}`,
@@ -1308,6 +1364,22 @@ export default function ScriptReaderPage({
     }
   }, [episodes, details])
 
+  /** 母场景 → 全部子场景与已确认子图。用于从母图生成子图，也用于结合子图重建母版。 */
+  const sceneHierarchyByParent = useMemo(() => {
+    const result: Record<string, { names: string[]; assets: Asset[] }> = {}
+    for (const sceneItem of overview.scenes) {
+      const parent = sceneItem.asset_location || sceneItem.location
+      if (sceneItem.location === parent) continue
+      const entry = result[parent] ??= { names: [], assets: [] }
+      if (!entry.names.includes(sceneItem.location)) entry.names.push(sceneItem.location)
+      const asset = subjectAssets[subjectId('scene', sceneItem.location)]
+      const confirmed = asset && (asset.source !== 'generated' || asset.review_status === 'confirmed')
+      if (confirmed && !entry.assets.some((item) => item.id === asset.id)) entry.assets.push(asset)
+    }
+    for (const entry of Object.values(result)) entry.assets = entry.assets.slice(0, 8)
+    return result
+  }, [overview.scenes, subjectAssets])
+
   const voiceSamples = useMemo(() => {
     const samples: Record<string, string> = {}
     const candidates: Record<string, string[]> = {}
@@ -1375,6 +1447,13 @@ export default function ScriptReaderPage({
         kind: 'scene',
         name: s.location,
         anchor: anchors?.by_scene_view?.[s.location] ?? anchors?.by_scene[s.location] ?? subjectAnchor('scene', s.location),
+      })
+    }
+    for (const s of anchors?.scenes ?? []) {
+      m.set(subjectId('scene', s.location), {
+        kind: 'scene',
+        name: s.location,
+        anchor: s.anchor,
       })
     }
     for (const p of overview.props) {
@@ -2258,19 +2337,31 @@ export default function ScriptReaderPage({
 
                     {/* 场次 */}
                     <div className="space-y-4">
-                      {(d?.scenes ?? []).map((sc, i) => (
-                        <SceneCard
-                          key={sc.id}
-                          projectId={id}
-                          scene={sc}
-                          index={i}
-                          gen={gen}
-                          parentSceneAsset={subjectAssets[subjectId('scene', sc.asset_location?.trim() || sc.location)]}
-                          childSceneAsset={subjectAssets[subjectId('scene', sc.location)]}
-                          onPreviewSceneAsset={(asset, name, desc) => previewSubject(asset, 'scene', name, desc)}
-                          onGenerateSceneAsset={(name, desc) => void generateSubject('scene', name, desc)}
-                        />
-                      ))}
+                      {(d?.scenes ?? []).map((sc, i) => {
+                        const parentSceneName = sc.asset_location?.trim() || sc.location
+                        const hierarchy = sceneHierarchyByParent[parentSceneName]
+                        return (
+                          <SceneCard
+                            key={sc.id}
+                            projectId={id}
+                            scene={sc}
+                            index={i}
+                            gen={gen}
+                            parentSceneAsset={subjectAssets[subjectId('scene', parentSceneName)]}
+                            childSceneAsset={subjectAssets[subjectId('scene', sc.location)]}
+                            siblingSceneNames={hierarchy?.names ?? []}
+                            siblingSceneAssets={hierarchy?.assets ?? []}
+                            onPreviewSceneAsset={(asset, name, desc) => previewSubject(asset, 'scene', name, desc)}
+                            onGenerateSceneAsset={(name, desc, referenceAssetIds) => void generateSubject(
+                              'scene',
+                              name,
+                              desc,
+                              undefined,
+                              referenceAssetIds,
+                            )}
+                          />
+                        )
+                      })}
                     </div>
                   </section>
                 )

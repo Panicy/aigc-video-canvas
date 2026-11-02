@@ -26,6 +26,24 @@ def test_scene_runtime_brief_contains_reverse_projection_rules() -> None:
     assert "前三格的正交投影" in brief
 
 
+def test_parent_scene_prompt_builds_topology_master_from_child_scenes() -> None:
+    prompt = fallback_prompt(
+        "scene",
+        "公司办公区",
+        "资产层级：这是母场景“公司办公区”的空间母版。"
+        "需要容纳的子区域包括：公司体验厅、前台、会议室；"
+        "结合 3 张已确认子场景图重建。",
+        "16:9",
+    )
+
+    assert "权威正交俯视总平面" in prompt
+    assert "公共入口看向主通道" in prompt
+    assert "反向宽角全景" in prompt
+    assert "45°剖切轴测总览" in prompt
+    assert "不能把多个子场景参考图简单拼贴" in prompt
+    assert "左上为主视角平视全景" not in prompt
+
+
 def test_scene_requirements_turn_fall_action_into_permanent_geometry() -> None:
     requirements = _derive_scene_requirements(
         "林遥从二层平台边缘下坠，后背撞上台阶，阿青从栏杆后探出。"

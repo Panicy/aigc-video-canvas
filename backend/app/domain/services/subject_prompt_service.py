@@ -30,7 +30,7 @@ log = get_logger(__name__)
 # 模板全文喂进去要 80 秒上下，重出图时不该再等一遍
 _CACHE: dict[str, tuple[str, str]] = {}
 _CACHE_MAX = 300
-SUBJECT_PROMPT_REVISION = 4
+SUBJECT_PROMPT_REVISION = 5
 
 SKILL_NAME = "sd-asset-engine"
 
@@ -67,6 +67,22 @@ _SCENE_SPATIAL_CONTRACT = """场景设定板只生成一张横向 16:9 的 2×2 
 右下为同一空间的正交俯视平面布局图：使用相同轮廓、开口、物体真实占地和朝向，是前三格的正交投影，不是第四个独立设计，不补画前三格没有依据的陈设。
 四格共享同一空间拓扑、建筑结构、材质、昼夜、天气、灯具状态与实际光源。可见数量服从遮挡，实际数量始终相同；光影随相机合理变化。外景沿用同一地块和道路的相对布局，不围成虚构室内空间。
 无人环境空镜，不添加人物、人影、动物、文字标签、水印、尺寸数字或额外分格。整张板只用于空间与材质参考，不画成视频首帧。"""
+
+# 母场景不是可直接拍摄的单一房间，而是全部子场景共用的空间总图。它要回答
+# “体验厅从哪里进、办公室与走廊如何相邻、下一场能从哪扇门接过去”，因此不能
+# 继续套子场景的四机位模板，也不能把若干子图拼成一个不存在的巨大开放空间。
+_PARENT_SCENE_SPATIAL_CONTRACT = """母场景空间母版只生成一张横向 16:9 的 2×2 四宫格图片，四格等大、边界清楚；它是全部子场景的权威拓扑，不是可直接拍摄的泛化办公室空镜。
+先读取已知描述中的全部子场景名称、功能和剧情空间硬约束，再建立唯一总平面。逐区固定外轮廓、面积关系、公共入口、前厅、主通道、转角、门洞及开启方向、相邻关系、人物可通行路线、实际光源和公共材质。每个子场景必须是边界明确且可从公共动线真实抵达的独立区域，不能把多个子场景参考图简单拼贴成一个巨大开放房间，不能让同一扇门通向互相冲突的位置。
+左上为权威正交俯视总平面：完整展示全部子区域、公共入口、主通道、门洞方向与相邻关系；这是另外三格的唯一空间依据。不要文字标注，可用墙体、门洞、地面材质和固定陈设差异让区域可辨。
+右上为从公共入口看向主通道的宽角平视全景：只展示从该机位实际可见的子区入口、前厅和走廊纵深，所有门位必须可在总平面追溯。
+左下为从主通道远端反看公共入口的真实反向宽角全景：左右投影和前后距离随相机反转，不移动、复制或新增门窗、家具、灯具和通道。
+右下为 45°剖切轴测总览：移除必要的顶板和遮挡墙以验证各子区之间的连接、墙体厚度、门洞、走廊和固定陈设；它是同一总平面的立体投影，不是第四套设计。
+已确认子场景参考图是局部空间的硬约束：保留其中已锁定的门窗、建筑材质、实际光源、主要固定陈设和入口方向，并把这些局部结构合理嵌入总平面。子场景专属道具只留在所属区域，不扩散到公共区或其他子区。没有参考图的子区按剧本功能做最小设计补全。
+四格共享同一建筑结构、材质体系、昼夜、天气、灯具状态与实际光源。无人环境空镜，不添加人物、人影、动物、文字标签、水印、尺寸数字或额外分格。整张板只用于母子场景的空间接线与连续性约束，不画成视频首帧。"""
+
+
+def _is_parent_scene_desc(desc: str) -> bool:
+    return "资产层级：这是母场景" in desc or "空间母版" in desc
 
 _VERTICAL_FALL_RE = re.compile(
     r"下坠|坠落|跌落|摔下|跳下|跃下|掉下去|"
@@ -359,9 +375,13 @@ def build_brief(kind: str) -> str:
 
 def fallback_prompt(kind: str, name: str, desc: str, ratio: str = "16:9") -> str:
     """技能骨架版兜底：版式、三件套、禁止项都还是技能那套，只是细节由已知描述补。"""
-    body = _FALLBACK.get(kind, _FALLBACK["character"]).format(
-        name=name, desc=(desc or "").strip() or "（未提供，按角色定位合理补全）"
-    )
+    normalized_desc = (desc or "").strip() or "（未提供，按角色定位合理补全）"
+    if kind == "scene" and _is_parent_scene_desc(normalized_desc):
+        body = f"场景设定图：{name}。{_PARENT_SCENE_SPATIAL_CONTRACT}已知描述：{normalized_desc}"
+    else:
+        body = _FALLBACK.get(kind, _FALLBACK["character"]).format(
+            name=name, desc=normalized_desc
+        )
     tail = "无多余装饰文字" if kind == "prop" else "无字幕、无水印、无文字、无多余肢体"
     return "。".join(
         x.strip("。") for x in (body, _RATIO_TEXT.get(ratio, ratio), "写实电影质感", tail) if x.strip()
@@ -411,7 +431,11 @@ async def generate(
     if hit is not None:
         return hit[0], hit[1], ""
 
-    brief = build_brief(kind)
+    brief = (
+        _PARENT_SCENE_SPATIAL_CONTRACT
+        if kind == "scene" and _is_parent_scene_desc(desc)
+        else build_brief(kind)
+    )
     if not brief:
         return fallback_prompt(kind, name, desc, ratio), "skill-skeleton", "技能模板没读到"
 

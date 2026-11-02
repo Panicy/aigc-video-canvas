@@ -736,7 +736,7 @@ export default function SceneSegmentWorkbench({
   }
 
   const submitVideo = async (force = false) => {
-    if (!plan || !seg || duration === 0) return
+    if (!plan || !seg || duration === 0 || missingSceneReferences.length > 0) return
     const compiled = h3Prompt ?? (await compileH3())
     if (!compiled) return
     const audioIds = compiledAudioIdsRef.current.length > 0
@@ -761,7 +761,7 @@ export default function SceneSegmentWorkbench({
   }
 
   const submitStoryboard = (force = false) => {
-    if (!seg?.storyboard?.clean_grid_prompt) return
+    if (!seg?.storyboard?.clean_grid_prompt || missingSceneReferences.length > 0) return
     void gen.submit(
       {
         prompt: seg.storyboard.clean_grid_prompt,
@@ -866,7 +866,7 @@ export default function SceneSegmentWorkbench({
                       ? 'bg-white/[0.055] text-ink-dim hover:bg-white/[0.09] hover:text-ink'
                       : 'bg-accent/[0.12] text-accent hover:bg-accent/[0.18]'
                   }`}
-                  disabled={storyboardBusy || storyboardRunning}
+                  disabled={storyboardBusy || storyboardRunning || missingSceneReferences.length > 0}
                   onClick={() => submitStoryboard(Boolean(storyboardUrl))}
                 >
                   {(storyboardBusy || storyboardRunning) ? (
@@ -880,7 +880,15 @@ export default function SceneSegmentWorkbench({
                       )}
                     </svg>
                   )}
-                  <span className="truncate">{storyboardBusy || storyboardRunning ? '生成中…' : storyboardUrl ? '重新生成' : '生成故事板'}</span>
+                  <span className="truncate">
+                    {storyboardBusy || storyboardRunning
+                      ? '生成中…'
+                      : missingSceneReferences.length > 0
+                        ? '先补场景资产'
+                        : storyboardUrl
+                          ? '重新生成'
+                          : '生成故事板'}
+                  </span>
                 </button>
                 <button
                   className={`inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded px-2 text-[10px] transition-colors ${showStoryboardPrompt ? 'bg-white/[0.055] text-ink' : 'text-ink-dim hover:bg-white/[0.055] hover:text-ink'}`}
@@ -1275,6 +1283,7 @@ export default function SceneSegmentWorkbench({
                   speechPreparing ||
                   h3Compiling ||
                   duration === 0 ||
+                  missingSceneReferences.length > 0 ||
                   feedArgs.referenceAudioAssetIds.length > 3 ||
                   (feedMode === 'frames' && !firstFrameAssetId && !lastFrameAssetId) ||
                   (feedMode === 'refs' &&
@@ -1299,7 +1308,19 @@ export default function SceneSegmentWorkbench({
                     )}
                   </svg>
                 )}
-                {speechPreparing ? '正在合成人物对白…' : h3Compiling ? `编译中 ${h3CompileElapsed}s…` : busy ? '提交中…' : running ? '生成中…' : videoUrl ? '重新生成本段视频' : '生成本段视频'}
+                {speechPreparing
+                  ? '正在合成人物对白…'
+                  : h3Compiling
+                    ? `编译中 ${h3CompileElapsed}s…`
+                    : busy
+                      ? '提交中…'
+                      : running
+                        ? '生成中…'
+                        : missingSceneReferences.length > 0
+                          ? '先补场景资产'
+                          : videoUrl
+                            ? '重新生成本段视频'
+                            : '生成本段视频'}
               </button>
             </div>
           </div>
