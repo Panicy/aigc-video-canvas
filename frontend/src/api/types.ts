@@ -136,6 +136,8 @@ export type Scene = {
   location: string
   time_of_day: string
   int_ext: string
+  source_start_s: number
+  source_end_s: number
   dramatic_goal: string
   power_geometry: string
   characters: string[]

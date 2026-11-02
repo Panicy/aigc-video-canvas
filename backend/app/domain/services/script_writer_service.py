@@ -693,10 +693,17 @@ def render_episode_text(episode: Any) -> str:
     """把结构化分集还原为可交给“完善正文”模型的文本。"""
     lines = [f"第{episode.episode_no}集 {episode.title or f'第{episode.episode_no}集'}"]
     for scene in episode.scenes:
+        source_start_s = int(getattr(scene, "source_start_s", 0) or 0)
+        source_end_s = int(getattr(scene, "source_end_s", 0) or 0)
+        source_range = (
+            f"（{source_start_s}—{source_end_s}秒）"
+            if source_end_s > source_start_s
+            else ""
+        )
         lines.extend(
             [
                 "",
-                f"第{scene.scene_no}场 {scene.time_of_day or '日'} {scene.int_ext or '内景'} {scene.location or '未命名地点'}",
+                f"第{scene.scene_no}场：{scene.int_ext or '内景'}·{scene.location or '未命名地点'}·{scene.time_of_day or '日'}{source_range}",
             ]
         )
         for beat in scene.beats:

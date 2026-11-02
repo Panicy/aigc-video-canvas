@@ -112,6 +112,10 @@ async def _upsert_scene(
     scene.location = _require_text(payload.get("location"), "location")[:128]
     scene.time_of_day = _require_text(payload.get("time_of_day"), "time_of_day")[:32]
     scene.int_ext = _require_text(payload.get("int_ext"), "int_ext")[:8] or "内景"
+    scene.source_start_s = max(0, int(payload.get("source_start_s") or 0))
+    scene.source_end_s = max(0, int(payload.get("source_end_s") or 0))
+    if scene.source_end_s <= scene.source_start_s:
+        scene.source_start_s = scene.source_end_s = 0
     scene.dramatic_goal = _require_text(payload.get("dramatic_goal"), "dramatic_goal")
     scene.power_geometry = _require_text(payload.get("power_geometry"), "power_geometry")
     if payload.get("asset_prompt") is not None:

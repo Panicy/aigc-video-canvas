@@ -311,7 +311,14 @@ def _episode_text_data(episode: ScriptEpisode, scenes: list[Any]) -> dict[str, A
         scene_bits = [sc.int_ext or "内景", sc.location or "未命名场景"]
         if sc.time_of_day:
             scene_bits.append(sc.time_of_day)
-        lines.append(f"## 第 {sc.scene_no} 场：{'·'.join(scene_bits)}")
+        source_start_s = int(getattr(sc, "source_start_s", 0) or 0)
+        source_end_s = int(getattr(sc, "source_end_s", 0) or 0)
+        source_range = (
+            f"（{source_start_s}—{source_end_s}秒）"
+            if source_end_s > source_start_s
+            else ""
+        )
+        lines.append(f"## 第 {sc.scene_no} 场：{'·'.join(scene_bits)}{source_range}")
         if sc.dramatic_goal:
             lines.append(f"▲ 戏剧目标：{sc.dramatic_goal}")
         for b in sorted(sc.beats, key=lambda x: x.beat_no) if sc.beats else []:

@@ -75,6 +75,17 @@ def test_parse_structured_markdown_keeps_front_matter_out_of_episode_one() -> No
         ("茶室门厅", "内景", "连续"),
         ("茶室柜台", "内景", "连续"),
     ]
+    assert [(s["source_start_s"], s["source_end_s"]) for s in episode.scenes] == [
+        (0, 30),
+        (30, 60),
+        (60, 90),
+    ]
+    assert [sum(b["est_seconds"] for b in s["beats"]) for s in episode.scenes] == [
+        30,
+        30,
+        30,
+    ]
+    assert episode.stats()["est_seconds"] == 90
     actions = [b["action"] for s in episode.scenes for b in s["beats"] if b["action"]]
     assert actions == ["湿抹布擦过旧牌匾。", "周野签下报名表。"]
     assert all("影像方向" not in action and "规则说明" not in action for action in actions)
@@ -92,9 +103,29 @@ def test_parse_structured_markdown_stops_last_episode_before_appendix() -> None:
         ("赛场报到处", "次日早"),
         ("海选牌桌", "稍后"),
     ]
+    assert [(s["source_start_s"], s["source_end_s"]) for s in episode.scenes] == [
+        (0, 45),
+        (45, 90),
+    ]
+    assert episode.stats()["est_seconds"] == 90
     text = "\n".join(
         b["dialogue"] or b["action"] for s in episode.scenes for b in s["beats"]
     )
     assert "附录" not in text
     assert "全剧终" not in text
+
+
+def test_parse_scene_time_range_from_round_trip_scene_head() -> None:
+    parsed = parse_script_full(
+        """# 第1集｜测试\n\n## 第 1 场：内景·仓库·夜（15—42秒）\n▲ 门打开。"""
+    )
+    scene = parsed.episodes[0].parsed.scenes[0]
+
+    assert (scene["location"], scene["time_of_day"], scene["int_ext"]) == (
+        "仓库",
+        "夜",
+        "内景",
+    )
+    assert (scene["source_start_s"], scene["source_end_s"]) == (15, 42)
+    assert sum(beat["est_seconds"] for beat in scene["beats"]) == 27
 

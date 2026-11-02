@@ -55,6 +55,7 @@ function SceneCard({
   gen: ReturnType<typeof useGeneration>
 }) {
   const beats = scene.beats ?? []
+  const sourceDuration = Math.max(0, (scene.source_end_s || 0) - (scene.source_start_s || 0))
 
   return (
     <section className="card-flat p-5" data-scene-id={scene.id}>
@@ -64,13 +65,23 @@ function SceneCard({
         <div className="flex flex-wrap gap-1.5">
           {scene.int_ext && <span className="tag">{scene.int_ext}</span>}
           {scene.time_of_day && <span className="tag">{scene.time_of_day}</span>}
+          {sourceDuration > 0 && (
+            <span
+              className="tag font-mono text-accent"
+              title={`原剧本场次区间，共 ${sourceDuration} 秒`}
+            >
+              {scene.source_start_s}—{scene.source_end_s}s
+            </span>
+          )}
           {(scene.characters ?? []).map((c) => (
             <span key={c} className="tag">
               {c}
             </span>
           ))}
         </div>
-        <span className="ml-auto font-mono text-[10px] text-ink-faint">{beats.length} 拍</span>
+        <span className="ml-auto font-mono text-[10px] text-ink-faint">
+          {beats.length} 拍{sourceDuration > 0 ? ` · ${sourceDuration}s` : ''}
+        </span>
       </div>
 
       {scene.dramatic_goal && (

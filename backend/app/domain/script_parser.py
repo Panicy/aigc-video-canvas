@@ -58,7 +58,8 @@ _NUMBERED_SCENE_HEAD = re.compile(
     r"^\s*#{0,6}\s*(\d{1,3})\s*[-—–]\s*(\d{1,3})\s*[：:]?\s*(.+?)\s*$"
 )
 _SCENE_TIME_RANGE = re.compile(
-    r"\s*[（(]\s*\d+(?:\.\d+)?\s*(?:[-—–~～至]\s*\d+(?:\.\d+)?)?\s*秒\s*[）)]\s*$"
+    r"\s*[（(]\s*(?P<start>\d+(?:\.\d+)?)\s*"
+    r"(?:[-—–~～至]\s*(?P<end>\d+(?:\.\d+)?))?\s*秒\s*[）)]\s*$"
 )
 # 「- EPISODE_ID：EP001」「- DURATION_TARGET：90 秒」—— 头部元信息，不是正文
 _SKILL_META_LINE = re.compile(r"^\s*[-*]\s*[A-Z][A-Z0-9_]{2,}\s*[：:]")
@@ -322,6 +323,50 @@ def _est_action_seconds(text: str) -> float:
     return max(2.0, round(len(text) / 6, 1)) if text else 2.0
 
 
+def _scene_time_range(text: str) -> tuple[str, int, int]:
+    """摘出场头末尾的时码，并保留可落库的起止秒。
+
+    ``01-1 内·茶室·日（0—30秒）`` 不能只删掉括号：它是人写剧本给出的
+    权威节拍区间。没有范围或范围非法时返回 0, 0，继续使用字数估时。
+    """
+    value = text or ""
+    match = _SCENE_TIME_RANGE.search(value)
+    if not match:
+        return value.strip(), 0, 0
+    start = int(round(float(match.group("start") or 0)))
+    end_raw = match.group("end")
+    end = int(round(float(end_raw))) if end_raw is not None else 0
+    if end <= start:
+        start = end = 0
+    return value[: match.start()].strip(), start, end
+
+
+def _fit_beats_to_scene_range(beats: list[dict[str, Any]], duration_s: int) -> None:
+    """按已有相对权重把场次时长分给各拍，整数秒总和严格等于场次区间。"""
+    target = max(0, int(duration_s or 0))
+    if not beats or target <= 0:
+        return
+    count = len(beats)
+    weights = [max(0.1, float(beat.get("est_seconds") or 1)) for beat in beats]
+    # 正常剧本一拍至少一秒；极端情况下拍数多于秒数，只能允许部分拍为 0 秒，
+    # 仍优先尊重作者明确写下的场次时码。
+    base = 1 if target >= count else 0
+    remaining = target - base * count
+    total_weight = sum(weights) or float(count)
+    raw_extras = [remaining * weight / total_weight for weight in weights]
+    extras = [int(value) for value in raw_extras]
+    remainder = remaining - sum(extras)
+    order = sorted(
+        range(count),
+        key=lambda index: raw_extras[index] - extras[index],
+        reverse=True,
+    )
+    for index in order[:remainder]:
+        extras[index] += 1
+    for beat, extra in zip(beats, extras, strict=True):
+        beat["est_seconds"] = base + extra
+
+
 def parse_script_text(text: str) -> ParsedScript:
     """主入口。输入剧本文本，输出结构化草稿（不落库）。"""
     result = ParsedScript()
@@ -363,6 +408,12 @@ def parse_script_text(text: str) -> ParsedScript:
             if placeholder and not cur_scene.get("beats"):
                 cur_scene = None
                 return
+            source_start_s = int(cur_scene.get("source_start_s") or 0)
+            source_end_s = int(cur_scene.get("source_end_s") or 0)
+            if source_end_s > source_start_s:
+                _fit_beats_to_scene_range(
+                    cur_scene.get("beats") or [], source_end_s - source_start_s
+                )
             cur_scene["characters"] = sorted(scene_chars.get(cur_scene["scene_no"], set()))
             scenes.append(cur_scene)
         cur_scene = None
@@ -373,6 +424,8 @@ def parse_script_text(text: str) -> ParsedScript:
         *,
         time_of_day: str | None = None,
         int_ext: str | None = None,
+        source_start_s: int = 0,
+        source_end_s: int = 0,
     ) -> None:
         nonlocal cur_scene
         flush_scene()
@@ -383,6 +436,8 @@ def parse_script_text(text: str) -> ParsedScript:
             # 技能格式已经自己拆好地点/时刻/内外了，别再被 _split_time_and_place 覆盖
             "time_of_day": tod if time_of_day is None else time_of_day,
             "int_ext": ie if int_ext is None else int_ext,
+            "source_start_s": max(0, int(source_start_s or 0)),
+            "source_end_s": max(0, int(source_end_s or 0)),
             "dramatic_goal": "",
             "power_geometry": "",
             "beats": [],
@@ -419,20 +474,39 @@ def parse_script_text(text: str) -> ParsedScript:
         m = _NUMBERED_SCENE_HEAD.match(s)
         if m:
             scene_no += 1
-            rest = _SCENE_TIME_RANGE.sub("", m.group(3)).strip()
+            rest, source_start_s, source_end_s = _scene_time_range(m.group(3))
             ie, loc, tod = _split_skill_scene(rest)
-            new_scene(scene_no, loc, time_of_day=tod, int_ext=ie)
+            new_scene(
+                scene_no,
+                loc,
+                time_of_day=tod,
+                int_ext=ie,
+                source_start_s=source_start_s,
+                source_end_s=source_end_s,
+            )
             continue
         m = _SCENE_HEAD.match(s)
         if m:
             scene_no += 1
-            new_scene(scene_no, m.group(1))
+            rest, source_start_s, source_end_s = _scene_time_range(m.group(1))
+            new_scene(
+                scene_no,
+                rest,
+                source_start_s=source_start_s,
+                source_end_s=source_end_s,
+            )
             continue
         m = _IE_HEAD.match(s)
         if m:
             # 「内景·沈家堂屋·夜」/「外景 河边 黄昏」——行首即场头，无条件开新场
             scene_no += 1
-            new_scene(scene_no, s)
+            rest, source_start_s, source_end_s = _scene_time_range(s)
+            new_scene(
+                scene_no,
+                rest,
+                source_start_s=source_start_s,
+                source_end_s=source_end_s,
+            )
             continue
         # 1b. 技能格式场头：「## EP001-SC01｜内·旧仓库·夜」
         # 尾段是「内外·地点·时刻」，顺序和平台的「内景·地点·夜」不同，
@@ -440,9 +514,16 @@ def parse_script_text(text: str) -> ParsedScript:
         m = _SKILL_SCENE_HEAD.match(s)
         if m:
             scene_no += 1
-            rest = m.group(3)
+            rest, source_start_s, source_end_s = _scene_time_range(m.group(3))
             ie, loc, tod = _split_skill_scene(rest)
-            new_scene(scene_no, loc, time_of_day=tod, int_ext=ie)
+            new_scene(
+                scene_no,
+                loc,
+                time_of_day=tod,
+                int_ext=ie,
+                source_start_s=source_start_s,
+                source_end_s=source_end_s,
+            )
             continue
         # 1c. 头部元信息行（「- EPISODE_ID：EP001」）：不是正文，跳过
         if _SKILL_META_LINE.match(s):

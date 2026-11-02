@@ -29,6 +29,8 @@ def scene_out(s: ScriptScene, *, with_beats: bool = True) -> dict[str, Any]:
         "location": s.location,
         "time_of_day": s.time_of_day,
         "int_ext": s.int_ext,
+        "source_start_s": s.source_start_s,
+        "source_end_s": s.source_end_s,
         "dramatic_goal": s.dramatic_goal,
         "power_geometry": s.power_geometry,
         "asset_prompt": s.asset_prompt,
