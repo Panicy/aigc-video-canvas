@@ -24,7 +24,7 @@ SKILL_NAME = "sd-storyboard-engine"
 SKILL_VERSION = "7.4.26"
 MAX_SEGMENT_SECONDS = 15
 H3_DURATIONS = tuple(range(4, 16))
-MAX_SKILL_BRIEF_CHARS = 8000
+MAX_SKILL_BRIEF_CHARS = 3200
 # 分镜场次的推理量差异很大；Spark 会把 reasoning_content 也计入
 # completion_tokens。应用侧不再设置 max_tokens，由模型自身上下文上限负责收口。
 MAX_OUTPUT_TOKENS: int | None = None
@@ -65,6 +65,34 @@ def _scene_route(beats: list[Any]) -> str:
     return "drama"
 
 
+def _keyword_brief(
+    text: str,
+    *,
+    heading: str,
+    terms: tuple[str, ...],
+    limit: int,
+) -> str:
+    """从已安装技能原文中编译本任务真正执行的条款。
+
+    技能文件包含流程说明、历史、人工交付模板和多类产物的区分；
+    自动分镜调用只需其中的导演、连续性与故事板硬条款。
+    """
+    selected: list[str] = [heading]
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(">"):
+            continue
+        if not any(term in line for term in terms) or line in seen:
+            continue
+        candidate = "\n".join([*selected, line])
+        if len(candidate) > limit:
+            continue
+        selected.append(line)
+        seen.add(line)
+    return "\n".join(selected)
+
+
 def _route_panel_minimum(route: str) -> int:
     return 8 if route == "fantasy_combat" else 6 if route == "combat" else 4
 
@@ -85,20 +113,40 @@ def build_skill_brief(route: str = "drama") -> str:
             hint="检查 backend/data/skills/sd-storyboard-engine 及 references",
         ) from exc
 
-    # 只投喂本任务真正执行的三章。旧流程把整份输出模板、示例和表演供给库
-    # 重复塞进 system prompt，而 JSON 数据合同里已经逐项声明这些字段，单次输入
-    # 会膨胀到 2.4~3 万字。这里仍以安装的老李技能原文为标准，但去掉重复示例。
+    # 仍从已安装的老李技能原文取条款，但只编译这次调用会执行的
+    # 导演、连续性和故事板规则。JSON 字段、交付说明和示例由数据合同负责。
     parts = [
-        _section(skill, "## 四、工作流程", "## 五、", 2600),
-        _section(skill, "## 六、高频铁律速查", "## 七、故事板图", 1800),
-        _section(skill, "## 七、故事板图", "## 八、", 3200),
+        _keyword_brief(
+            _section(skill, "## 四、工作流程", "## 五、"),
+            heading="## 四、工作流程",
+            terms=("场景空间类型", "情绪节奏曲线", "人物数量和空间关系", "场景锚点", "轴线", "台词清点", "镜头经济性", "表演三要素"),
+            limit=1150,
+        ),
+        _keyword_brief(
+            _section(skill, "## 六、高频铁律速查", "## 七、故事板图"),
+            heading="## 六、高频铁律速查",
+            terms=("锚点名称", "180°轴线", "相邻镜头衔接", "表演克制", "每句台词必挂", "重音字", "台词零擅删", "严禁BGM"),
+            limit=1050,
+        ),
+        _keyword_brief(
+            _section(skill, "## 七、故事板图", "## 八、"),
+            heading="## 七、故事板图",
+            terms=("每段一张", "七态动作相位", "出口帧 =", "CLEAN_GRID", "面板边界", "不得新造内容", "干净版不得"),
+            limit=850,
+        ),
     ]
     route_skill = ""
     route_name = {"combat": "sd-combat-engine", "fantasy_combat": "sd-xuanhuan-engine"}.get(route)
     if route_name:
         route_path = Path(settings.skills_root) / route_name / "SKILL.md"
         try:
-            route_skill = route_path.read_text(encoding="utf-8")[:6500]
+            route_text = route_path.read_text(encoding="utf-8")
+            route_skill = _keyword_brief(
+                route_text,
+                heading=f"## {route_name} 路由条款",
+                terms=("一镜一动一反馈", "攻防", "终结", "运镜锁", "轴线", "动作动力链", "受力反馈"),
+                limit=1000,
+            )
         except OSError as exc:
             raise ValidationError(
                 f"漫剧老李子技能 {route_name} 未安装完整",
@@ -713,7 +761,7 @@ def _source_payload(project: Any, episode: Any, scene: Any, beats: list[Any]) ->
             for b in beats
         ],
     }
-    return json.dumps(source, ensure_ascii=False, indent=2)
+    return json.dumps(source, ensure_ascii=False, separators=(",", ":"))
 
 
 def _system_prompt(route: str) -> str:
