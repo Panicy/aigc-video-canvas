@@ -68,7 +68,7 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 17
+H3_COMPILER_REVISION = 18
 
 _REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video|Audio)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
@@ -372,7 +372,13 @@ def _ensure_voice_summary_labels(summary: str, manifest: list[dict[str, str]]) -
 
 
 def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> str:
-    """Bind planning and continuity pictures in the Ref2VA style opening."""
+    """Deterministically bind every supplied reference in the style opening."""
+    missing_subjects = [
+        item
+        for item in manifest
+        if item.get("role") in {"character", "scene", "prop", "reference"}
+        and item["label"] not in detail
+    ]
     missing_storyboards = [
         item["label"]
         for item in manifest
@@ -398,9 +404,22 @@ def _bind_storyboard_references(detail: str, manifest: list[dict[str, str]]) -> 
         and not missing_continuity
         and not missing_continuity_videos
         and not missing_voices
+        and not missing_subjects
     ):
         return detail
     bindings: list[str] = []
+    for item in missing_subjects:
+        label = item["label"]
+        name = item.get("subject_name") or item.get("name") or "参考素材"
+        role = item.get("role") or "reference"
+        if role == "character":
+            bindings.append(f"人物{name}的身份、面部、发型、服装与身体比例由 {label} 锁定。")
+        elif role == "scene":
+            bindings.append(f"场景{name}的空间布局、固定结构、材质与光线由 {label} 锁定。")
+        elif role == "prop":
+            bindings.append(f"道具{name}的外形、材质、磨损与尺度由 {label} 锁定。")
+        else:
+            bindings.append(f"本段可见特征使用 {label} 作为参考。")
     if missing_continuity:
         bindings.append("开场构图使用 " + "、".join(missing_continuity) + " 保留人物位置、朝向、视线、持物与场景结构。")
     if missing_continuity_videos:

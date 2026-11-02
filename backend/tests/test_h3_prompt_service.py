@@ -319,6 +319,25 @@ def test_storyboard_reference_is_bound_in_style_opening() -> None:
     assert "使用 <Picture 1> 作为弱故事板参考" in bound.split("[Shot 1]", 1)[0]
 
 
+def test_all_visual_subject_references_are_bound_before_gate() -> None:
+    detail = "冷蓝侧光塑造旧仓库纵深。 [Shot 1] <Subject 1> 转身看向铁门。"
+    bound = _bind_storyboard_references(
+        detail,
+        [
+            {"label": "<Subject 1>", "role": "character", "subject_name": "林遥"},
+            {"label": "<Subject 2>", "role": "character", "subject_name": "阿青"},
+            {"label": "<Subject 3>", "role": "scene", "subject_name": "旧仓库"},
+            {"label": "<Subject 4>", "role": "prop", "subject_name": "账本"},
+        ],
+    )
+    opening = bound.split("[Shot 1]", 1)[0]
+
+    assert "<Subject 2>" in opening
+    assert "<Subject 3>" in opening
+    assert "<Subject 4>" in opening
+    assert "<Subject 1>" in bound
+
+
 def test_continuity_frame_is_bound_before_first_shot() -> None:
     detail = "Cold blue side light defines the scene. [Shot 1] <Subject 2> turns toward the door."
     bound = _bind_storyboard_references(
