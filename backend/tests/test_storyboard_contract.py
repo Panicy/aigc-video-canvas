@@ -4,11 +4,13 @@ from app.domain.services.storyboard_writer_service import (
     H3_DURATIONS,
     MAX_SKILL_BRIEF_CHARS,
     MAX_OUTPUT_TOKENS,
+    _close_truncated_json,
     _json_object,
     build_skill_brief,
     _duration_plan,
     _route_panel_minimum,
     _scene_route,
+    _validate_and_normalize,
     _validate_blackout_shots,
 )
 from app.domain.services.storyboard_service import _storyboard_video_safe
@@ -48,6 +50,18 @@ def test_storyboard_json_does_not_hide_non_delimiter_damage() -> None:
         _json_object('{"segments":[{"action":"他说"坏了"}]}')
 
 
+def test_storyboard_can_close_only_structurally_complete_truncated_json() -> None:
+    closed, count = _close_truncated_json(
+        '{"segments":[{"storyboard":{"exit_frame":{"axis":"左右"}}}'
+    )
+    assert count == 2
+    assert _json_object(closed)["segments"][0]["storyboard"]["exit_frame"]["axis"] == "左右"
+
+    unchanged, count = _close_truncated_json('{"segments":[{"action":"还没说完')
+    assert count == 0
+    assert unchanged.endswith("还没说完")
+
+
 def test_scene_route_selects_drama_combat_and_fantasy_contracts() -> None:
     beat = lambda text: SimpleNamespace(action=text, stage_note="", dialogue="")  # noqa: E731
     assert _scene_route([beat("她推开门，停在桌边")]) == "drama"
@@ -79,3 +93,79 @@ def test_blackout_must_be_short_final_cue_without_visible_events_afterward() -> 
 def test_blackout_storyboard_stays_previs_only() -> None:
     assert _storyboard_video_safe("四格展示起势、过程、反应和出口。")
     assert not _storyboard_video_safe("第四格：底部黑暗吞没一切。")
+
+
+def test_storyboard_engineering_fields_are_compiled_locally() -> None:
+    frame = {
+        "characters": "甲站在桌左侧",
+        "hands": "右手按住桌面",
+        "props": "杯子在桌中央",
+        "light": "右侧窗光",
+        "axis": "甲与桌面轴线",
+        "unfinished_action": "甲正要抬手",
+    }
+    value = {
+        "scene_plan": {},
+        "segments": [
+            {
+                "shots": [
+                    {
+                        "beat_start": 1,
+                        "beat_end": 1,
+                        "duration_s": 4,
+                        "shot_size": "中景",
+                        "camera_view": "斜角30-60°",
+                        "camera_move": "固定",
+                        "anchor_character": "甲",
+                        "narrative_function": "建立决定",
+                        "action": "甲按住杯子后抬眼。",
+                        "expression": "眼睑微收，呼吸放慢。",
+                        "state_before": "低头",
+                        "state_after": "抬眼",
+                        "dialogue": "",
+                        "emphasis": "",
+                        "tone": "冷",
+                        "sound": "杯底碰桌",
+                        "light": "右侧窗光",
+                    }
+                ],
+                "storyboard": {
+                    "layout": "2×2",
+                    "panels": [
+                        {
+                            "phase": phase,
+                            "shot_no": 1,
+                            "description": f"{phase}画面",
+                            "blocking_and_gaze": "甲在左侧朝右看",
+                            "asset_refs": ["图CHR-甲", "图SCN-室内"],
+                        }
+                        for phase in ("起始", "过程", "反应", "出口")
+                    ],
+                    "entrance_frame": dict(frame),
+                    "exit_frame": dict(frame),
+                },
+            }
+        ],
+    }
+
+    payload = _validate_and_normalize(
+        value,
+        beat_numbers=[1],
+        source_dialogues=[],
+        source_duration_s=4,
+        scene_id="scene-1",
+        locks={"model_version": "minimax-h3", "aspect_ratio": "9:16"},
+        duration_plan=[4],
+    )[0]
+    board = payload["seven_seg"]["storyboard"]
+
+    assert board["panel_count"] == 4
+    assert [panel["panel_id"] for panel in board["panels"]] == [
+        "段1-P1",
+        "段1-P2",
+        "段1-P3",
+        "段1-P4",
+    ]
+    assert all(panel["camera"] == "中景 / 斜角30-60° / 固定" for panel in board["panels"])
+    assert "CLEAN_GRID" in board["clean_grid_prompt"]
+    assert "全图无文字" in board["clean_grid_prompt"]

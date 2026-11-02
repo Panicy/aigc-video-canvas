@@ -29,6 +29,7 @@ MAX_OUTPUT_TOKENS = 7000
 
 _BRIEF_CACHE: dict[str, str] = {}
 ACTION_PHASES = ("起始", "过程", "接触", "顶点", "结果", "反应", "出口")
+EXIT_FRAME_KEYS = ("characters", "hands", "props", "light", "axis", "unfinished_action")
 
 _FANTASY_ACTION_WORDS = (
     "法术", "灵力", "剑气", "剑阵", "法阵", "法相", "雷劫", "御剑", "结印", "妖", "魔", "仙", "神力", "大招",
@@ -165,6 +166,45 @@ def _json_object(raw: str) -> dict[str, Any]:
     return value
 
 
+def _close_truncated_json(raw: str) -> tuple[str, int]:
+    """仅当模型在一个完整 JSON 值之后到达输出上限时补齐尾部结构。
+
+    若输出停在字符串中或括号已错位，不猜测业务内容，交给合同失败处理。
+    """
+    text = (raw or "").strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    if start < 0:
+        return raw, 0
+    payload = text[start:]
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    pairs = {"}": "{", "]": "["}
+    for char in payload:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "[{":
+            stack.append(char)
+        elif char in "]}":
+            if not stack or stack[-1] != pairs[char]:
+                return raw, 0
+            stack.pop()
+    if in_string or not stack:
+        return raw, 0
+    suffix = "".join("}" if char == "{" else "]" for char in reversed(stack))
+    return payload + suffix, len(stack)
+
+
 def _text(value: Any, limit: int = 4000) -> str:
     return str(value or "").strip()[:limit]
 
@@ -174,6 +214,51 @@ def _int(value: Any, default: int = 0) -> int:
         return int(round(float(value)))
     except (TypeError, ValueError):
         return default
+
+
+def _panel_camera(shot: dict[str, Any]) -> str:
+    """面板的机位字符由已验收的文字分镜编译，不再让模型重复输出。"""
+    return " / ".join(
+        value
+        for value in (
+            _text(shot.get("shot_size"), 32),
+            _text(shot.get("camera_view"), 32),
+            _text(shot.get("camera_move"), 32),
+        )
+        if value
+    )
+
+
+def _compile_clean_grid_prompt(
+    *,
+    layout: str,
+    panels: list[dict[str, Any]],
+) -> str:
+    """把已验收的动作相位编译成稳定的 CLEAN_GRID 生图提示词。
+
+    面板内容仍由老李分镜模型设计；系统只组装版式、机位和负向约束，
+    避免模型在 JSON 内把同一信息再写一遍。
+    """
+    cells: list[str] = []
+    assets: list[str] = []
+    for panel in panels:
+        refs = [_text(item, 80) for item in panel.get("asset_refs") or [] if _text(item, 80)]
+        for ref in refs:
+            if ref not in assets:
+                assets.append(ref)
+        cells.append(
+            f"{panel['panel_id']}[{panel['phase']}] {panel['camera']}："
+            f"{_text(panel.get('description'), 800)}；"
+            f"站位与视线：{_text(panel.get('blocking_and_gaze'), 500)}"
+        )
+    return (
+        f"竖屏漫剧动作相位故事板，{layout or str(len(panels)) + '格'} CLEAN_GRID，"
+        f"各格按顺序展示同一段连续动作。"
+        + " | ".join(cells)
+        + (f"。统一绑定资产：{'、'.join(assets)}" if assets else "")
+        + "。人物外观、服装、场景空间、道具、光线和轴线连续；"
+        "面板边界清晰；全图无文字、无字幕、无箭头、无水印、无界面标注。"
+    )[:7000]
 
 
 def _duration_plan(source_duration_s: int) -> list[int]:
@@ -425,25 +510,29 @@ def _validate_and_normalize(
         invalid_phases = [phase for phase in phases if phase not in ACTION_PHASES]
         if invalid_phases:
             raise ValueError(f"段{segment_no} 含非法动作相位：{invalid_phases}")
-        if _int(storyboard.get("panel_count")) != len(panels):
-            raise ValueError(f"段{segment_no} 的 panel_count 与 panels 数量不一致")
+        # panel_count、panel_id 和 camera 都能由顺序与已验收镜头确定生成，
+        # 属于工程字段，不应占用模型输出 token。
+        storyboard["panel_count"] = len(panels)
         for panel_no, panel in enumerate(panels, start=1):
             if not isinstance(panel, dict):
                 raise ValueError(f"段{segment_no} 面板{panel_no} 不是对象")
-            required = ("panel_id", "phase", "shot_no", "camera", "description", "blocking_and_gaze", "asset_refs")
+            required = ("phase", "shot_no", "description", "blocking_and_gaze", "asset_refs")
             if any(not panel.get(key) for key in required):
                 raise ValueError(f"段{segment_no} 面板{panel_no} 缺少动作相位、镜头信息、站位或资产引用")
             expected_panel_id = f"段{segment_no}-P{panel_no}"
-            if _text(panel.get("panel_id"), 32) != expected_panel_id:
-                raise ValueError(f"段{segment_no} 面板编号必须连续，当前应为 {expected_panel_id}")
+            panel["panel_id"] = expected_panel_id
             shot_ref = _int(panel.get("shot_no"))
             if shot_ref <= 0 or shot_ref > len(shots):
                 raise ValueError(f"段{segment_no} 面板{panel_no} 引用了不存在的镜头 {shot_ref}")
             if not isinstance(panel.get("asset_refs"), list):
                 raise ValueError(f"段{segment_no} 面板{panel_no} 的资产引用必须是数组")
+            panel["camera"] = _panel_camera(shots[shot_ref - 1])
         clean_prompt = _text(storyboard.get("clean_grid_prompt"), 7000)
         if not clean_prompt:
-            raise ValueError(f"段{segment_no} 缺少可生图的 CLEAN_GRID 提示词")
+            clean_prompt = _compile_clean_grid_prompt(
+                layout=_text(storyboard.get("layout"), 32),
+                panels=panels,
+            )
         # “画面无字”与“无文字”语义相同，不值得让模型整场重写。平台统一补齐
         # 生图负向约束，保证下游拿到的提示词使用固定口径。
         if "无文字" not in clean_prompt:
@@ -452,23 +541,19 @@ def _validate_and_normalize(
         exit_frame = storyboard.get("exit_frame")
         if not isinstance(exit_frame, dict):
             raise ValueError(f"段{segment_no} 缺少出口帧六项")
-        exit_keys = ("characters", "hands", "props", "light", "axis", "unfinished_action")
-        if any(not _text(exit_frame.get(key), 500) for key in exit_keys):
+        if any(not _text(exit_frame.get(key), 500) for key in EXIT_FRAME_KEYS):
             raise ValueError(f"段{segment_no} 的出口帧六项未写全")
 
         entrance = storyboard.get("entrance_frame")
-        if not isinstance(entrance, dict) or any(not _text(entrance.get(key), 500) for key in exit_keys):
-            raise ValueError(f"段{segment_no} 的入口帧六项未写全")
         if previous_exit is not None:
-            mismatched = [
-                key for key in exit_keys
-                if _text(previous_exit.get(key), 500) != _text(entrance.get(key), 500)
-            ]
-            if mismatched:
-                raise ValueError(
-                    f"段{segment_no - 1}出口与段{segment_no}入口不一致：{mismatched}；"
-                    "下一段入口六项必须逐字继承上一段出口"
-                )
+            # 段缝是确定性工程继承：直接复制上一段出口，从数据层
+            # 消除“模型要求自己逐字重写”导致的不一致与 token 浪费。
+            entrance = dict(previous_exit)
+            storyboard["entrance_frame"] = entrance
+        elif not isinstance(entrance, dict) or any(
+            not _text(entrance.get(key), 500) for key in EXIT_FRAME_KEYS
+        ):
+            raise ValueError(f"段{segment_no} 的入口帧六项未写全")
 
         p3_checklist = (
             f"故事板图：段{segment_no} ✅ {len(panels)}格({storyboard.get('layout')})"
@@ -608,9 +693,9 @@ def _user_prompt(
 4. 枚举只能取：shot_size={json.dumps(camera_rules.SHOT_SIZE, ensure_ascii=False)}；camera_view={json.dumps(camera_rules.CAMERA_VIEW, ensure_ascii=False)}；camera_move={json.dumps(camera_rules.CAMERA_MOVE, ensure_ascii=False)}。
 5. 每镜必须写 narrative_function、action、expression、anchor_character、状态前后、光影、色调、声音；有台词必须写 emphasis 重音。
 6. 每段 storyboard 至少 4 格，起始→过程→反应→出口；复杂动作按七态增加。出口帧写全人物、手位、道具状态、光影、轴线、未完成动作。
-7. 每段必须给 clean_grid_prompt，明确 2×2 或相应版式、逐面板画面、统一画风和资产占位，并明确禁止任何文字/字幕/箭头/水印。
-8. 本场路由为 {route}；故事板格数下限为 {_route_panel_minimum(route)}，面板编号必须为 段N-P1...连续编号，每格必须填写 camera。
-9. 多段时，下一段 entrance_frame 六项必须逐字复制上一段 exit_frame 六项，再从该状态继续动作。
+7. 你只需设计每格的动作相位、所属镜头、画面、站位/视线和资产引用。panel_count、panel_id、camera 和 clean_grid_prompt 由系统根据正式分镜编译，禁止输出这些重复字段。
+8. 本场路由为 {route}；故事板格数下限为 {_route_panel_minimum(route)}，起始格到出口格之间保持动作、站位、视线与道具状态连续。
+9. 只有第 1 段需写 entrance_frame 六项；后续段禁止输出 entrance_frame，系统会把上一段 exit_frame 逐字复制为入口帧。
 10. 黑场只能作为本段最后 0.1~0.6 秒的收尾声画点，必须写明准确时长；黑场前完成所有可见动作，纯黑后只允许声音，禁止再写灰尘、剪影或人物等可见事件。
 
 本场 H3 工程分段已经由系统计算完成：必须恰好输出 {len(duration_plan)} 段，按顺序每段总时长为
@@ -622,11 +707,10 @@ JSON 结构：
   "segments": [{{
     "shots": [{{"beat_start":1,"beat_end":2,"duration_s":5,"shot_size":"中景","camera_view":"斜角30-60°","camera_move":"固定","anchor_character":"角色名","narrative_function":"本镜推进的信息/关系/决策","action":"具体可见动作","expression":"具体面部肌肉/眼神/呼吸","state_before":"动作前人物与道具状态","state_after":"动作后人物与道具状态","dialogue":"原文台词或空串","emphasis":"重音或空串","tone":"","sound":"环境音/动作音/人声，不写BGM","light":"光源与色调"}}],
     "storyboard": {{
-      "layout":"2×2", "panel_count":4,
-      "panels":[{{"panel_id":"段1-P1","phase":"起始","shot_no":1,"camera":"","description":"","blocking_and_gaze":"","asset_refs":["图CHR-待绑定","图SCN-待绑定"]}}],
+      "layout":"2×2",
+      "panels":[{{"phase":"起始","shot_no":1,"description":"","blocking_and_gaze":"","asset_refs":["图CHR-待绑定","图SCN-待绑定"]}}],
       "entrance_frame":{{"characters":"","hands":"","props":"","light":"","axis":"","unfinished_action":""}},
-      "exit_frame":{{"characters":"","hands":"","props":"","light":"","axis":"","unfinished_action":""}},
-      "clean_grid_prompt":"完整可直接生图的 CLEAN_GRID 提示词，画面无文字"
+      "exit_frame":{{"characters":"","hands":"","props":"","light":"","axis":"","unfinished_action":""}}
     }}
   }}]
 }}"""
@@ -655,6 +739,7 @@ async def design_scene(
         # 分镜 JSON 较长。非流式请求要等模型完整输出才回首字节，很容易在
         # 240 秒处被代理切断；流式读取会持续收到增量，同时日志能显示真实进度。
         chunks: list[str] = []
+        finish_reason = ""
         async for event in client.stream(
             [
                 {"role": "system", "content": _system_prompt(route)},
@@ -666,9 +751,33 @@ async def design_scene(
         ):
             if event.kind == "text":
                 chunks.append(event.text)
+            elif event.kind == "done":
+                finish_reason = event.finish_reason
         raw = "".join(chunks)
+        parse_input, closed_count = (
+            _close_truncated_json(raw) if finish_reason == "length" else (raw, 0)
+        )
         try:
-            parsed, json_repairs = _json_object_with_repairs(raw)
+            parsed, json_repairs = _json_object_with_repairs(parse_input)
+            if closed_count:
+                from app.domain.services import activity_log
+
+                activity_log.record(
+                    "storyboard",
+                    f"挽救被截断 JSON · 第{episode.episode_no}集第{scene.scene_no}场",
+                    f"模型在完整字段后到达上限；本地补齐 {closed_count} 个尾部括号并继续正常门禁",
+                    status="info",
+                    meta={
+                        "episode_no": episode.episode_no,
+                        "scene_no": scene.scene_no,
+                        "attempt": attempt + 1,
+                        "finish_reason": finish_reason,
+                        "closed_structures": closed_count,
+                        "output_chars": len(raw),
+                        "phase": "truncated_json_closed_locally",
+                    },
+                    project_id=project.id,
+                )
             if json_repairs:
                 from app.domain.services import activity_log
 
@@ -716,6 +825,31 @@ async def design_scene(
             )
         except (ValueError, json.JSONDecodeError) as exc:
             last_error = str(exc)
+            if finish_reason == "length":
+                last_error = (
+                    f"模型输出达到 {MAX_OUTPUT_TOKENS} token 上限并被截断；"
+                    f"截断位置尚未包含完整分镜合同（{last_error}）"
+                )
+                from app.domain.services import activity_log
+
+                activity_log.record(
+                    "storyboard",
+                    f"拆镜输出被截断 · 第{episode.episode_no}集第{scene.scene_no}场",
+                    f"{last_error}；已停止自动生成完整第二版，避免重复消耗",
+                    status="fail",
+                    meta={
+                        "episode_no": episode.episode_no,
+                        "scene_no": scene.scene_no,
+                        "attempt": attempt + 1,
+                        "max_tokens": MAX_OUTPUT_TOKENS,
+                        "finish_reason": finish_reason,
+                        "output_chars": len(raw),
+                        "phase": "output_truncated",
+                        "next_action": "已压缩输出合同；重试本场时不会再输出重复工程字段",
+                    },
+                    project_id=project.id,
+                )
+                break
             log.warning(
                 "老李分镜合同校验失败 episode=%s scene=%s attempt=%s: %s",
                 episode.episode_no,
