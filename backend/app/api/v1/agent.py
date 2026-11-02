@@ -22,7 +22,7 @@ from sqlalchemy import select
 from app.db.session import session_scope
 from app.deps import CurrentUser, SessionDep
 from app.domain.models.user import AppUser
-from app.domain.services import agent_service, project_service
+from app.domain.services import activity_log, agent_service, project_service
 from app.errors import AppError, NotFound, ValidationError
 from app.logging import get_logger
 
@@ -176,9 +176,22 @@ async def switch_model(
     catalog.resolve_llm_model(model)
     await agent_service._client_for(session, model)
     row = await agent_service.get_owned_session(session, user, session_id)
+    previous_model = row.model
     row.model = model
     await session.commit()
     await session.refresh(row)
+    activity_log.record(
+        "llm",
+        "大脑模型已切换",
+        f"{previous_model or '默认模型'} → {row.model}",
+        status="ok",
+        project_id=row.project_id,
+        meta={
+            "session_id": row.id,
+            "previous_model": previous_model,
+            "model": row.model,
+        },
+    )
     return {"id": row.id, "model": row.model}
 
 

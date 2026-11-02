@@ -15,6 +15,12 @@ import type {
 } from '@/api/types'
 import AppHeader from '@/components/AppHeader'
 import { Icon } from '@/features/canvas/icons'
+import {
+  BRAIN_MODEL_CHANGED_EVENT,
+  readBrainModelPreference,
+  saveBrainModelPreference,
+  type BrainModelChangedDetail,
+} from '@/features/generation/brainModelPreference'
 
 type LiveBlock =
   | { kind: 'text'; text: string }
@@ -456,6 +462,7 @@ export default function AgentPage({
   onCanvasChangedRef.current = onCanvasChanged
   const onScriptChangedRef = useRef(onScriptChanged)
   onScriptChangedRef.current = onScriptChanged
+  const switchingModelRef = useRef<string>('')
 
   const loadSessions = useCallback(async () => {
     if (!projectId) return
@@ -482,9 +489,11 @@ export default function AgentPage({
           const provider = m.providers.find((candidate) => candidate.provider === item.provider)
           return provider?.configured && provider?.enabled
         })
+        const savedModel = readBrainModelPreference(projectId)
         setLlmModel(
           (cur) =>
             cur ||
+            availableLlm.find((item) => item.model === savedModel)?.model ||
             availableLlm.find((item) => item.model === m.catalog?.default_llm_model)?.model ||
             availableLlm[0]?.model ||
             m.catalog?.default_llm_model ||
@@ -527,6 +536,56 @@ export default function AgentPage({
     const sessionModel = sessions.find((item) => item.id === current)?.model
     if (sessionModel) setLlmModel(sessionModel)
   }, [current, sessions])
+
+  const applyBrainModel = useCallback(
+    async (newModel: string, announce = true) => {
+      if (!newModel || switchingModelRef.current === newModel) return
+      const previousModel = sessions.find((item) => item.id === current)?.model || llmModel
+      switchingModelRef.current = newModel
+      try {
+        if (current && previousModel !== newModel) {
+          await api.patch(`/agent/sessions/${current}/model`, { model: newModel })
+          setSessions((items) =>
+            items.map((item) => (item.id === current ? { ...item, model: newModel } : item)),
+          )
+        }
+        setLlmModel(newModel)
+        saveBrainModelPreference(projectId, newModel, 'agent')
+        if (announce) {
+          setNotice(current ? `已切换大脑模型 → ${newModel}` : `新会话将使用大脑模型：${newModel}`)
+        }
+      } catch (e) {
+        setLlmModel(previousModel)
+        if (previousModel) saveBrainModelPreference(projectId, previousModel, 'agent')
+        setNotice(`切换模型失败：${e instanceof ApiError ? e.message : '未知错误'}`)
+      } finally {
+        switchingModelRef.current = ''
+      }
+    },
+    [current, llmModel, projectId, sessions],
+  )
+
+  useEffect(() => {
+    const syncProjectSelection = (raw: Event) => {
+      const detail = (raw as CustomEvent<BrainModelChangedDetail>).detail
+      if (detail?.projectId === projectId && detail.source === 'generation') {
+        void applyBrainModel(detail.model)
+      }
+    }
+    window.addEventListener(BRAIN_MODEL_CHANGED_EVENT, syncProjectSelection)
+    return () => window.removeEventListener(BRAIN_MODEL_CHANGED_EVENT, syncProjectSelection)
+  }, [applyBrainModel, projectId])
+
+  // 智能体面板稍后才展开时，也要把项目此前选中的模型应用到当前会话。
+  useEffect(() => {
+    if (!catalog || !current) return
+    const preferred = readBrainModelPreference(projectId)
+    const sessionModel = sessions.find((item) => item.id === current)?.model
+    const available = catalog.catalog.llm.some((item) => item.model === preferred)
+    if (preferred && available && sessionModel && preferred !== sessionModel) {
+      void applyBrainModel(preferred, false)
+    }
+  }, [applyBrainModel, catalog, current, projectId, sessions])
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
@@ -912,24 +971,7 @@ export default function AgentPage({
                           disabled: !available,
                         }
                       })}
-                      onChange={async (newModel) => {
-                        const previousModel = llmModel
-                        if (current) {
-                          try {
-                            await api.patch(`/agent/sessions/${current}/model`, { model: newModel })
-                            setLlmModel(newModel)
-                            setNotice(`已切换大脑模型 → ${newModel}`)
-                          } catch (e) {
-                            setLlmModel(previousModel)
-                            setNotice(
-                              `切换模型失败：${e instanceof ApiError ? e.message : '未知错误'}`,
-                            )
-                          }
-                        } else {
-                          setLlmModel(newModel)
-                          setNotice(`新会话将使用大脑模型：${newModel}`)
-                        }
-                      }}
+                      onChange={(newModel) => void applyBrainModel(newModel)}
                     />
                   )}
                 </div>

@@ -18,6 +18,12 @@ import type {
   Shot,
 } from '@/api/types'
 import { notifyBalanceChanged } from '@/features/billing/useBalance'
+import {
+  BRAIN_MODEL_CHANGED_EVENT,
+  readBrainModelPreference,
+  saveBrainModelPreference,
+  type BrainModelChangedDetail,
+} from '@/features/generation/brainModelPreference'
 
 const ACTIVE: GenerationStatus[] = ['queued', 'submitted', 'running']
 
@@ -59,7 +65,7 @@ export function useGeneration(projectId: string) {
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null)
   const [model, setModel] = useState<string>('')
   const [videoModel, setVideoModel] = useState<string>('')
-  const [llmModel, setLlmModel] = useState<string>('')
+  const [llmModel, setLlmModelState] = useState<string>('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<Record<string, boolean>>({})
   const [errors, setErrors] = useState<Record<string, string>>({})
@@ -103,8 +109,8 @@ export function useGeneration(projectId: string) {
         setModel((cur) => cur || preferred?.model || '')
         setVideoModel((cur) => cur || m.catalog.default_video_model || m.catalog.video?.[0]?.model || '')
         const availableLlm = m.catalog.llm.filter((item) => providerReady[item.provider])
-        const savedLlm = window.localStorage.getItem(`aidrama:llm-model:${projectId}`) || ''
-        setLlmModel((cur) => {
+        const savedLlm = readBrainModelPreference(projectId)
+        setLlmModelState((cur) => {
           const requested = cur || savedLlm
           if (requested && availableLlm.some((item) => item.model === requested)) return requested
           const preferred = availableLlm.find((item) => item.model === m.catalog.default_llm_model)
@@ -114,9 +120,24 @@ export function useGeneration(projectId: string) {
       .catch(() => setError('模型目录加载失败'))
   }, [projectId, refresh])
 
+  const setLlmModel = useCallback(
+    (nextModel: string) => {
+      setLlmModelState(nextModel)
+      saveBrainModelPreference(projectId, nextModel, 'generation')
+    },
+    [projectId],
+  )
+
   useEffect(() => {
-    if (llmModel) window.localStorage.setItem(`aidrama:llm-model:${projectId}`, llmModel)
-  }, [llmModel, projectId])
+    const syncAgentSelection = (raw: Event) => {
+      const detail = (raw as CustomEvent<BrainModelChangedDetail>).detail
+      if (detail?.projectId === projectId && detail.source === 'agent') {
+        setLlmModelState(detail.model)
+      }
+    }
+    window.addEventListener(BRAIN_MODEL_CHANGED_EVENT, syncAgentSelection)
+    return () => window.removeEventListener(BRAIN_MODEL_CHANGED_EVENT, syncAgentSelection)
+  }, [projectId])
 
   const hasActive = useMemo(() => tasks.some(isActive), [tasks])
 

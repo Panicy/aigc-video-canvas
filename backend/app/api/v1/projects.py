@@ -227,8 +227,10 @@ async def _generate_outline(
             ).first()
             if convo is None:
                 convo = await agent_service.create_session(
-                    s, user, project_id, title=f"选题与大纲 · {name}"
+                    s, user, project_id, title=f"选题与大纲 · {name}", model=model
                 )
+            elif model:
+                convo.model = model
             brief = (
                 f"《{name}》——{total_episodes} 集漫剧，每集约 {target_duration_s} 秒。\n"
                 f"选题：{description or '（未提供，请根据项目名提出一个明确、可连续推进的故事方向）'}\n"
@@ -419,7 +421,7 @@ async def _auto_produce_script(
                 return
 
             convo = await agent_service.create_session(
-                s, user, project_id, title=f"自动出剧本 · {name}"
+                s, user, project_id, title=f"自动出剧本 · {name}", model=model
             )
             brief = (
                 f"为《{name}》创作 {total_episodes} 集项目剧本，每集目标约 {target_duration_s} 秒。\n"
