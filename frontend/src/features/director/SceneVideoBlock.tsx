@@ -6,7 +6,15 @@ import SceneSegmentWorkbench from '@/features/director/SceneSegmentWorkbench'
 import type { useGeneration } from '@/features/generation/useGeneration'
 
 function errorText(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) return `${error.message}${error.hint ? `\n${error.hint}` : ''}`
+  if (error instanceof ApiError) {
+    const detail =
+      typeof error.detail === 'string'
+        ? error.detail
+        : error.detail
+          ? JSON.stringify(error.detail, null, 2)
+          : ''
+    return [error.message, detail, error.hint].filter(Boolean).join('\n')
+  }
   return error instanceof Error ? error.message : fallback
 }
 

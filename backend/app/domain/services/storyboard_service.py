@@ -444,14 +444,18 @@ async def design_storyboard_scene_with_skill(
             "phase": "design",
         },
     )
-    payloads = await storyboard_writer_service.design_scene(
-        session,
-        model=model,
-        project=project,
-        episode=episode,
-        scene=scene,
-        beats=beats,
-    )
+    activity_token = activity_log.project_id_var.set(project.id)
+    try:
+        payloads = await storyboard_writer_service.design_scene(
+            session,
+            model=model,
+            project=project,
+            episode=episode,
+            scene=scene,
+            beats=beats,
+        )
+    finally:
+        activity_log.project_id_var.reset(activity_token)
     # 新稿先通过完整技能合同，之后再替换旧稿；模型或门禁失败不会破坏原产物。
     if existing:
         for old in existing:

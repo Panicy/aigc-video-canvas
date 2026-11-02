@@ -107,16 +107,61 @@ def build_skill_brief(route: str = "drama") -> str:
     return brief
 
 
-def _json_object(raw: str) -> dict[str, Any]:
+def _repair_missing_json_commas(text: str, *, limit: int = 12) -> tuple[str, list[int]]:
+    """修复模型长 JSON 中常见的相邻成员/数组项漏逗号。
+
+    只响应 ``Expecting ',' delimiter``，并且下一个 token 必须是字符串、对象或数组；
+    修复后仍由标准 ``json.loads`` 完整验证，绝不绕过后续分镜合同。
+    """
+    candidate = re.sub(r",\s*([}\]])", r"\1", text)
+    repaired_at: list[int] = []
+    for _ in range(limit):
+        try:
+            json.loads(candidate)
+            return candidate, repaired_at
+        except json.JSONDecodeError as exc:
+            if exc.msg != "Expecting ',' delimiter" or exc.pos >= len(candidate):
+                return candidate, []
+            token = candidate[exc.pos]
+            if token not in {'"', "{", "["}:
+                return candidate, []
+            previous = exc.pos - 1
+            while previous >= 0 and candidate[previous].isspace():
+                previous -= 1
+            if previous < 0 or candidate[previous] not in {'"', "}", "]"}:
+                return candidate, []
+            candidate = candidate[: exc.pos] + "," + candidate[exc.pos :]
+            repaired_at.append(exc.pos)
+    return candidate, []
+
+
+def _json_object_with_repairs(raw: str) -> tuple[dict[str, Any], list[int]]:
     text = (raw or "").strip()
     text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
     text = re.sub(r"\s*```$", "", text)
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
         raise ValueError("回复里没有 JSON 对象")
-    value = json.loads(text[start : end + 1])
+    payload = text[start : end + 1]
+    try:
+        value = json.loads(payload)
+        repairs: list[int] = []
+    except json.JSONDecodeError as original:
+        repaired, repairs = _repair_missing_json_commas(payload)
+        if not repairs:
+            context = payload[max(0, original.pos - 80) : original.pos + 80]
+            raise ValueError(
+                f"JSON 输出语法错误：{original.msg}（第 {original.lineno} 行第 "
+                f"{original.colno} 列）；附近内容：{context!r}"
+            ) from original
+        value = json.loads(repaired)
     if not isinstance(value, dict):
         raise ValueError("顶层必须是 JSON 对象")
+    return value, repairs
+
+
+def _json_object(raw: str) -> dict[str, Any]:
+    value, _ = _json_object_with_repairs(raw)
     return value
 
 
@@ -623,7 +668,24 @@ async def design_scene(
                 chunks.append(event.text)
         raw = "".join(chunks)
         try:
-            parsed = _json_object(raw)
+            parsed, json_repairs = _json_object_with_repairs(raw)
+            if json_repairs:
+                from app.domain.services import activity_log
+
+                activity_log.record(
+                    "storyboard",
+                    f"自动修复模型 JSON · 第{episode.episode_no}集第{scene.scene_no}场",
+                    f"本地补齐 {len(json_repairs)} 处缺失逗号，不追加模型调用",
+                    status="info",
+                    meta={
+                        "episode_no": episode.episode_no,
+                        "scene_no": scene.scene_no,
+                        "attempt": attempt + 1,
+                        "repair_count": len(json_repairs),
+                        "phase": "json_repaired_locally",
+                    },
+                    project_id=project.id,
+                )
             duration_repairs = _apply_duration_plan(parsed, duration_plan)
             if duration_repairs:
                 from app.domain.services import activity_log
@@ -690,5 +752,5 @@ async def design_scene(
         "漫剧老李分镜结果未通过结构与连续性验收，未写入项目",
         code="storyboard_skill_validation_failed",
         detail=last_error,
-        hint="可重试本场；运行日志会显示具体失败字段",
+        hint=f"具体门禁：{last_error[:320]}。修复后再重试本场，避免重复消耗",
     )

@@ -4,6 +4,7 @@ from app.domain.services.storyboard_writer_service import (
     H3_DURATIONS,
     MAX_SKILL_BRIEF_CHARS,
     MAX_OUTPUT_TOKENS,
+    _json_object,
     build_skill_brief,
     _duration_plan,
     _route_panel_minimum,
@@ -31,6 +32,20 @@ def test_storyboard_agent_has_bounded_context_and_output() -> None:
     assert "## 四、工作流程" in brief
     assert "## 六、高频铁律速查" in brief
     assert "## 七、故事板图" in brief
+
+
+def test_storyboard_json_repairs_missing_member_and_array_commas() -> None:
+    value = _json_object(
+        '{"scene_plan":{"axis":"左到右"} '
+        '"segments":[{"shots":[{"beat_start":1} {"beat_start":2}]}]}'
+    )
+    assert value["scene_plan"]["axis"] == "左到右"
+    assert [item["beat_start"] for item in value["segments"][0]["shots"]] == [1, 2]
+
+
+def test_storyboard_json_does_not_hide_non_delimiter_damage() -> None:
+    with pytest.raises(ValueError, match="JSON 输出语法错误"):
+        _json_object('{"segments":[{"action":"他说"坏了"}]}')
 
 
 def test_scene_route_selects_drama_combat_and_fantasy_contracts() -> None:
