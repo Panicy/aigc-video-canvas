@@ -1136,21 +1136,28 @@ export default function SceneSegmentWorkbench({
           )}
 
           <div className="mt-2 rounded border border-border-soft bg-canvas">
-            <button
-              onClick={() => {
-                const next = !showPrompt
-                setShowPrompt(next)
-                if (next && !h3Prompt) void compileH3()
-              }}
-              className="flex w-full items-center gap-2 px-2 py-1.5 text-[9px] text-ink-dim hover:text-ink"
-            >
-              <span className="font-medium">自动合并的 H3 段提示词</span>
-              {h3Prompt && <span className="font-mono text-ink-faint">{h3Prompt.text.length} 字符</span>}
-              <span className="ml-auto">{showPrompt ? '收起' : '查看'}</span>
-            </button>
+            <div className="flex items-center gap-2 px-2 py-1.5">
+              <button
+                type="button"
+                onClick={() => setShowPrompt((value) => !value)}
+                className="flex min-w-0 flex-1 items-center gap-2 text-left text-[9px] text-ink-dim hover:text-ink"
+              >
+                <span className="font-medium">H3 视频提示词</span>
+                {h3Prompt && <span className="font-mono text-ink-faint">{h3Prompt.text.length} 字符</span>}
+                <span className="ml-auto">{showPrompt ? '收起' : '查看'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void compileH3()}
+                disabled={h3Compiling || speechPreparing || duration === 0}
+                className="shrink-0 rounded border border-border px-2 py-1 text-[8px] text-ink-dim transition hover:border-accent/40 hover:text-accent disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                {h3Compiling || speechPreparing ? '编译中…' : h3Prompt ? '重新编译' : '编译提示词'}
+              </button>
+            </div>
             {showPrompt && (
               <pre className="max-h-60 overflow-y-auto whitespace-pre-wrap break-words border-t border-border-soft p-2 font-mono text-[9px] leading-relaxed text-ink-dim">
-              {speechPreparing ? '正在用人物克隆音色合成本段准确对白；完成后自动继续编译 H3 提示词…' : h3Compiling ? `智能体正在按漫剧老李 H3 规范编译并执行 H1~H15 门禁… ${h3CompileElapsed}s / 90s` : h3Prompt?.text ?? '尚未生成 H3 原生稿。'}
+              {speechPreparing ? '正在用人物克隆音色合成本段准确对白；完成后继续编译 H3 提示词…' : h3Compiling ? `智能体正在按漫剧老李 H3 规范编译并执行 H1~H15 门禁… ${h3CompileElapsed}s / 90s` : h3Prompt?.text ?? '尚未编译 H3 提示词。查看不会触发编译或视频生成，请点击右侧“编译提示词”。'}
               </pre>
             )}
             <details className="border-t border-border-soft px-2 py-1 text-[9px] text-ink-faint">

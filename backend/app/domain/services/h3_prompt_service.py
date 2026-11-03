@@ -451,9 +451,16 @@ def _clean_workflow_language(text: str) -> str:
     value = re.sub(r"\b(?:asset|character) plate\b", "character reference", value, flags=re.I)
     value = re.sub(r"\b(?:nine-grid )?scene plate\b", "scene reference", value, flags=re.I)
     value = re.sub(r"\bslot-compressed\b", "multi-view", value, flags=re.I)
+    value = re.sub(r"\breference slots?\b", "references", value, flags=re.I)
+    value = re.sub(
+        r"(?:^|[;,.]\s*)\bfeed(?:ing)?\b[^.;\n]*(?:[.;]|$)",
+        ".",
+        value,
+        flags=re.I,
+    )
     value = re.sub(r"\b24\s*FPS\b\s*(?:with\s*)?", "", value, flags=re.I)
     value = re.sub(
-        r"\b(?:21:9|16:9|9:16|4:3|3:4|1:1)\s*(?:vertical|horizontal)?\s*(?:aspect|composition)?\s*,?\s*",
+        r"(?:21:9|16:9|9:16|4:3|3:4|1:1)\s*(?:竖屏|横屏|画幅|构图|vertical|horizontal)?\s*(?:aspect|composition)?\s*,?\s*",
         "",
         value,
         flags=re.I,
@@ -730,8 +737,14 @@ def validate_fields(fields: dict[str, Any], *, mode: str, duration: int) -> list
         issues.append({"rule": "H2", "severity": "fail", "message": "H3 正文残留七段式栏名或 @ 锚点"})
     if _NEGATIVE_RE.search(body):
         issues.append({"rule": "H8", "severity": "fail", "message": "H3 正文含否定式指导，应改写为正向可见内容"})
-    if _WORKFLOW_LEAK_RE.search(body):
-        issues.append({"rule": "H8", "severity": "fail", "message": "H3 正文泄漏输入模式、投喂操作或载荷参数"})
+    for key in required:
+        match = _WORKFLOW_LEAK_RE.search(str(fields.get(key) or ""))
+        if match:
+            issues.append({
+                "rule": "H8",
+                "severity": "fail",
+                "message": f"H3 字段 {key} 泄漏输入模式、投喂操作或载荷参数：{match.group(0)!r}",
+            })
 
     detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
     detail = str(fields.get(detail_key) or "")
@@ -1413,6 +1426,10 @@ async def _compile_h3_prompt(
         detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
         fields[detail_key] = _ensure_source_dialogues(fields[detail_key], shots)
         fields[detail_key] = _ensure_shot_handoffs(fields[detail_key], len(shots))
+        # Normalizers and deterministic binders can append text after the first cleanup pass.
+        # Clean the final payload once more so the gate evaluates exactly what will be submitted.
+        for key in required:
+            fields[key] = _clean_workflow_language(str(fields.get(key) or ""))
         instruction = _instruction(mode, duration, len(shots))
         if instruction:
             fields["instruction"] = instruction
@@ -1458,10 +1475,10 @@ async def _compile_h3_prompt(
             project_id=segment.project_id,
         )
         raise ValidationError(
-            "H3 原生提示词未通过门禁，已停止视频提交",
+            "H3 原生提示词未通过门禁，未保存本次编译结果",
             code="h3_prompt_gate_failed",
             detail={"reason": reason, "segment_id": segment.id, "mode": mode},
-            hint=f"门禁原因：{reason}",
+            hint=f"门禁原因：{reason}。修复提示词后再单独编译；查看提示词不会提交视频",
         ) from exc
 
     text = format_prompt(fields, mode=mode)

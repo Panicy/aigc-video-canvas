@@ -483,6 +483,18 @@ def test_compiler_cleans_workflow_terms_and_duplicate_shot_labels() -> None:
     assert cleaned.count("[Shot 2]") == 1
 
 
+def test_compiler_cleans_workflow_terms_next_to_chinese_text() -> None:
+    cleaned = _clean_workflow_language(
+        "电影感画幅9:16竖屏构图，24 FPS with restrained contrast; feeding reference slots into Ref2VA."
+    )
+
+    assert "9:16" not in cleaned
+    assert "24 FPS" not in cleaned
+    assert "feeding" not in cleaned
+    assert "reference slots" not in cleaned
+    assert "Ref2VA" not in cleaned
+
+
 def test_h3_gate_rejects_workflow_parameters_and_duplicate_shot_numbers() -> None:
     fields = _valid_ref_fields()
     fields["detailed_description"] += (
@@ -492,6 +504,7 @@ def test_h3_gate_rejects_workflow_parameters_and_duplicate_shot_numbers() -> Non
     issues = validate_h3_text(format_prompt(fields, mode="refs"), mode="refs", duration=5)
     rules = {item["rule"] for item in issues}
     assert {"H2", "H8"}.issubset(rules)
+    assert any("detailed_description" in item["message"] and "9:16" in item["message"] for item in issues)
 
 
 def test_summary_drops_storyboard_claim_when_storyboard_image_is_not_supplied() -> None:
