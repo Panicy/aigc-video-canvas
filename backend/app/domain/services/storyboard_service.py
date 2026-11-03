@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -115,6 +116,258 @@ async def list_segments_by_episode(
 
 
 # ---------------- 写 ----------------
+
+
+_STAGE_POSITIONS: tuple[tuple[str, tuple[float, float], re.Pattern[str]], ...] = (
+    ("西北侧", (28.0, 27.0), re.compile(r"西北|左上|北侧.*(?:左|西)|(?:左|西).*北侧")),
+    ("东北侧", (72.0, 27.0), re.compile(r"东北|右上|北侧.*(?:右|东)|(?:右|东).*北侧")),
+    ("西南侧", (28.0, 73.0), re.compile(r"西南|左下|南侧.*(?:左|西)|(?:左|西).*南侧")),
+    ("东南侧", (72.0, 73.0), re.compile(r"东南|右下|南侧.*(?:右|东)|(?:右|东).*南侧")),
+    ("北侧", (50.0, 24.0), re.compile(r"北侧|上方|桌后")),
+    ("南侧", (50.0, 76.0), re.compile(r"南侧|下方|桌前")),
+    ("西侧", (24.0, 50.0), re.compile(r"西侧|左侧|画面左")),
+    ("东侧", (76.0, 50.0), re.compile(r"东侧|右侧|画面右")),
+)
+
+
+def _stage_xy_from_text(text: str, fallback: tuple[float, float]) -> tuple[float, float, str]:
+    value = str(text or "")
+    for label, (x, y), pattern in _STAGE_POSITIONS:
+        if pattern.search(value):
+            return x, y, label
+    return fallback[0], fallback[1], _stage_position_label(*fallback)
+
+
+def _stage_position_label(x: float, y: float) -> str:
+    horizontal = "西" if x < 42 else "东" if x > 58 else ""
+    vertical = "北" if y < 42 else "南" if y > 58 else ""
+    return f"{horizontal}{vertical}侧" if horizontal or vertical else "中央表演区"
+
+
+def _stage_rotation_to_center(x: float, y: float) -> float:
+    return round(math.degrees(math.atan2(50.0 - y, 50.0 - x)), 1)
+
+
+def _stage_contract_text(segment: StoryboardSegment) -> str:
+    cached = segment.seven_seg_json or {}
+    return "\n".join(
+        [
+            str(cached.get("axis") or ""),
+            str(cached.get("blocking") or ""),
+            *[
+                " ".join(
+                    str(value or "")
+                    for value in (
+                        shot.anchor_character,
+                        shot.state_before,
+                        shot.action,
+                        shot.state_after,
+                    )
+                )
+                for shot in segment.shots
+            ],
+        ]
+    )
+
+
+def _normalize_stage_layout(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValidationError("导演台布置必须是对象")
+
+    def point(item: Any, *, kind: str) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise ValidationError(f"{kind}布置项必须是对象")
+        x = max(4.0, min(96.0, _num(item.get("x"), 50.0)))
+        y = max(4.0, min(96.0, _num(item.get("y"), 50.0)))
+        normalized = {
+            "anchor": str(item.get("anchor") or "")[:96],
+            "label": str(item.get("label") or kind)[:96],
+            "x": round(x, 2),
+            "y": round(y, 2),
+            "position_label": _stage_position_label(x, y),
+        }
+        if kind == "人物":
+            normalized["facing"] = round(_num(item.get("facing"), _stage_rotation_to_center(x, y)), 1)
+        return normalized
+
+    fixed_anchors = [point(item, kind="空间锚点") for item in (value.get("fixed_anchors") or [])[:12]]
+    props = [point(item, kind="道具") for item in (value.get("props") or [])[:20]]
+    shots: list[dict[str, Any]] = []
+    raw_shots = value.get("shots") or []
+    if not isinstance(raw_shots, list):
+        raise ValidationError("导演台 shots 必须是数组")
+    for raw_shot in raw_shots[:20]:
+        if not isinstance(raw_shot, dict):
+            continue
+        shot_no = int(_num(raw_shot.get("shot_no"), 0))
+        if shot_no <= 0:
+            continue
+        characters = [point(item, kind="人物") for item in (raw_shot.get("characters") or [])[:20]]
+        raw_camera = raw_shot.get("camera") if isinstance(raw_shot.get("camera"), dict) else {}
+        camera = point(raw_camera, kind="摄影机")
+        camera.update(
+            {
+                "rotation": round(_num(raw_camera.get("rotation"), _stage_rotation_to_center(camera["x"], camera["y"])), 1),
+                "camera_side": str(raw_camera.get("camera_side") or "保持已建立侧")[:64],
+                "shot_size": str(raw_camera.get("shot_size") or "")[:32],
+                "camera_view": str(raw_camera.get("camera_view") or "")[:32],
+                "camera_move": str(raw_camera.get("camera_move") or "")[:32],
+                "background_anchor": str(raw_camera.get("background_anchor") or "")[:240],
+            }
+        )
+        shots.append({"shot_no": shot_no, "characters": characters, "camera": camera})
+    if not shots:
+        raise ValidationError("导演台至少需要一个镜头布置")
+    return {
+        "version": 1,
+        "source": "manual" if value.get("source") == "manual" else "auto",
+        "scene_label": str(value.get("scene_label") or "场景")[:120],
+        "zone_label": str(value.get("zone_label") or "中央表演区")[:120],
+        "axis_label": str(value.get("axis_label") or "保持本场主轴")[:300],
+        "fixed_anchors": fixed_anchors,
+        "props": props,
+        "shots": shots,
+    }
+
+
+async def auto_stage_layout(
+    session: AsyncSession, owner_id: str, segment_id: str
+) -> dict[str, Any]:
+    """把智能体已有的调度与机位合同编译成可视化导演台，不额外消耗一次 LLM。"""
+    segment = await get_segment(session, segment_id)
+    await project_service.get_project(session, owner_id, segment.project_id)
+    scene = await session.get(ScriptScene, segment.scene_id)
+    if scene is None:
+        raise NotFound("场不存在", code="scene_not_found")
+    episode = await session.get(ScriptEpisode, scene.episode_id)
+    anchors = await script_service.subject_anchors(session, segment.project_id)
+    cast_by_name = {str(item.get("name") or ""): item for item in anchors.get("characters", [])}
+    names = [str(name).strip() for name in (scene.characters_json or []) if str(name).strip()]
+    cached = dict(segment.seven_seg_json or {})
+    contract_rows = {
+        int(item.get("shot_no") or 0): item
+        for item in (cached.get("camera_contract") or [])
+        if isinstance(item, dict)
+    }
+    contract_text = _stage_contract_text(segment)
+    ring = [(28.0, 28.0), (72.0, 28.0), (72.0, 72.0), (28.0, 72.0), (50.0, 22.0), (78.0, 50.0)]
+    base_characters: list[dict[str, Any]] = []
+    for index, name in enumerate(names):
+        fallback = ring[index % len(ring)]
+        mention = re.search(rf"{re.escape(name)}[^；。\n]{{0,100}}", contract_text)
+        x, y, label = _stage_xy_from_text(mention.group(0) if mention else contract_text, fallback)
+        cast = cast_by_name.get(name) or {}
+        base_characters.append(
+            {
+                "anchor": str(cast.get("anchor") or name),
+                "label": name,
+                "x": x,
+                "y": y,
+                "position_label": label,
+                "facing": _stage_rotation_to_center(x, y),
+            }
+        )
+
+    props: list[dict[str, Any]] = []
+    prop_offsets = [(-5.0, 0.0), (5.0, 0.0), (0.0, 5.0), (0.0, -5.0)]
+    for item in anchors.get("props", []):
+        if episode is not None and int(item.get("scene_no") or 0) != int(scene.scene_no or 0):
+            continue
+        dx, dy = prop_offsets[len(props) % len(prop_offsets)]
+        props.append(
+            {
+                "anchor": str(item.get("anchor") or item.get("name") or ""),
+                "label": str(item.get("name") or "道具"),
+                "x": 50.0 + dx,
+                "y": 50.0 + dy,
+                "position_label": "中央表演区",
+            }
+        )
+
+    background_labels = list(
+        dict.fromkeys(
+            str(item.get("background_anchor") or "").strip()
+            for item in contract_rows.values()
+            if str(item.get("background_anchor") or "").strip()
+        )
+    )
+    fixed_anchors = [
+        {"anchor": "scene-entry", "label": "场景入口", "x": 8.0, "y": 50.0, "position_label": "西侧"},
+    ]
+    anchor_slots = [(50.0, 8.0), (92.0, 50.0), (50.0, 92.0)]
+    for index, label in enumerate(background_labels[:3]):
+        x, y = anchor_slots[index]
+        fixed_anchors.append(
+            {"anchor": f"background-{index + 1}", "label": label, "x": x, "y": y, "position_label": _stage_position_label(x, y)}
+        )
+
+    shots: list[dict[str, Any]] = []
+    camera_slots = [(24.0, 84.0), (50.0, 88.0), (76.0, 84.0), (18.0, 66.0), (82.0, 66.0)]
+    for index, shot in enumerate(sorted(segment.shots, key=lambda item: item.shot_no)):
+        contract = contract_rows.get(int(shot.shot_no or 0), {})
+        fallback = camera_slots[index % len(camera_slots)]
+        x, y, label = _stage_xy_from_text(str(contract.get("camera_position") or ""), fallback)
+        shots.append(
+            {
+                "shot_no": shot.shot_no,
+                "characters": [dict(item) for item in base_characters],
+                "camera": {
+                    "anchor": f"camera-{shot.shot_no}",
+                    "label": f"镜 {shot.shot_no}",
+                    "x": x,
+                    "y": y,
+                    "position_label": label,
+                    "rotation": _stage_rotation_to_center(x, y),
+                    "camera_side": str(contract.get("camera_side") or "保持已建立侧"),
+                    "shot_size": shot.shot_size,
+                    "camera_view": shot.camera_view,
+                    "camera_move": shot.camera_move,
+                    "background_anchor": str(contract.get("background_anchor") or "保持固定空间地标"),
+                },
+            }
+        )
+
+    layout = _normalize_stage_layout(
+        {
+            "source": "auto",
+            "scene_label": _scene_space_label(scene),
+            "zone_label": str(scene.asset_zone or scene.location or "中央表演区"),
+            "axis_label": str(cached.get("axis") or "保持本场人物与行动目标形成的主轴"),
+            "fixed_anchors": fixed_anchors,
+            "props": props,
+            "shots": shots,
+        }
+    )
+    latest = dict(segment.seven_seg_json or {})
+    latest["stage_layout"] = layout
+    latest.pop("h3_prompt_cache", None)
+    segment.seven_seg_json = latest
+    segment.qc_status = "stale"
+    await session.commit()
+    return layout
+
+
+async def update_stage_layout(
+    session: AsyncSession, owner_id: str, segment_id: str, value: Any
+) -> dict[str, Any]:
+    segment = await get_segment(session, segment_id)
+    await project_service.get_project(session, owner_id, segment.project_id)
+    layout = _normalize_stage_layout({**value, "source": "manual"} if isinstance(value, dict) else value)
+    shot_numbers = {int(shot.shot_no or 0) for shot in segment.shots}
+    layout_numbers = {int(item.get("shot_no") or 0) for item in layout["shots"]}
+    if shot_numbers != layout_numbers:
+        raise ValidationError(
+            "导演台镜头与正式分镜不一致",
+            detail={"expected": sorted(shot_numbers), "actual": sorted(layout_numbers)},
+            hint="点击“恢复自动”重新按当前正式镜头布置",
+        )
+    latest = dict(segment.seven_seg_json or {})
+    latest["stage_layout"] = layout
+    latest.pop("h3_prompt_cache", None)
+    segment.seven_seg_json = latest
+    segment.qc_status = "stale"
+    await session.commit()
+    return layout
 
 
 def _num(v: Any, default: float = 0.0) -> float:
@@ -1190,6 +1443,7 @@ async def scene_video_plan(
                     "blocking": str(cached.get("blocking") or ""),
                     "shots": cached.get("camera_contract") or [],
                 },
+                "stage_layout": cached.get("stage_layout") if isinstance(cached.get("stage_layout"), dict) else None,
                 "storyboard": (
                     {
                         "layout": str(storyboard.get("layout") or ""),

@@ -7,6 +7,7 @@ from app.domain.services.h3_prompt_service import (
     _dedupe_shot_labels,
     _ensure_shot_handoffs,
     _ensure_camera_contract,
+    _ensure_stage_layout,
     _ensure_source_dialogues,
     _json_object,
     _normalize_dialogue_tags,
@@ -17,6 +18,7 @@ from app.domain.services.h3_prompt_service import (
     _render_subject_definitions,
     _shot_linkage_report,
     _sanitize_shot_prompt_text,
+    _stage_layout_for_prompt,
     _shot_timeline,
     _validate_shot_plan,
     format_prompt,
@@ -151,6 +153,47 @@ def test_h3_compiler_uses_conservative_camera_inheritance_for_legacy_segments() 
     assert rows[0]["camera_side"] == "保持本场主轴已建立侧"
     assert rows[1]["screen_direction"] == "继承上一镜已建立的视线与运动方向"
     assert "固定门窗、家具、通道与光源关系" in rows[0]["background_anchor"]
+
+
+def test_h3_compiler_translates_director_stage_coordinates_to_relative_space() -> None:
+    detail = (
+        "[Shot 1] 罗桂香看向牌桌。 "
+        "[Shot 2] At 00:03.500 镜头切至马桂珍。"
+    )
+    layout = {
+        "fixed_anchors": [{"label": "西侧入口"}, {"label": "北墙展示柜"}],
+        "props": [{"label": "麻将桌", "position_label": "中央表演区"}],
+        "shots": [
+            {
+                "shot_no": 1,
+                "characters": [{"label": "罗桂香", "position_label": "西北侧"}],
+                "camera": {"position_label": "西南侧", "camera_side": "主轴A侧"},
+            },
+            {
+                "shot_no": 2,
+                "characters": [{"label": "马桂珍", "position_label": "东北侧"}],
+                "camera": {"position_label": "南侧", "camera_side": "主轴A侧"},
+            },
+        ],
+    }
+
+    compiled = _ensure_stage_layout(detail, _linked_shots(), layout)
+
+    assert "罗桂香保持在西北侧" in compiled
+    assert "摄影机位于西南侧，保持主轴A侧" in compiled
+    assert "麻将桌位于中央表演区" in compiled
+    assert "西侧入口、北墙展示柜" in compiled
+    assert "80" not in compiled
+
+    source = _stage_layout_for_prompt({
+        **layout,
+        "shots": [
+            {**layout["shots"][0], "camera": {**layout["shots"][0]["camera"], "x": 80, "y": 80}},
+        ],
+    })
+    assert source is not None
+    assert "x" not in source["shots"][0]["camera"]
+    assert source["shots"][0]["camera"]["position"] == "西南侧"
 
 
 def _valid_ref_fields() -> dict[str, str]:

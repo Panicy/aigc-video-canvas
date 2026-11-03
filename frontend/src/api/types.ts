@@ -434,6 +434,51 @@ export type SceneVideoPlan = {
         background_anchor: string
       }[]
     }
+    stage_layout: {
+      version: number
+      source: 'auto' | 'manual'
+      scene_label: string
+      zone_label: string
+      axis_label: string
+      fixed_anchors: {
+        anchor: string
+        label: string
+        x: number
+        y: number
+        position_label: string
+      }[]
+      props: {
+        anchor: string
+        label: string
+        x: number
+        y: number
+        position_label: string
+      }[]
+      shots: {
+        shot_no: number
+        characters: {
+          anchor: string
+          label: string
+          x: number
+          y: number
+          position_label: string
+          facing: number
+        }[]
+        camera: {
+          anchor: string
+          label: string
+          x: number
+          y: number
+          position_label: string
+          rotation: number
+          camera_side: string
+          shot_size: string
+          camera_view: string
+          camera_move: string
+          background_anchor: string
+        }
+      }[]
+    } | null
     /** 每个 H3 生成段一张多面板故事板；面板表示动作相位，不表示剪辑点。 */
     storyboard: {
       layout: string
