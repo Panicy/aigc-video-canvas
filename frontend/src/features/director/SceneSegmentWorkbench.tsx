@@ -93,6 +93,11 @@ type SettingAssetItem = {
   confirmed: boolean
 }
 
+type StoryboardConsistencyIssue = {
+  severity: 'fail' | 'warn'
+  message: string
+}
+
 function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     return `${error.message}${error.hint ? `\n${error.hint}` : ''}`
@@ -486,6 +491,89 @@ export default function SceneSegmentWorkbench({
       .map((item) => item.label)
   }, [plan])
 
+  /**
+   * 故事板图只能作为弱参考。先核对其结构合同与正式镜头；硬冲突时保留图片供查看，
+   * 但从 H3 参考素材中自动移除，避免视觉参考与动态提示词互相拉扯。
+   */
+  const storyboardConsistency = useMemo(() => {
+    const issues: StoryboardConsistencyIssue[] = []
+    if (!seg.storyboard) return { status: 'none' as const, issues }
+    const panels = seg.storyboard.panels ?? []
+    const shotsByNo = new Map(seg.shots.map((shot) => [shot.shot_no, shot]))
+    const panelShotNos = new Set(panels.map((panel) => panel.shot_no))
+    const availableSubjects = new Set(
+      segmentSettingAssets
+        .filter((asset) => asset.confirmed)
+        .flatMap((asset) => [asset.anchor, asset.label.replace(/^(?:子场景|母场景|场景)\s*·\s*/, '')]),
+    )
+    const subjectAvailable = (reference: string) => {
+      const subjectName = reference.replace(/^(?:图)?@?(?:CHR|SCN|PRP)[-:：]/i, '').trim()
+      if (!subjectName || subjectName === '待绑定') return false
+      return [...availableSubjects].some((value) => value.includes(subjectName) || subjectName.includes(value))
+    }
+
+    for (const shot of seg.shots) {
+      if (!panelShotNos.has(shot.shot_no)) {
+        issues.push({ severity: 'fail', message: `故事板缺少镜头 ${shot.shot_no} 的动作相位` })
+      }
+    }
+    for (const [index, panel] of panels.entries()) {
+      const shot = shotsByNo.get(panel.shot_no)
+      if (!shot) {
+        issues.push({ severity: 'fail', message: `格 ${index + 1} 引用了不存在的镜头 ${panel.shot_no}` })
+        continue
+      }
+      const panelText = [panel.description, panel.blocking_and_gaze, ...(panel.asset_refs ?? [])].join(' ')
+      const anchorCharacter = (shot.anchor_character || '').trim()
+      const characterSubject = plan.subjects.characters.find(
+        (character) => character.anchor === anchorCharacter || character.name === anchorCharacter,
+      )
+      const characterAliases = [anchorCharacter, characterSubject?.anchor, characterSubject?.name].filter(Boolean) as string[]
+      if (anchorCharacter && !characterAliases.some((alias) => panelText.includes(alias))) {
+        issues.push({ severity: 'fail', message: `格 ${index + 1} 未绑定镜头 ${shot.shot_no} 主体“${anchorCharacter}”` })
+      }
+      for (const ref of panel.asset_refs ?? []) {
+        if (/^(?:图)?@?(?:CHR|SCN|PRP)[-:：]/i.test(ref) && !subjectAvailable(ref)) {
+          issues.push({ severity: 'fail', message: `格 ${index + 1} 引用了未确认或不存在的资产“${ref}”` })
+        }
+      }
+      const expectedState = panel.phase === '起始'
+        ? shot.state_before
+        : panel.phase === '出口'
+          ? shot.state_after
+          : ''
+      if (expectedState) {
+        for (const conflict of stateConflictMessages(expectedState, panelText)) {
+          issues.push({ severity: 'fail', message: `格 ${index + 1} 与镜头 ${shot.shot_no} 状态冲突：${conflict}` })
+        }
+      }
+    }
+
+    const entranceText = Object.values(seg.storyboard.entrance_frame ?? {}).join(' ')
+    const exitText = Object.values(seg.storyboard.exit_frame ?? {}).join(' ')
+    const firstShot = seg.shots[0]
+    const lastShot = seg.shots.at(-1)
+    if (firstShot?.state_before && entranceText) {
+      for (const conflict of stateConflictMessages(firstShot.state_before, entranceText)) {
+        issues.push({ severity: 'fail', message: `入口帧与镜头 1 冲突：${conflict}` })
+      }
+    }
+    if (lastShot?.state_after && exitText) {
+      for (const conflict of stateConflictMessages(lastShot.state_after, exitText)) {
+        issues.push({ severity: 'fail', message: `出口帧与末镜冲突：${conflict}` })
+      }
+    }
+    if (storyboardAssetId && !storyboardAssetStale && !storyboardAssetUnsafe) {
+      issues.push({ severity: 'warn', message: '结构合同已核对；故事板图片仍是弱参考，像素内容不替代人物、场景和道具设定图' })
+    }
+    return {
+      status: issues.some((issue) => issue.severity === 'fail') ? 'fail' as const : 'ok' as const,
+      issues,
+    }
+  }, [plan.subjects.characters, seg, segmentSettingAssets, storyboardAssetId, storyboardAssetStale, storyboardAssetUnsafe])
+
+  const usableStoryboardAssetId = storyboardConsistency.status === 'fail' ? null : storyboardAssetId
+
   const settingAssetIds = useMemo(
     () => segmentSettingAssets.filter((item) => item.confirmed).map((item) => item.asset_id),
     [segmentSettingAssets],
@@ -576,11 +664,11 @@ export default function SceneSegmentWorkbench({
       [
         ...new Set([
           ...(continuityReference?.assetId ? [continuityReference.assetId] : []),
-          ...(storyboardAssetId ? [storyboardAssetId] : []),
+          ...(usableStoryboardAssetId ? [usableStoryboardAssetId] : []),
           ...settingAssetIds,
         ]),
       ].slice(0, 9),
-    [continuityReference?.assetId, storyboardAssetId, settingAssetIds],
+    [continuityReference?.assetId, usableStoryboardAssetId, settingAssetIds],
   )
 
   /** 只列出紧邻上一段的成片；轮询任务一落地就立即可选，无需刷新方案。 */
@@ -983,6 +1071,12 @@ export default function SceneSegmentWorkbench({
               漫剧老李 · {ROUTE_LABELS[seg.storyboard_route] || '文戏拆镜'}
             </span>
             {seg.storyboard && <span className="font-mono text-[9px] text-ink-faint">{seg.storyboard.panel_count} 格</span>}
+            {storyboardAssetId && storyboardConsistency.status === 'ok' && (
+              <span className="rounded bg-ok/10 px-1.5 py-0.5 text-[8px] text-ok">结构一致 · 弱参考</span>
+            )}
+            {storyboardAssetId && storyboardConsistency.status === 'fail' && (
+              <span className="rounded bg-bad/10 px-1.5 py-0.5 text-[8px] text-bad">存在冲突 · 已停用引用</span>
+            )}
           </div>
 
           {seg.storyboard ? (
@@ -1023,6 +1117,18 @@ export default function SceneSegmentWorkbench({
                 )}
               </div>
               <p className="mt-1.5 text-[9px] leading-relaxed text-ink-faint">一张图预演整段动作相位，不等于逐镜出图，也不会直接当首帧。</p>
+              {storyboardConsistency.issues.length > 0 && (
+                <details className={`mt-1.5 rounded border px-2 py-1.5 text-[8px] ${storyboardConsistency.status === 'fail' ? 'border-bad/35 bg-bad/5 text-bad' : 'border-border-soft text-ink-faint'}`}>
+                  <summary className="cursor-pointer font-medium">
+                    故事板与视频提示词一致性 · {storyboardConsistency.status === 'fail' ? `${storyboardConsistency.issues.filter((issue) => issue.severity === 'fail').length} 项冲突` : '结构通过'}
+                  </summary>
+                  <div className="mt-1 space-y-1 leading-relaxed">
+                    {storyboardConsistency.issues.map((issue, index) => (
+                      <p key={`${issue.severity}-${index}`}>{issue.severity === 'fail' ? '阻断：' : '说明：'}{issue.message}</p>
+                    ))}
+                  </div>
+                </details>
+              )}
               <div className="mt-2 grid min-w-0 grid-cols-2 gap-1 rounded-md border border-border-soft bg-black/15 p-1">
                 <button
                   className={`inline-flex h-8 min-w-0 items-center justify-center gap-1.5 rounded px-2 text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:bg-transparent disabled:text-ink-faint ${
@@ -1292,7 +1398,7 @@ export default function SceneSegmentWorkbench({
               <div className="space-y-1.5 border-b border-border-soft px-2 py-1.5 text-[9px] leading-relaxed text-ink-faint">
                 <p>
                   当前绑定 {feedArgs.referenceAssetIds.length} 张参考图、{feedArgs.referenceAudioAssetIds.length} 个人物音色。
-                  {storyboardAssetId ? ' 已包含本段故事板。' : storyboardAssetStale ? ' 旧故事板已过期并停用。' : storyboardAssetUnsafe ? ' 故事板未通过视频安全检查，仅作预演。' : ' 故事板图尚未生成。'}
+                  {usableStoryboardAssetId ? ' 已包含本段故事板弱参考。' : storyboardConsistency.status === 'fail' ? ' 故事板与正式镜头存在冲突，已自动取消引用。' : storyboardAssetStale ? ' 旧故事板已过期并停用。' : storyboardAssetUnsafe ? ' 故事板未通过视频安全检查，仅作预演。' : ' 故事板图尚未生成。'}
                 </p>
                 {seg.segment_no > 1 && (
                   <label className="block rounded border border-border-soft bg-surface/45 p-1.5">
