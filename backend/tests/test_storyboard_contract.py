@@ -17,7 +17,6 @@ from app.domain.services.storyboard_writer_service import (
     _validate_blackout_shots,
 )
 from app.domain.services.storyboard_service import (
-    _normalize_stage_layout,
     _repair_storyboard_value,
     _scene_anchor_key,
     _scene_asset_key,
@@ -173,35 +172,6 @@ def test_storyboard_repair_covers_every_formal_shot_without_changing_shots() -> 
     assert "镜头4动作" in repaired["panels"][-1]["description"]
     assert repaired["panel_count"] == 4
     assert "CLEAN_GRID" in repaired["clean_grid_prompt"]
-
-
-def test_director_stage_layout_normalizes_positions_and_shot_camera() -> None:
-    layout = _normalize_stage_layout(
-        {
-            "scene_label": "公司体验厅",
-            "zone_label": "麻将体验区",
-            "fixed_anchors": [{"anchor": "door", "label": "入口", "x": -10, "y": 50}],
-            "props": [{"anchor": "table", "label": "麻将桌", "x": 50, "y": 50}],
-            "shots": [
-                {
-                    "shot_no": 1,
-                    "characters": [{"anchor": "a", "label": "罗桂香", "x": 25, "y": 25}],
-                    "camera": {
-                        "anchor": "camera-1",
-                        "label": "镜 1",
-                        "x": 80,
-                        "y": 80,
-                        "camera_side": "主轴A侧",
-                    },
-                }
-            ],
-        }
-    )
-
-    assert layout["fixed_anchors"][0]["x"] == 4.0
-    assert layout["shots"][0]["characters"][0]["position_label"] == "西北侧"
-    assert layout["shots"][0]["camera"]["position_label"] == "东南侧"
-    assert layout["shots"][0]["camera"]["camera_side"] == "主轴A侧"
 
 
 def test_storyboard_json_repairs_missing_member_and_array_commas() -> None:

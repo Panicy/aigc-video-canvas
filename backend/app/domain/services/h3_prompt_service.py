@@ -762,118 +762,6 @@ def _ensure_camera_contract(
     return re.sub(r"\s+", " ", output).strip()
 
 
-def _ensure_stage_layout(
-    detail: str,
-    shots: list[dict[str, Any]],
-    layout: Any,
-) -> str:
-    """把导演台坐标翻译成 H3 能理解的相对站位，不向正文泄漏工程坐标。"""
-    if (
-        not isinstance(layout, dict)
-        or layout.get("source") != "manual"
-        or layout.get("confirmed") is not True
-    ):
-        return detail
-    layout_shots = {
-        int(item.get("shot_no") or 0): item
-        for item in (layout.get("shots") or [])
-        if isinstance(item, dict)
-    }
-    fixed_labels = [
-        str(item.get("label") or "").strip()
-        for item in (layout.get("fixed_anchors") or [])
-        if isinstance(item, dict) and str(item.get("label") or "").strip()
-    ][:4]
-    props = [
-        f"{str(item.get('label') or '道具')}位于{str(item.get('position_label') or '中央表演区')}"
-        for item in (layout.get("props") or [])
-        if isinstance(item, dict)
-    ][:4]
-    output = detail
-    for shot in shots:
-        shot_no = int(shot.get("shot_no") or 0)
-        item = layout_shots.get(shot_no)
-        if not isinstance(item, dict):
-            continue
-        characters = [
-            f"{str(character.get('label') or '人物')}保持在{str(character.get('position_label') or '既定位置')}"
-            for character in (item.get("characters") or [])
-            if isinstance(character, dict)
-        ][:8]
-        camera = item.get("camera") if isinstance(item.get("camera"), dict) else {}
-        clauses = [*characters]
-        if camera:
-            clauses.append(
-                f"摄影机位于{str(camera.get('position_label') or '既定位置')}，"
-                f"保持{str(camera.get('camera_side') or '已建立侧')}"
-            )
-        clauses.extend(props)
-        if fixed_labels:
-            clauses.append(f"固定地标{ '、'.join(fixed_labels) }的相对位置不变")
-        if not clauses:
-            continue
-        label_pattern = re.compile(
-            rf"(\[Shot\s+{shot_no}\](?:\s+At\s+00:\d{{2}}\.\d{{3}})?\s*)",
-            re.I,
-        )
-        match = label_pattern.search(output)
-        if match:
-            text = "场景调度：" + "；".join(clauses) + "。"
-            output = output[: match.end()] + text + output[match.end() :]
-    return re.sub(r"\s+", " ", output).strip()
-
-
-def _stage_layout_for_prompt(layout: Any) -> dict[str, Any] | None:
-    """Strip editor coordinates before sending the director layout to the language model."""
-    if (
-        not isinstance(layout, dict)
-        or layout.get("source") != "manual"
-        or layout.get("confirmed") is not True
-    ):
-        return None
-    return {
-        "scene": str(layout.get("scene_label") or ""),
-        "zone": str(layout.get("zone_label") or ""),
-        "axis": str(layout.get("axis_label") or ""),
-        "fixed_anchors": [
-            {
-                "label": str(item.get("label") or ""),
-                "position": str(item.get("position_label") or ""),
-            }
-            for item in (layout.get("fixed_anchors") or [])
-            if isinstance(item, dict)
-        ],
-        "props": [
-            {
-                "label": str(item.get("label") or ""),
-                "position": str(item.get("position_label") or ""),
-            }
-            for item in (layout.get("props") or [])
-            if isinstance(item, dict)
-        ],
-        "shots": [
-            {
-                "shot_no": int(item.get("shot_no") or 0),
-                "characters": [
-                    {
-                        "label": str(character.get("label") or ""),
-                        "position": str(character.get("position_label") or ""),
-                    }
-                    for character in (item.get("characters") or [])
-                    if isinstance(character, dict)
-                ],
-                "camera": {
-                    "position": str((item.get("camera") or {}).get("position_label") or ""),
-                    "side": str((item.get("camera") or {}).get("camera_side") or ""),
-                    "background_anchor": str((item.get("camera") or {}).get("background_anchor") or ""),
-                },
-            }
-            for item in (layout.get("shots") or [])
-            if isinstance(item, dict) and isinstance(item.get("camera"), dict)
-        ],
-    }
-
-
 def _validate_shot_plan(detail: str, shots: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Validate that H3 preserved shot count and exact authored cut points."""
     issues: list[dict[str, str]] = []
@@ -1377,7 +1265,6 @@ async def _compile_h3_prompt(
     )
     cached = dict(segment.seven_seg_json or {})
     storyboard = cached.get("storyboard") if isinstance(cached.get("storyboard"), dict) else {}
-    stage_layout = cached.get("stage_layout") if isinstance(cached.get("stage_layout"), dict) else None
     shots = [
         {
             "shot_no": shot.shot_no,
@@ -1456,7 +1343,6 @@ async def _compile_h3_prompt(
             "storyboard": storyboard,
             "camera_axis": camera_axis,
             "camera_contract": camera_contract,
-            "stage_layout": stage_layout,
             "continuity": continuity,
             "assets": manifest,
         },
@@ -1499,7 +1385,6 @@ async def _compile_h3_prompt(
             "blocking": str(cached.get("blocking") or ""),
             "shots": camera_contract,
         },
-        "stage_layout": _stage_layout_for_prompt(stage_layout),
         "continuity_contract": continuity,
         "assets_in_request_order": manifest,
         "upstream_seven_segment_prompt": _sanitize_shot_prompt_text(
@@ -1523,7 +1408,6 @@ async def _compile_h3_prompt(
 - 镜头数量、顺序、时长、动作相位、表演和剧情全部锁定，不合并、不拆分、不改序、不改时、不增写剧情。
 - 相邻镜头必须明确承接上一镜的终态：人物位置、姿态、视线、手位、持物、屏幕方向、轴线侧、光线、背景锚点和未完成动作。
 - camera_contract 是逐镜权威机位合同；每镜严格继承其中的摄影机相对位置、主轴侧、屏幕方向和背景锚点。换景别或视角只改变画框与遮挡关系，不擅自换轴侧或搬动固定空间。
-- stage_layout 是导演台确认的逐镜人物站位、摄影机区域与固定空间锚点；只把它翻译为自然的相对空间关系，不输出百分比坐标或工程字段。
 - subject_definitions 返回对象数组，每项结构为 {{"label":"<Subject 1>","definition":"中文描述"}}，真实定义每个输入引用。
 - summary 以 [reference generation] 开头，列出所有输入标签，并用中文说明这些素材如何共同生成本段。
 - retention_analysis 返回对象数组，每项包含 label、scope、marker、detail；marker 仅可使用合法保留度标记，其他内容写中文。
@@ -1629,9 +1513,6 @@ async def _compile_h3_prompt(
             shots,
             axis=camera_axis,
             camera_rows=camera_contract,
-        )
-        fields[detail_key] = _ensure_stage_layout(
-            fields[detail_key], shots, stage_layout
         )
         # Normalizers and deterministic binders can append text after the first cleanup pass.
         # Clean the final payload once more so the gate evaluates exactly what will be submitted.

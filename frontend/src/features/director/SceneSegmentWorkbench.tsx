@@ -7,7 +7,6 @@ import type { Asset, Scene, SceneVideoPlan, SeamReport } from '@/api/types'
 import { generationStatusLabel, isActive } from '@/features/generation/useGeneration'
 import type { useGeneration } from '@/features/generation/useGeneration'
 import { subjectId } from '@/features/director/subjectImages'
-import CameraDirectorConsole from '@/features/director/CameraDirectorConsole'
 
 const DURATIONS = Array.from({ length: 12 }, (_, index) => index + 4)
 
@@ -256,7 +255,6 @@ export default function SceneSegmentWorkbench({
   const [storyboardPreview, setStoryboardPreview] = useState(false)
   const [repairingStoryboardConflict, setRepairingStoryboardConflict] = useState(false)
   const [storyboardRepairMessage, setStoryboardRepairMessage] = useState('')
-  const [directorConsoleOpen, setDirectorConsoleOpen] = useState(false)
 
   const firstFrameTask = seg
     ? gen.tasks.find(
@@ -992,16 +990,6 @@ export default function SceneSegmentWorkbench({
 
   return (
     <>
-      <CameraDirectorConsole
-        open={directorConsoleOpen}
-        segment={seg}
-        sceneImageUrl={(() => {
-          const sceneAsset = segmentSettingAssets.find((item) => item.kind === '场景')
-          return sceneAsset?.url || sceneAsset?.thumb_url || null
-        })()}
-        onClose={() => setDirectorConsoleOpen(false)}
-        onSaved={onAssetsChanged}
-      />
       {error && (
         <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]" onClick={() => setError(null)}>
           <div role="dialog" aria-modal="true" className="w-full max-w-md rounded-xl border border-bad/45 bg-surface p-4 shadow-2xl" onClick={(event) => event.stopPropagation()}>
@@ -1267,13 +1255,6 @@ export default function SceneSegmentWorkbench({
                 {cameraContractReady ? '已自动锁定' : '已兼容旧分镜'}
               </span>
               <span>自动保持人物方向、左右位置与背景关系，避免镜头跳位。</span>
-              <button
-                type="button"
-                onClick={() => setDirectorConsoleOpen(true)}
-                className="ml-auto rounded border border-accent/30 bg-accent/[0.08] px-2 py-1 text-[8px] font-medium text-accent hover:bg-accent/[0.14]"
-              >
-                打开导演台
-              </button>
             </div>
             {(seg.camera_contract?.axis || seg.camera_contract?.blocking || !cameraContractReady) && (
               <details className="mt-1.5 rounded border border-border-soft bg-surface/35 px-2 py-1">

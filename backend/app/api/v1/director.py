@@ -221,31 +221,6 @@ async def repair_storyboard_contract(
     }
 
 
-@router.post("/segments/{segment_id}/stage-layout/auto")
-async def auto_stage_layout(
-    segment_id: str, user: CurrentUser, session: SessionDep
-) -> dict[str, Any]:
-    """把已有智能体分镜编译成可视化场景布置，不额外调用大模型。"""
-    layout = await storyboard_service.auto_stage_layout(
-        session, user.id, segment_id
-    )
-    return {"stage_layout": layout, "message": "已按剧本调度与正式镜头自动布置导演台"}
-
-
-@router.put("/segments/{segment_id}/stage-layout")
-async def update_stage_layout(
-    segment_id: str,
-    user: CurrentUser,
-    session: SessionDep,
-    payload: dict[str, Any] = Body(...),
-) -> dict[str, Any]:
-    """保存导演台人物、摄影机与空间锚点，并使 H3 编译缓存失效。"""
-    layout = await storyboard_service.update_stage_layout(
-        session, user.id, segment_id, payload.get("stage_layout")
-    )
-    return {"stage_layout": layout, "message": "导演台已保存并同步到 H3 空间约束"}
-
-
 @router.get("/camera-enums")
 async def camera_enums() -> dict[str, Any]:
     """机位三要素的合法枚举与规则摘要。"""
