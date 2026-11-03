@@ -86,6 +86,7 @@ type SettingAssetItem = {
   anchor: string
   label: string
   kind: '人物' | '场景' | '道具'
+  reason: string
   asset_id: string
   url: string | null
   thumb_url: string | null
@@ -246,6 +247,7 @@ export default function SceneSegmentWorkbench({
   const [cutPreviewError, setCutPreviewError] = useState<string | null>(null)
   const [confirmingAssetId, setConfirmingAssetId] = useState<string | null>(null)
   const [assetPreview, setAssetPreview] = useState<SettingAssetItem | null>(null)
+  const [storyboardPreview, setStoryboardPreview] = useState(false)
 
   const firstFrameTask = seg
     ? gen.tasks.find(
@@ -359,21 +361,58 @@ export default function SceneSegmentWorkbench({
     seg?.storyboard?.asset?.thumb_url ??
     null
 
-  /** 只取本段实际出现的人物和道具，供工作台展示并避免无关参考图稀释 H3 注意力。 */
+  /**
+   * 从故事板显式引用、镜头锚点和正文语义推断本段参考图。
+   * 场景先于人物和道具，保证 8 张生图参考上限内始终保留母场景拓扑与子场景执行区。
+   */
   const segmentSettingAssets = useMemo(() => {
     if (!plan || !seg) return []
-    const items: SettingAssetItem[] = []
+    const sceneItems: SettingAssetItem[] = []
+    const characterItems: (SettingAssetItem & { rank: number })[] = []
+    const propItems: (SettingAssetItem & { rank: number })[] = []
     const resolveAsset = (anchor: string) => {
       const confirmed = plan.assets[anchor]
       if (confirmed?.asset_id) return { ...confirmed, confirmed: true }
       const pending = plan.pending_assets?.[anchor]
       return pending?.asset_id ? { ...pending, confirmed: false } : null
     }
-    const corpus = JSON.stringify({ shots: seg.shots, storyboard: seg.storyboard })
+    const storyboardRefs = (seg.storyboard?.panels ?? []).flatMap((panel) => panel.asset_refs ?? [])
+    const storyboardRefText = storyboardRefs.join('\n')
+    const shotAnchorText = seg.shots.map((shot) => shot.anchor_character || '').join('\n')
+    const narrativeText = [
+      ...seg.shots.flatMap((shot) => [
+        shot.narrative_function,
+        shot.expression,
+        shot.emphasis,
+        shot.state_before,
+        shot.state_after,
+        shot.action,
+        shot.dialogue,
+      ]),
+      ...(seg.storyboard?.panels ?? []).flatMap((panel) => [
+        panel.description,
+        panel.blocking_and_gaze,
+      ]),
+    ].filter(Boolean).join('\n')
+    const referencesSubject = (anchor: string, name: string) =>
+      storyboardRefText.includes(anchor) || storyboardRefText.includes(name)
+    const anchorsSubject = (anchor: string, name: string) =>
+      shotAnchorText.includes(anchor) || shotAnchorText.includes(name)
+
     for (const c of plan.subjects.characters) {
-      if (!corpus.includes(c.name) && !corpus.includes(c.anchor)) continue
+      const fromStoryboard = referencesSubject(c.anchor, c.name)
+      const fromShotAnchor = anchorsSubject(c.anchor, c.name)
+      const fromNarrative = narrativeText.includes(c.name) || narrativeText.includes(c.anchor)
+      if (!fromStoryboard && !fromShotAnchor && !fromNarrative) continue
       const a = resolveAsset(c.anchor)
-      if (a?.asset_id) items.push({ ...a, anchor: c.anchor, label: c.name, kind: '人物' })
+      if (a?.asset_id) characterItems.push({
+        ...a,
+        anchor: c.anchor,
+        label: c.name,
+        kind: '人物',
+        reason: fromStoryboard ? '故事板明确引用' : fromShotAnchor ? '镜头主体锚定' : '动作或台词出现',
+        rank: fromStoryboard ? 0 : fromShotAnchor ? 1 : 2,
+      })
     }
     const sceneSubject = plan.subjects.scene
     const viewAnchor = sceneSubject.view_anchor || sceneSubject.anchor
@@ -392,26 +431,40 @@ export default function SceneSegmentWorkbench({
     for (const sceneReference of sceneReferences) {
       const sceneAsset = resolveAsset(sceneReference.anchor)
       if (!sceneAsset?.asset_id) continue
-      items.push({
+      sceneItems.push({
         ...sceneAsset,
         anchor: sceneReference.anchor,
         label: sceneReference.label,
         kind: '场景',
+        reason: sceneReference.anchor === viewAnchor && hasSeparateSceneView ? '本场可执行区域' : hasSeparateSceneView ? '空间拓扑继承' : '本场空间锁定',
       })
     }
     for (const p of plan.subjects.props) {
       const propText = JSON.stringify(p)
       const isMahjongProp = /麻将|条筒|牌具|牌组/.test(propText)
-      const segmentUsesMahjong = /麻将|[一二三四五六七八九]筒|[一二三四五六七八九]条|牌墙|弃牌|胡牌|碰牌|杠牌/.test(corpus)
-      if (
-        !corpus.includes(p.name) &&
-        !corpus.includes(p.anchor) &&
-        !(isMahjongProp && segmentUsesMahjong)
-      ) continue
+      const segmentUsesMahjong = /麻将|[一二三四五六七八九]筒|[一二三四五六七八九]条|牌墙|弃牌|胡牌|碰牌|杠牌/.test(narrativeText)
+      const fromStoryboard = referencesSubject(p.anchor, p.name)
+      const fromNarrative = narrativeText.includes(p.name) || narrativeText.includes(p.anchor)
+      const fromStorySemantics = isMahjongProp && segmentUsesMahjong
+      if (!fromStoryboard && !fromNarrative && !fromStorySemantics) continue
       const a = resolveAsset(p.anchor)
-      if (a?.asset_id) items.push({ ...a, anchor: p.anchor, label: p.name, kind: '道具' })
+      if (a?.asset_id) propItems.push({
+        ...a,
+        anchor: p.anchor,
+        label: p.name,
+        kind: '道具',
+        reason: fromStoryboard ? '故事板明确引用' : fromNarrative ? '镜头动作出现' : '剧情语义推断',
+        rank: fromStoryboard ? 0 : fromNarrative ? 1 : 2,
+      })
     }
-    return items.filter((item, index) => items.findIndex((other) => other.asset_id === item.asset_id) === index).slice(0, 9)
+    const items: SettingAssetItem[] = [
+      ...sceneItems,
+      ...characterItems.sort((left, right) => left.rank - right.rank),
+      ...propItems.sort((left, right) => left.rank - right.rank),
+    ]
+    return items
+      .filter((item, index) => items.findIndex((other) => other.asset_id === item.asset_id) === index)
+      .slice(0, 9)
   }, [plan, seg])
 
   const missingSceneReferences = useMemo(() => {
@@ -443,13 +496,16 @@ export default function SceneSegmentWorkbench({
   )
 
   useEffect(() => {
-    if (!assetPreview) return
+    if (!assetPreview && !storyboardPreview) return
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setAssetPreview(null)
+      if (event.key === 'Escape') {
+        setAssetPreview(null)
+        setStoryboardPreview(false)
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [assetPreview])
+  }, [assetPreview, storyboardPreview])
 
   const confirmSettingAsset = useCallback(async (assetId: string) => {
     if (confirmingAssetId) return
@@ -862,6 +918,49 @@ export default function SceneSegmentWorkbench({
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border px-3 py-2 text-[9px] text-ink-faint">
               <span className="text-accent/80">{assetPreview.anchor}</span>
               <span className="font-mono">{assetPreview.asset_id}</span>
+              <span>关联依据：{assetPreview.reason}</span>
+              <span className="ml-auto">点击空白处或按 Esc 关闭</span>
+            </div>
+          </div>
+        </div>
+      )}
+      {storyboardPreview && storyboardUrl && (
+        <div
+          className="fixed inset-0 z-[130] flex items-center justify-center bg-black/85 p-3 backdrop-blur-sm sm:p-6"
+          onClick={() => setStoryboardPreview(false)}
+          role="presentation"
+        >
+          <div
+            className="flex max-h-full w-full max-w-7xl flex-col overflow-hidden rounded-xl border border-border bg-canvas shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`第${seg.segment_no}段故事板大图`}
+          >
+            <div className="flex min-w-0 items-center gap-2 border-b border-border px-3 py-2.5">
+              <span className="truncate text-xs font-medium text-ink">第 {seg.segment_no} 段故事板</span>
+              <span className="rounded bg-accent/10 px-1.5 py-0.5 text-[9px] text-accent">
+                {seg.storyboard?.panel_count ?? 0} 格 · {seg.storyboard?.layout || '动作相位'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setStoryboardPreview(false)}
+                className="ml-auto rounded px-2 py-1 text-ink-faint transition hover:bg-white/[0.06] hover:text-ink"
+                aria-label="关闭故事板预览"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-black/45 p-3">
+              <img
+                src={storyboardUrl}
+                alt={`第${seg.segment_no}段故事板`}
+                className="max-h-[82vh] max-w-full rounded object-contain"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border px-3 py-2 text-[9px] text-ink-faint">
+              <span>整段动作相位预演图</span>
+              <span>参考资产由故事板引用、镜头主体与空间层级自动关联</span>
               <span className="ml-auto">点击空白处或按 Esc 关闭</span>
             </div>
           </div>
@@ -890,7 +989,17 @@ export default function SceneSegmentWorkbench({
             <>
               <div className="relative flex min-h-56 items-center justify-center overflow-hidden rounded-md border border-border-soft bg-black/25">
                 {storyboardUrl ? (
-                  <img src={storyboardUrl} alt={`第${seg.segment_no}段故事板`} className="max-h-[420px] w-full max-w-full object-contain" />
+                  <button
+                    type="button"
+                    onClick={() => setStoryboardPreview(true)}
+                    className="group relative flex w-full items-center justify-center overflow-hidden"
+                    title="查看故事板大图"
+                  >
+                    <img src={storyboardUrl} alt={`第${seg.segment_no}段故事板`} className="max-h-[420px] w-full max-w-full object-contain transition duration-200 group-hover:scale-[1.01]" />
+                    <span className="absolute inset-0 flex items-center justify-center bg-black/0 text-[10px] text-transparent transition group-hover:bg-black/35 group-hover:text-white">
+                      查看大图
+                    </span>
+                  </button>
                 ) : (
                   <div className="grid w-full grid-cols-2 gap-1.5 p-2">
                     {seg.storyboard.panels.map((panel, index) => (
@@ -1085,7 +1194,9 @@ export default function SceneSegmentWorkbench({
                     <div className="px-1.5 py-1">
                       <p className="truncate text-[9px] text-ink">{asset.label}</p>
                       <div className="flex items-center gap-1">
-                        <p className={`text-[8px] ${asset.confirmed ? 'text-ink-faint' : 'text-warn'}`}>{asset.kind}{asset.confirmed ? '' : ' · 待确认'}</p>
+                        <p className={`min-w-0 truncate text-[8px] ${asset.confirmed ? 'text-ink-faint' : 'text-warn'}`} title={asset.reason}>
+                          {asset.kind} · {asset.reason}{asset.confirmed ? '' : ' · 待确认'}
+                        </p>
                         {!asset.confirmed && (
                           <button
                             type="button"
