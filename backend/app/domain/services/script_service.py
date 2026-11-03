@@ -483,6 +483,30 @@ async def subject_anchors(session: AsyncSession, project_id: str) -> dict[str, A
     }
 
 
+def subject_target_anchor_map(anchors: dict[str, Any]) -> dict[str, str]:
+    """Map stable subject target ids to the current canonical seven-section anchors.
+
+    Historical assets may still carry name-based anchors such as
+    ``@SCN-公司体验厅``. Their target id is stable, so it is the reliable identity
+    used to recover and normalize them to ``@SCN-001-V01``.
+    """
+    from app.domain.services.subject_prompt_service import subject_id
+
+    result: dict[str, str] = {}
+    for kind, key in (
+        ("character", "characters"),
+        ("scene", "scenes"),
+        ("scene", "scene_views"),
+        ("prop", "props"),
+    ):
+        for item in anchors.get(key) or []:
+            name = str(item.get("name") or item.get("location") or "").strip()
+            anchor = str(item.get("anchor") or "").strip()
+            if name and anchor:
+                result[subject_id(kind, name)] = anchor
+    return result
+
+
 __all__ = [
     "list_episodes",
     "get_episode_detail",
@@ -491,4 +515,5 @@ __all__ = [
     "delete_episode",
     "beat_stats",
     "subject_anchors",
+    "subject_target_anchor_map",
 ]

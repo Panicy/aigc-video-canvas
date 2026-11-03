@@ -293,7 +293,13 @@ async def bind_target(
     asset.target_id = target_id
     if role:
         asset.role = role
-    if anchor_code is not None:
+    if target_kind == "subject" and target_id:
+        from app.domain.services import script_service
+
+        anchors = await script_service.subject_anchors(session, asset.project_id)
+        canonical = script_service.subject_target_anchor_map(anchors).get(target_id)
+        asset.anchor_code = canonical or anchor_code or asset.anchor_code
+    elif anchor_code is not None:
         asset.anchor_code = anchor_code
     await session.commit()
     await session.refresh(asset)
@@ -342,6 +348,15 @@ async def confirm_subject_asset(
                 "superseded_at": utcnow().isoformat(),
                 "superseded_by": asset.id,
             }
+
+    # The stable subject target id is authoritative. Repair old name-based anchors
+    # while confirming so later storyboard/H3 calls use the same canonical code.
+    from app.domain.services import script_service
+
+    anchors = await script_service.subject_anchors(session, asset.project_id)
+    canonical = script_service.subject_target_anchor_map(anchors).get(asset.target_id)
+    if canonical:
+        asset.anchor_code = canonical
 
     asset.meta_json = {
         **(asset.meta_json or {}),

@@ -24,7 +24,7 @@ from app.domain import catalog
 from app.domain.models.asset import Asset
 from app.domain.models.script import ScriptEpisode, ScriptScene
 from app.domain.models.storyboard import StoryboardSegment
-from app.domain.services import asset_service
+from app.domain.services import asset_service, script_service
 from app.errors import AppError, NotFound, ValidationError
 
 REF_FIELDS = (
@@ -933,6 +933,9 @@ async def _asset_manifest(
         mother = str(scene.asset_location or "").strip()
         if mother:
             subject_names.setdefault(subject_id("scene", mother), mother)
+    canonical_anchors = script_service.subject_target_anchor_map(
+        await script_service.subject_anchors(session, project_id)
+    )
     output: list[dict[str, str]] = []
     if mode != "refs":
         for number, asset_id in enumerate([x for x in [first_frame_asset_id, last_frame_asset_id] if x], 1):
@@ -955,7 +958,9 @@ async def _asset_manifest(
                 "label": f"<Picture {number}>" if is_storyboard or is_continuity else f"<Subject {number}>",
                 "name": asset.name or asset.anchor_code or asset.role,
                 "role": role,
-                "anchor": asset.anchor_code or "",
+                "anchor": canonical_anchors.get(
+                    str(asset.target_id or ""), asset.anchor_code or ""
+                ),
                 "use": (
                     "opening blocking and composition continuity"
                     if is_continuity

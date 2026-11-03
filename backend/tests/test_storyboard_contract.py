@@ -22,6 +22,8 @@ from app.domain.services.storyboard_service import (
     _scene_space_label,
     _storyboard_video_safe,
 )
+from app.domain.services.script_service import subject_target_anchor_map
+from app.domain.services.subject_prompt_service import subject_id
 import pytest
 
 
@@ -53,6 +55,22 @@ def test_storyboard_lists_authored_scene_and_keeps_parent_as_metadata() -> None:
     assert _scene_asset_key(scene) == "公司体验厅"
     assert _scene_anchor_key(scene) == "公司办公区"
     assert _scene_space_label(scene) == "公司体验厅（所属空间 公司办公区）"
+
+
+def test_stable_scene_target_recovers_legacy_name_based_anchor() -> None:
+    anchors = {
+        "characters": [],
+        "scenes": [{"location": "公司办公区", "anchor": "@SCN-001"}],
+        "scene_views": [
+            {"location": "公司体验厅", "anchor": "@SCN-001-V01"},
+        ],
+        "props": [],
+    }
+
+    mapping = subject_target_anchor_map(anchors)
+
+    assert mapping[subject_id("scene", "公司办公区")] == "@SCN-001"
+    assert mapping[subject_id("scene", "公司体验厅")] == "@SCN-001-V01"
 
 
 def test_storyboard_source_includes_scene_asset_contract() -> None:

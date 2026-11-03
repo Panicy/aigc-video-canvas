@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -903,6 +903,12 @@ async def scene_video_plan(
     for anchor in (parent_scene_anchor, view_scene_anchor):
         if anchor and anchor not in wanted:
             wanted.append(anchor)
+    target_anchor_map = script_service.subject_target_anchor_map(anchors)
+    wanted_target_anchors = {
+        target_id: anchor
+        for target_id, anchor in target_anchor_map.items()
+        if anchor in wanted
+    }
     asset_map: dict[str, dict[str, Any]] = {}
     pending_asset_map: dict[str, dict[str, Any]] = {}
     if wanted:
@@ -910,18 +916,25 @@ async def scene_video_plan(
             select(Asset)
             .where(
                 Asset.project_id == project.id,
-                Asset.anchor_code.in_(wanted),
+                or_(
+                    Asset.anchor_code.in_(wanted),
+                    Asset.target_id.in_(list(wanted_target_anchors)),
+                ),
                 Asset.status == "ready",
             )
             .order_by(Asset.created_at.desc())
         )
         for a in rows:
+            canonical_anchor = wanted_target_anchors.get(str(a.target_id or ""))
+            resolved_anchor = canonical_anchor or str(a.anchor_code or "")
+            if resolved_anchor not in wanted:
+                continue
             if (
                 asset_service.subject_review_status(a)
                 == asset_service.SUBJECT_REVIEW_PENDING
             ):
-                if a.anchor_code and a.anchor_code not in pending_asset_map:
-                    pending_asset_map[a.anchor_code] = {
+                if resolved_anchor not in pending_asset_map:
+                    pending_asset_map[resolved_anchor] = {
                         "asset_id": a.id,
                         "url": None,
                         "thumb_url": None,
@@ -929,8 +942,8 @@ async def scene_video_plan(
                 continue
             if not asset_service.is_confirmed_subject_asset(a):
                 continue
-            if a.anchor_code and a.anchor_code not in asset_map:
-                asset_map[a.anchor_code] = {
+            if resolved_anchor not in asset_map:
+                asset_map[resolved_anchor] = {
                     "asset_id": a.id,
                     "url": None,
                     "thumb_url": None,
