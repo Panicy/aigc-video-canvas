@@ -1248,17 +1248,23 @@ export default function SceneSegmentWorkbench({
             <span className="text-[10px] font-medium text-ink">分镜提示词</span>
             <span className="text-[9px] text-ink-faint">{seg.shots.length} 镜 · 按顺序合并成一份 H3 提示词</span>
           </div>
-          <div className={`mb-2 rounded-md border px-2 py-1.5 text-[8px] leading-relaxed ${cameraContractReady ? 'border-ok/30 bg-ok/5 text-ink-dim' : 'border-warn/35 bg-warn/5 text-warn'}`}>
+          <div className="mb-2 rounded-md border border-border-soft bg-canvas/45 px-2 py-1.5 text-[8px] leading-relaxed text-ink-faint">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-medium text-[9px]">机位控制合同</span>
-              <span className={`rounded px-1.5 py-0.5 ${cameraContractReady ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
-                {cameraContractReady ? '逐镜已锁定' : '旧分镜 · 使用继承规则'}
+              <span className="font-medium text-[9px] text-ink-dim">镜头连续性</span>
+              <span className={`rounded px-1.5 py-0.5 ${cameraContractReady ? 'bg-ok/10 text-ok' : 'bg-white/[0.055] text-ink-dim'}`}>
+                {cameraContractReady ? '已自动锁定' : '已兼容旧分镜'}
               </span>
-              {seg.camera_contract?.axis && <span className="text-ink-faint">主轴：{seg.camera_contract.axis}</span>}
+              <span>自动保持人物方向、左右位置与背景关系，避免镜头跳位。</span>
             </div>
-            {seg.camera_contract?.blocking && <p className="mt-1 text-ink-faint">调度：{seg.camera_contract.blocking}</p>}
-            {!cameraContractReady && (
-              <p className="mt-1">当前分镜缺少精确摄影机位置、轴侧、屏幕方向或背景锚点；H3 会保持已建立侧与空间地标。重新执行本场拆镜后可获得完整逐镜控制。</p>
+            {(seg.camera_contract?.axis || seg.camera_contract?.blocking || !cameraContractReady) && (
+              <details className="mt-1.5 rounded border border-border-soft bg-surface/35 px-2 py-1">
+                <summary className="cursor-pointer text-ink-faint hover:text-ink-dim">查看控制细节</summary>
+                <div className="mt-1 max-h-40 space-y-1 overflow-y-auto pr-1">
+                  {!cameraContractReady && <p>这份旧分镜没有逐镜记录空间数据；生成时会继承前镜已经建立的位置和方向。</p>}
+                  {seg.camera_contract?.axis && <p><span className="text-ink-dim">拍摄基准：</span>{seg.camera_contract.axis}</p>}
+                  {seg.camera_contract?.blocking && <p><span className="text-ink-dim">人物调度：</span>{seg.camera_contract.blocking}</p>}
+                </div>
+              </details>
             )}
           </div>
           <div className="space-y-1.5">
@@ -1274,12 +1280,15 @@ export default function SceneSegmentWorkbench({
                   <span className="rounded bg-canvas px-1 py-0.5 text-ink-faint">{shot.camera_move}</span>
                 </div>
                 {cameraContract && (
-                  <div className="mt-1.5 grid gap-1 rounded border border-border-soft bg-canvas/55 p-1.5 text-[8px] leading-relaxed text-ink-faint sm:grid-cols-2">
-                    <p><span className="text-ink-dim">位置：</span>{cameraContract.camera_position}</p>
-                    <p><span className="text-ink-dim">轴侧：</span>{cameraContract.camera_side}</p>
-                    <p><span className="text-ink-dim">方向：</span>{cameraContract.screen_direction}</p>
-                    <p><span className="text-ink-dim">背景：</span>{cameraContract.background_anchor}</p>
-                  </div>
+                  <details className="mt-1.5 rounded border border-border-soft bg-canvas/55 px-1.5 py-1 text-[8px] leading-relaxed text-ink-faint">
+                    <summary className="cursor-pointer hover:text-ink-dim">查看本镜位置控制</summary>
+                    <div className="mt-1 grid gap-1 sm:grid-cols-2">
+                      <p><span className="text-ink-dim">摄影机：</span>{cameraContract.camera_position}</p>
+                      <p><span className="text-ink-dim">拍摄侧：</span>{cameraContract.camera_side}</p>
+                      <p><span className="text-ink-dim">画面方向：</span>{cameraContract.screen_direction}</p>
+                      <p><span className="text-ink-dim">背景参照：</span>{cameraContract.background_anchor}</p>
+                    </div>
+                  </details>
                 )}
                 {shot.narrative_function && <p className="mt-1 text-[9px] text-ink-faint">职责：{shot.narrative_function}</p>}
                 {shot.action && <p className="mt-1 break-words text-[10px] leading-relaxed text-ink-dim">{shot.action}</p>}
