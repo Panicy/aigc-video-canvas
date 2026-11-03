@@ -995,6 +995,10 @@ export default function SceneSegmentWorkbench({
       <CameraDirectorConsole
         open={directorConsoleOpen}
         segment={seg}
+        sceneImageUrl={(() => {
+          const sceneAsset = segmentSettingAssets.find((item) => item.kind === '场景')
+          return sceneAsset?.url || sceneAsset?.thumb_url || null
+        })()}
         onClose={() => setDirectorConsoleOpen(false)}
         onSaved={onAssetsChanged}
       />

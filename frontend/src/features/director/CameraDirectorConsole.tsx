@@ -29,11 +29,13 @@ function errorText(error: unknown): string {
 export default function CameraDirectorConsole({
   open,
   segment,
+  sceneImageUrl,
   onClose,
   onSaved,
 }: {
   open: boolean
   segment: Segment
+  sceneImageUrl?: string | null
   onClose: () => void
   onSaved?: () => Promise<void> | void
 }) {
@@ -42,6 +44,7 @@ export default function CameraDirectorConsole({
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
+  const [backgroundMode, setBackgroundMode] = useState<'map' | 'scene'>(sceneImageUrl ? 'scene' : 'map')
   const stageRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<{ kind: 'character' | 'camera' | 'prop' | 'anchor'; id: string } | null>(null)
 
@@ -68,6 +71,7 @@ export default function CameraDirectorConsole({
     setShotNo(segment.shots[0]?.shot_no ?? 1)
     setMessage('')
     setError('')
+    setBackgroundMode(sceneImageUrl ? 'scene' : 'map')
     if (!segment.stage_layout) void automaticLayout()
     // Opening a segment is the only automatic trigger. Saving/reloading must not regenerate it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -213,6 +217,10 @@ export default function CameraDirectorConsole({
                 <span className="font-medium text-ink">{layout.scene_label}</span>
                 <span className="rounded bg-white/5 px-1.5 py-0.5 text-ink-faint">俯视布置</span>
                 <span className="ml-auto text-ink-faint">拖动人物、摄影机和空间锚点即可微调</span>
+                <div className="flex rounded border border-border-soft bg-canvas/75 p-0.5">
+                  <button type="button" onClick={() => setBackgroundMode('map')} className={`rounded px-2 py-1 text-[9px] ${backgroundMode === 'map' ? 'bg-white/10 text-ink' : 'text-ink-faint hover:text-ink-dim'}`}>平面布置</button>
+                  <button type="button" disabled={!sceneImageUrl} onClick={() => setBackgroundMode('scene')} className={`rounded px-2 py-1 text-[9px] disabled:opacity-35 ${backgroundMode === 'scene' ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink-dim'}`}>场景叠加</button>
+                </div>
               </div>
               <div
                 ref={stageRef}
@@ -225,7 +233,14 @@ export default function CameraDirectorConsole({
                 onPointerUp={() => { dragRef.current = null }}
                 onPointerCancel={() => { dragRef.current = null }}
               >
-                <div className="absolute inset-5 rounded border-2 border-white/10 bg-[linear-gradient(rgba(255,255,255,.025)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,.025)_1px,transparent_1px)] bg-[size:32px_32px]" />
+                {backgroundMode === 'scene' && sceneImageUrl && (
+                  <>
+                    <img src={sceneImageUrl} alt={`${layout.scene_label}场景设定图`} className="pointer-events-none absolute inset-5 h-[calc(100%-2.5rem)] w-[calc(100%-2.5rem)] rounded object-cover opacity-35 saturate-75" />
+                    <div className="pointer-events-none absolute inset-5 rounded bg-[#0d1514]/55" />
+                    <span className="pointer-events-none absolute bottom-7 right-7 z-10 rounded bg-black/65 px-2 py-1 text-[8px] text-white/55">场景设定图 · 仅作视觉参考</span>
+                  </>
+                )}
+                <div className={`absolute inset-5 rounded border-2 border-white/10 bg-[linear-gradient(rgba(255,255,255,.035)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,.035)_1px,transparent_1px)] bg-[size:32px_32px] ${backgroundMode === 'map' ? 'bg-[#1b2523]' : ''}`} />
                 <div className="absolute left-1/2 top-1/2 h-32 w-44 -translate-x-1/2 -translate-y-1/2 rounded-lg border border-accent/25 bg-[#263432] shadow-xl">
                   <div className="absolute inset-3 rounded border border-white/10 bg-[#244c3a]" />
                   <span className="absolute inset-0 flex items-center justify-center text-center text-[10px] font-medium text-ink-dim">{layout.zone_label}</span>
