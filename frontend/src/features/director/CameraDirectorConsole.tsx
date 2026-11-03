@@ -44,7 +44,7 @@ export default function CameraDirectorConsole({
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
-  const [backgroundMode, setBackgroundMode] = useState<'map' | 'scene'>(sceneImageUrl ? 'scene' : 'map')
+  const [backgroundMode, setBackgroundMode] = useState<'map' | 'scene'>('map')
   const stageRef = useRef<HTMLDivElement | null>(null)
   const dragRef = useRef<{ kind: 'character' | 'camera' | 'prop' | 'anchor'; id: string } | null>(null)
 
@@ -71,8 +71,8 @@ export default function CameraDirectorConsole({
     setShotNo(segment.shots[0]?.shot_no ?? 1)
     setMessage('')
     setError('')
-    setBackgroundMode(sceneImageUrl ? 'scene' : 'map')
-    if (!segment.stage_layout) void automaticLayout()
+    setBackgroundMode('map')
+    if (!segment.stage_layout || segment.stage_layout.version < 2) void automaticLayout()
     // Opening a segment is the only automatic trigger. Saving/reloading must not regenerate it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, segment.id])
@@ -219,7 +219,7 @@ export default function CameraDirectorConsole({
                 <span className="ml-auto text-ink-faint">拖动人物、摄影机和空间锚点即可微调</span>
                 <div className="flex rounded border border-border-soft bg-canvas/75 p-0.5">
                   <button type="button" onClick={() => setBackgroundMode('map')} className={`rounded px-2 py-1 text-[9px] ${backgroundMode === 'map' ? 'bg-white/10 text-ink' : 'text-ink-faint hover:text-ink-dim'}`}>平面布置</button>
-                  <button type="button" disabled={!sceneImageUrl} onClick={() => setBackgroundMode('scene')} className={`rounded px-2 py-1 text-[9px] disabled:opacity-35 ${backgroundMode === 'scene' ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink-dim'}`}>场景叠加</button>
+                  <button type="button" disabled={!sceneImageUrl} onClick={() => setBackgroundMode('scene')} className={`rounded px-2 py-1 text-[9px] disabled:opacity-35 ${backgroundMode === 'scene' ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink-dim'}`}>场景参考</button>
                 </div>
               </div>
               <div
@@ -233,14 +233,17 @@ export default function CameraDirectorConsole({
                 onPointerUp={() => { dragRef.current = null }}
                 onPointerCancel={() => { dragRef.current = null }}
               >
+                <div className="absolute inset-5 rounded border-2 border-white/10 bg-[#1b2523] bg-[linear-gradient(rgba(255,255,255,.035)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,.035)_1px,transparent_1px)] bg-[size:32px_32px]" />
                 {backgroundMode === 'scene' && sceneImageUrl && (
-                  <>
-                    <img src={sceneImageUrl} alt={`${layout.scene_label}场景设定图`} className="pointer-events-none absolute inset-5 h-[calc(100%-2.5rem)] w-[calc(100%-2.5rem)] rounded object-cover opacity-35 saturate-75" />
-                    <div className="pointer-events-none absolute inset-5 rounded bg-[#0d1514]/55" />
-                    <span className="pointer-events-none absolute bottom-7 right-7 z-10 rounded bg-black/65 px-2 py-1 text-[8px] text-white/55">场景设定图 · 仅作视觉参考</span>
-                  </>
+                  <div className="absolute right-8 top-8 z-30 w-[min(32%,330px)] overflow-hidden rounded-lg border border-border bg-canvas/95 shadow-2xl backdrop-blur">
+                    <div className="flex items-center gap-2 border-b border-border-soft px-2.5 py-2">
+                      <span className="text-[9px] font-medium text-ink">场景设定参考</span>
+                      <span className="ml-auto text-[8px] text-ink-faint">不参与坐标</span>
+                    </div>
+                    <img src={sceneImageUrl} alt={`${layout.scene_label}场景设定图`} className="max-h-56 w-full bg-black/25 object-contain" />
+                    <p className="px-2.5 py-2 text-[8px] leading-relaxed text-ink-faint">用于确认装修、材质和空间气质。人物与机位位置仍以平面布置为准。</p>
+                  </div>
                 )}
-                <div className={`absolute inset-5 rounded border-2 border-white/10 bg-[linear-gradient(rgba(255,255,255,.035)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,.035)_1px,transparent_1px)] bg-[size:32px_32px] ${backgroundMode === 'map' ? 'bg-[#1b2523]' : ''}`} />
                 <div className="absolute left-1/2 top-1/2 h-32 w-44 -translate-x-1/2 -translate-y-1/2 rounded-lg border border-accent/25 bg-[#263432] shadow-xl">
                   <div className="absolute inset-3 rounded border border-white/10 bg-[#244c3a]" />
                   <span className="absolute inset-0 flex items-center justify-center text-center text-[10px] font-medium text-ink-dim">{layout.zone_label}</span>
@@ -253,10 +256,10 @@ export default function CameraDirectorConsole({
                 <span className="absolute left-[17%] top-[47%] rounded border border-accent/35 bg-canvas/85 px-2 py-1 text-[9px] text-accent">180° 主轴</span>
 
                 {layout.fixed_anchors.map((item) => (
-                  <button key={item.anchor} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); dragRef.current = { kind: 'anchor', id: item.anchor } }} className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/15 bg-canvas/90 px-2 py-1 text-[8px] text-ink-dim shadow" style={{ left: `${item.x}%`, top: `${item.y}%` }}>⌖ {item.label}</button>
+                  <button key={item.anchor} title={item.label} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); dragRef.current = { kind: 'anchor', id: item.anchor } }} className="absolute max-w-32 -translate-x-1/2 -translate-y-1/2 truncate rounded-full border border-white/15 bg-canvas/90 px-2 py-1 text-[8px] text-ink-dim shadow" style={{ left: `${item.x}%`, top: `${item.y}%` }}>⌖ {item.label}</button>
                 ))}
                 {layout.props.map((item) => (
-                  <button key={item.anchor} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); dragRef.current = { kind: 'prop', id: item.anchor } }} className="absolute -translate-x-1/2 -translate-y-1/2 rounded border border-warn/25 bg-warn/10 px-2 py-1 text-[8px] text-warn shadow" style={{ left: `${item.x}%`, top: `${item.y}%` }}>◇ {item.label}</button>
+                  <button key={item.anchor} title={item.label} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); dragRef.current = { kind: 'prop', id: item.anchor } }} className="absolute max-w-28 -translate-x-1/2 -translate-y-1/2 truncate rounded border border-warn/25 bg-warn/10 px-2 py-1 text-[8px] text-warn shadow" style={{ left: `${item.x}%`, top: `${item.y}%` }}>◇ {item.label}</button>
                 ))}
                 {shotLayout.characters.map((item, index) => (
                   <button key={item.anchor} type="button" onPointerDown={(event) => { event.currentTarget.setPointerCapture(event.pointerId); dragRef.current = { kind: 'character', id: item.anchor } }} className="group absolute -translate-x-1/2 -translate-y-1/2" style={{ left: `${item.x}%`, top: `${item.y}%` }}>

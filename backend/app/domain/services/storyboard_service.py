@@ -219,7 +219,7 @@ def _normalize_stage_layout(value: Any) -> dict[str, Any]:
     if not shots:
         raise ValidationError("导演台至少需要一个镜头布置")
     return {
-        "version": 1,
+        "version": 2,
         "source": "manual" if value.get("source") == "manual" else "auto",
         "scene_label": str(value.get("scene_label") or "场景")[:120],
         "zone_label": str(value.get("zone_label") or "中央表演区")[:120],
@@ -269,7 +269,7 @@ async def auto_stage_layout(
         )
 
     props: list[dict[str, Any]] = []
-    prop_offsets = [(-5.0, 0.0), (5.0, 0.0), (0.0, 5.0), (0.0, -5.0)]
+    prop_offsets = [(-14.0, 0.0), (14.0, 0.0), (0.0, 14.0), (0.0, -14.0)]
     for item in anchors.get("props", []):
         if episode is not None and int(item.get("scene_no") or 0) != int(scene.scene_no or 0):
             continue
@@ -297,8 +297,9 @@ async def auto_stage_layout(
     anchor_slots = [(50.0, 8.0), (92.0, 50.0), (50.0, 92.0)]
     for index, label in enumerate(background_labels[:3]):
         x, y = anchor_slots[index]
+        short_label = label if len(label) <= 18 else f"背景参照 {index + 1}"
         fixed_anchors.append(
-            {"anchor": f"background-{index + 1}", "label": label, "x": x, "y": y, "position_label": _stage_position_label(x, y)}
+            {"anchor": f"background-{index + 1}", "label": short_label, "x": x, "y": y, "position_label": _stage_position_label(x, y)}
         )
 
     shots: list[dict[str, Any]] = []
