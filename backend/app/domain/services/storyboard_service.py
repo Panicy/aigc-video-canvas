@@ -219,8 +219,9 @@ def _normalize_stage_layout(value: Any) -> dict[str, Any]:
     if not shots:
         raise ValidationError("导演台至少需要一个镜头布置")
     return {
-        "version": 2,
+        "version": 3,
         "source": "manual" if value.get("source") == "manual" else "auto",
+        "confirmed": value.get("confirmed") is True,
         "scene_label": str(value.get("scene_label") or "场景")[:120],
         "zone_label": str(value.get("zone_label") or "中央表演区")[:120],
         "axis_label": str(value.get("axis_label") or "保持本场主轴")[:300],
@@ -331,6 +332,7 @@ async def auto_stage_layout(
     layout = _normalize_stage_layout(
         {
             "source": "auto",
+            "confirmed": False,
             "scene_label": _scene_space_label(scene),
             "zone_label": str(scene.asset_zone or scene.location or "中央表演区"),
             "axis_label": str(cached.get("axis") or "保持本场人物与行动目标形成的主轴"),
@@ -353,7 +355,11 @@ async def update_stage_layout(
 ) -> dict[str, Any]:
     segment = await get_segment(session, segment_id)
     await project_service.get_project(session, owner_id, segment.project_id)
-    layout = _normalize_stage_layout({**value, "source": "manual"} if isinstance(value, dict) else value)
+    layout = _normalize_stage_layout(
+        {**value, "source": "manual", "confirmed": True}
+        if isinstance(value, dict)
+        else value
+    )
     shot_numbers = {int(shot.shot_no or 0) for shot in segment.shots}
     layout_numbers = {int(item.get("shot_no") or 0) for item in layout["shots"]}
     if shot_numbers != layout_numbers:

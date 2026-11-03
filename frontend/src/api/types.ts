@@ -437,6 +437,7 @@ export type SceneVideoPlan = {
     stage_layout: {
       version: number
       source: 'auto' | 'manual'
+      confirmed: boolean
       scene_label: string
       zone_label: string
       axis_label: string

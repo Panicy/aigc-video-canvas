@@ -161,6 +161,8 @@ def test_h3_compiler_translates_director_stage_coordinates_to_relative_space() -
         "[Shot 2] At 00:03.500 镜头切至马桂珍。"
     )
     layout = {
+        "source": "manual",
+        "confirmed": True,
         "fixed_anchors": [{"label": "西侧入口"}, {"label": "北墙展示柜"}],
         "props": [{"label": "麻将桌", "position_label": "中央表演区"}],
         "shots": [
@@ -194,6 +196,14 @@ def test_h3_compiler_translates_director_stage_coordinates_to_relative_space() -
     assert source is not None
     assert "x" not in source["shots"][0]["camera"]
     assert source["shots"][0]["camera"]["position"] == "西南侧"
+
+    auto_layout = {**layout, "source": "auto"}
+    assert _ensure_stage_layout(detail, _linked_shots(), auto_layout) == detail
+    assert _stage_layout_for_prompt(auto_layout) is None
+
+    unconfirmed_layout = {**layout, "confirmed": False}
+    assert _ensure_stage_layout(detail, _linked_shots(), unconfirmed_layout) == detail
+    assert _stage_layout_for_prompt(unconfirmed_layout) is None
 
 
 def _valid_ref_fields() -> dict[str, str]:

@@ -768,7 +768,11 @@ def _ensure_stage_layout(
     layout: Any,
 ) -> str:
     """把导演台坐标翻译成 H3 能理解的相对站位，不向正文泄漏工程坐标。"""
-    if not isinstance(layout, dict):
+    if (
+        not isinstance(layout, dict)
+        or layout.get("source") != "manual"
+        or layout.get("confirmed") is not True
+    ):
         return detail
     layout_shots = {
         int(item.get("shot_no") or 0): item
@@ -821,7 +825,11 @@ def _ensure_stage_layout(
 
 def _stage_layout_for_prompt(layout: Any) -> dict[str, Any] | None:
     """Strip editor coordinates before sending the director layout to the language model."""
-    if not isinstance(layout, dict):
+    if (
+        not isinstance(layout, dict)
+        or layout.get("source") != "manual"
+        or layout.get("confirmed") is not True
+    ):
         return None
     return {
         "scene": str(layout.get("scene_label") or ""),
