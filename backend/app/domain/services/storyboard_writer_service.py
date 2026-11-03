@@ -502,6 +502,10 @@ _VISIBLE_AFTER_BLACKOUT_RE = re.compile(
     r"(?:灰尘|人物|剪影|身体|脸|手|账本|道具|光线|影子).{0,40}"
     r"(?:出现|扬起|落下|移动|可见|看见|显现|停留)"
 )
+_VISIBLE_AXIS_CROSSING_RE = re.compile(
+    r"过轴|越轴|跨轴|穿过主轴|跨越主轴|正轴镜头|中性镜头|沿轴移动|"
+    r"摄影机绕(?:到|至|过)|摄影机环绕"
+)
 
 
 def _validate_blackout_shots(shots: list[dict[str, Any]], segment_no: int) -> None:
@@ -551,6 +555,7 @@ def _validate_and_normalize(
     payloads: list[dict[str, Any]] = []
     output_dialogues: list[str] = []
     previous_exit: dict[str, Any] | None = None
+    previous_camera_side = ""
     shot_offset = 0
 
     for segment_no, raw_seg in enumerate(raw_segments, start=1):
@@ -561,6 +566,7 @@ def _validate_and_normalize(
             raise ValueError(f"段{segment_no} 没有 shots")
 
         shots: list[dict[str, Any]] = []
+        camera_contract: list[dict[str, Any]] = []
         segment_beats: list[int] = []
         duration = 0
         for shot_no, raw_shot in enumerate(raw_shots, start=1):
@@ -604,6 +610,27 @@ def _validate_and_normalize(
             if dialogue and not _text(raw_shot.get("emphasis"), 64):
                 raise ValueError(f"段{segment_no} 镜头{shot_no} 有台词但没有重音")
 
+            camera_position = _text(raw_shot.get("camera_position"), 240)
+            camera_side = _text(raw_shot.get("camera_side"), 160)
+            screen_direction = _text(raw_shot.get("screen_direction"), 160)
+            background_anchor = _text(raw_shot.get("background_anchor"), 240)
+            if not all((camera_position, camera_side, screen_direction, background_anchor)):
+                raise ValueError(
+                    f"段{segment_no} 镜头{shot_no} 缺少摄影机位置、主轴侧、屏幕方向或背景锚点"
+                )
+            if camera_side not in {"主轴A侧", "主轴B侧"}:
+                raise ValueError(
+                    f"段{segment_no} 镜头{shot_no} 的 camera_side 必须是“主轴A侧”或“主轴B侧”"
+                )
+            if previous_camera_side and camera_side != previous_camera_side:
+                crossing_evidence = " ".join((camera_position, move, action))
+                if not _VISIBLE_AXIS_CROSSING_RE.search(crossing_evidence):
+                    raise ValueError(
+                        f"段{segment_no} 镜头{shot_no} 从“{previous_camera_side}”切到“{camera_side}”但没有可见过轴过程；"
+                        "连续覆盖应保持同一主轴侧，确需换侧时请写明正轴重建或摄影机过轴路径"
+                    )
+            previous_camera_side = camera_side
+
             shots.append(
                 {
                     "shot_no": shot_no,
@@ -624,6 +651,16 @@ def _validate_and_normalize(
                     "tone": _text(raw_shot.get("tone"), 32),
                     "sound": _text(raw_shot.get("sound")),
                     "light": _text(raw_shot.get("light")),
+                }
+            )
+            camera_contract.append(
+                {
+                    "shot_no": shot_no,
+                    "axis": _text(scene_plan.get("axis"), 300),
+                    "camera_position": camera_position,
+                    "camera_side": camera_side,
+                    "screen_direction": screen_direction,
+                    "background_anchor": background_anchor,
                 }
             )
 
@@ -743,6 +780,7 @@ def _validate_and_normalize(
                     "dramatic_goal": _text(scene_plan.get("dramatic_goal")),
                     "axis": _text(scene_plan.get("axis")),
                     "blocking": _text(scene_plan.get("blocking")),
+                    "camera_contract": camera_contract,
                     "sound_design": _text(scene_plan.get("sound_design")),
                     "color_plan": _text(scene_plan.get("color_plan")),
                     "storyboard": storyboard,
@@ -853,6 +891,7 @@ def _user_prompt(
 3. 每镜 duration_s 为 1~15 秒整数；每个生成段镜头时长合计必须为 4~15 秒整数，绝不超过 15 秒；全场合计应贴合源节拍 est_seconds。
 4. 枚举只能取：shot_size={json.dumps(camera_rules.SHOT_SIZE, ensure_ascii=False)}；camera_view={json.dumps(camera_rules.CAMERA_VIEW, ensure_ascii=False)}；camera_move={json.dumps(camera_rules.CAMERA_MOVE, ensure_ascii=False)}。
 5. 每镜必须写 narrative_function、action、expression、anchor_character、状态前后、光影、色调、声音；有台词必须写 emphasis 重音。
+   同时写 camera_position（摄影机相对人物和固定地标的位置）、camera_side（只可写“主轴A侧”或“主轴B侧”）、screen_direction（主体在画面中的运动/视线方向）、background_anchor（主体身后稳定可辨的场景地标）。连续覆盖默认保持同一主轴侧；若有意从 A 侧换到 B 侧，必须在动作与机位路径里写出可见过轴过程或正轴重建镜头。
 6. 每段 storyboard 至少 4 格，起始→过程→反应→出口；复杂动作按七态增加。出口帧写全人物、手位、道具状态、光影、轴线、未完成动作。
 7. 你只需设计每格的动作相位、所属镜头、画面、站位/视线和资产引用。panel_count、panel_id、camera 和 clean_grid_prompt 由系统根据正式分镜编译，禁止输出这些重复字段。
 8. 本场路由为 {route}；故事板格数下限为 {_route_panel_minimum(route)}，起始格到出口格之间保持动作、站位、视线与道具状态连续。
@@ -866,7 +905,7 @@ JSON 结构：
 {{
   "scene_plan": {{"space_type":"S1-S4/O1-O2/X", "dramatic_goal":"", "axis":"", "blocking":"", "sound_design":"", "color_plan":""}},
   "segments": [{{
-    "shots": [{{"beat_start":1,"beat_end":2,"duration_s":5,"shot_size":"中景","camera_view":"斜角30-60°","camera_move":"固定","anchor_character":"角色名","narrative_function":"本镜推进的信息/关系/决策","action":"具体可见动作","expression":"具体面部肌肉/眼神/呼吸","state_before":"动作前人物与道具状态","state_after":"动作后人物与道具状态","dialogue":"原文台词或空串","emphasis":"重音或空串","tone":"","sound":"环境音/动作音/人声，不写BGM","light":"光源与色调"}}],
+    "shots": [{{"beat_start":1,"beat_end":2,"duration_s":5,"shot_size":"中景","camera_view":"斜角30-60°","camera_move":"固定","camera_position":"摄影机位于牌桌东南侧，朝向主角与门口","camera_side":"主轴A侧","screen_direction":"主角视线由画面左侧转向右侧门口","background_anchor":"主角身后固定可见茶柜与门框","anchor_character":"角色名","narrative_function":"本镜推进的信息/关系/决策","action":"具体可见动作","expression":"具体面部肌肉/眼神/呼吸","state_before":"动作前人物与道具状态","state_after":"动作后人物与道具状态","dialogue":"原文台词或空串","emphasis":"重音或空串","tone":"","sound":"环境音/动作音/人声，不写BGM","light":"光源与色调"}}],
     "storyboard": {{
       "layout":"2×2",
       "panels":[{{"phase":"起始","shot_no":1,"description":"","blocking_and_gaze":"","asset_refs":["图CHR-待绑定","图SCN-待绑定"]}}],

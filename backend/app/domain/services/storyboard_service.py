@@ -1023,6 +1023,11 @@ async def scene_video_plan(
                 "resolution": sg.resolution or "480P",
                 "render_asset_id": sg.render_asset_id,
                 "shots": [_shot_out(x) for x in sorted(sg.shots, key=lambda y: y.shot_no)],
+                "camera_contract": {
+                    "axis": str(cached.get("axis") or ""),
+                    "blocking": str(cached.get("blocking") or ""),
+                    "shots": cached.get("camera_contract") or [],
+                },
                 "storyboard": (
                     {
                         "layout": str(storyboard.get("layout") or ""),

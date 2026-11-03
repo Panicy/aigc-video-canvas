@@ -68,7 +68,7 @@ _STORYBOARD_REFERENCE_BLACKOUT_RE = re.compile(
 _COMPILE_LOCKS: dict[str, asyncio.Lock] = {}
 H3_COMPILE_TIMEOUT_S = 90
 H3_COMPILE_MAX_TOKENS = 2600
-H3_COMPILER_REVISION = 19
+H3_COMPILER_REVISION = 20
 
 _REF_LABEL_RE = re.compile(r"<(?:Subject|Picture|Video|Audio)\s+\d+>")
 _SUMMARY_PREFIX_RE = re.compile(r"^\[reference generation(?:\s*\+[^\]]+)?\]\s*", re.I)
@@ -689,6 +689,79 @@ def _ensure_shot_handoffs(detail: str, shot_count: int) -> str:
     return re.sub(r"\s+", " ", output).strip()
 
 
+def _camera_contract_rows(
+    cached: dict[str, Any], shots: list[dict[str, Any]]
+) -> tuple[str, list[dict[str, str]]]:
+    """Return authored camera geometry, with explicit legacy fallbacks.
+
+    Older segments only stored size/view/move. They keep working, but the prompt states that the
+    missing world-space facts inherit the established axis instead of inventing exact coordinates.
+    """
+    axis = str(cached.get("axis") or "").strip()
+    authored = {
+        int(item.get("shot_no") or 0): item
+        for item in (cached.get("camera_contract") or [])
+        if isinstance(item, dict)
+    }
+    rows: list[dict[str, str]] = []
+    for shot in shots:
+        shot_no = int(shot.get("shot_no") or len(rows) + 1)
+        item = authored.get(shot_no, {})
+        anchor = str(shot.get("anchor_character") or "主体").strip() or "主体"
+        direction_source = " ".join(
+            str(shot.get(key) or "") for key in ("state_before", "action", "state_after")
+        )
+        direction_match = re.search(
+            r"(?:从)?画面(?:左|右)(?:侧)?(?:向|转向|移向|走向)?画面(?:左|右)(?:侧)?|"
+            r"(?:向左|向右|左移|右移|左看|右看|看向左侧|看向右侧)",
+            direction_source,
+        )
+        rows.append(
+            {
+                "shot_no": str(shot_no),
+                "axis": str(item.get("axis") or axis).strip(),
+                "camera_position": str(item.get("camera_position") or f"按{shot.get('camera_view') or '既定视角'}观察{anchor}，位置继承本场已建立空间").strip(),
+                "camera_side": str(item.get("camera_side") or ("保持本场主轴已建立侧" if axis else "沿用上一镜已建立机位侧")).strip(),
+                "screen_direction": str(item.get("screen_direction") or (direction_match.group(0) if direction_match else "继承上一镜已建立的视线与运动方向")).strip(),
+                "background_anchor": str(item.get("background_anchor") or "保持上一镜可辨的固定门窗、家具、通道与光源关系").strip(),
+            }
+        )
+    return axis, rows
+
+
+def _ensure_camera_contract(
+    detail: str,
+    shots: list[dict[str, Any]],
+    *,
+    axis: str,
+    camera_rows: list[dict[str, str]],
+) -> str:
+    """Inject one deterministic world-space camera contract into every H3 shot."""
+    output = detail
+    rows = {int(item.get("shot_no") or 0): item for item in camera_rows}
+    for shot in shots:
+        shot_no = int(shot.get("shot_no") or 0)
+        row = rows.get(shot_no, {})
+        label_pattern = re.compile(
+            rf"(\[Shot\s+{shot_no}\](?:\s+At\s+00:\d{{2}}\.\d{{3}})?\s*)",
+            re.I,
+        )
+        match = label_pattern.search(output)
+        if not match:
+            continue
+        contract = (
+            f"机位合同：{shot.get('shot_size') or '既定景别'}，"
+            f"{shot.get('camera_view') or '既定视角'}，{shot.get('camera_move') or '既定运镜'}；"
+            f"摄影机位置：{row.get('camera_position') or '继承本场已建立空间'}；"
+            f"关系轴：{row.get('axis') or axis or '沿用当前人物与行动目标形成的有效轴线'}；"
+            f"机位侧：{row.get('camera_side') or '沿用已建立侧'}；"
+            f"屏幕方向：{row.get('screen_direction') or '继承前镜方向'}；"
+            f"背景锚点：{row.get('background_anchor') or '继承固定空间地标'}。"
+        )
+        output = output[: match.end()] + contract + output[match.end() :]
+    return re.sub(r"\s+", " ", output).strip()
+
+
 def _validate_shot_plan(detail: str, shots: list[dict[str, Any]]) -> list[dict[str, str]]:
     """Validate that H3 preserved shot count and exact authored cut points."""
     issues: list[dict[str, str]] = []
@@ -1213,6 +1286,7 @@ async def _compile_h3_prompt(
         }
         for shot in sorted(segment.shots, key=lambda item: item.shot_no)
     ]
+    camera_axis, camera_contract = _camera_contract_rows(cached, shots)
     manifest = await _asset_manifest(
         session,
         segment.project_id,
@@ -1267,6 +1341,8 @@ async def _compile_h3_prompt(
             "shot_timeline": shot_timeline,
             "shot_linkage": shot_linkage,
             "storyboard": storyboard,
+            "camera_axis": camera_axis,
+            "camera_contract": camera_contract,
             "continuity": continuity,
             "assets": manifest,
         },
@@ -1304,6 +1380,11 @@ async def _compile_h3_prompt(
         ],
         "entrance_frame": storyboard.get("entrance_frame") or {},
         "exit_frame": storyboard.get("exit_frame") or {},
+        "camera_contract": {
+            "axis": camera_axis,
+            "blocking": str(cached.get("blocking") or ""),
+            "shots": camera_contract,
+        },
         "continuity_contract": continuity,
         "assets_in_request_order": manifest,
         "upstream_seven_segment_prompt": _sanitize_shot_prompt_text(
@@ -1326,6 +1407,7 @@ async def _compile_h3_prompt(
 - [Shot 1] 不带时间码；后续镜头严格使用 shot_timeline 提供的切点，以 [Shot N] At 00:SS.mmm 开头并用中文写“镜头切至”。
 - 镜头数量、顺序、时长、动作相位、表演和剧情全部锁定，不合并、不拆分、不改序、不改时、不增写剧情。
 - 相邻镜头必须明确承接上一镜的终态：人物位置、姿态、视线、手位、持物、屏幕方向、轴线侧、光线、背景锚点和未完成动作。
+- camera_contract 是逐镜权威机位合同；每镜严格继承其中的摄影机相对位置、主轴侧、屏幕方向和背景锚点。换景别或视角只改变画框与遮挡关系，不擅自换轴侧或搬动固定空间。
 - subject_definitions 返回对象数组，每项结构为 {{"label":"<Subject 1>","definition":"中文描述"}}，真实定义每个输入引用。
 - summary 以 [reference generation] 开头，列出所有输入标签，并用中文说明这些素材如何共同生成本段。
 - retention_analysis 返回对象数组，每项包含 label、scope、marker、detail；marker 仅可使用合法保留度标记，其他内容写中文。
@@ -1426,6 +1508,12 @@ async def _compile_h3_prompt(
         detail_key = "detailed_description" if mode == "refs" else "integrated_multimodal_description"
         fields[detail_key] = _ensure_source_dialogues(fields[detail_key], shots)
         fields[detail_key] = _ensure_shot_handoffs(fields[detail_key], len(shots))
+        fields[detail_key] = _ensure_camera_contract(
+            fields[detail_key],
+            shots,
+            axis=camera_axis,
+            camera_rows=camera_contract,
+        )
         # Normalizers and deterministic binders can append text after the first cleanup pass.
         # Clean the final payload once more so the gate evaluates exactly what will be submitted.
         for key in required:

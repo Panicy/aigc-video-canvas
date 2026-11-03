@@ -238,6 +238,10 @@ def test_storyboard_engineering_fields_are_compiled_locally() -> None:
                         "shot_size": "中景",
                         "camera_view": "斜角30-60°",
                         "camera_move": "固定",
+                        "camera_position": "摄影机位于桌面东南侧，朝向甲与杯子",
+                        "camera_side": "主轴A侧",
+                        "screen_direction": "甲由画面左侧看向右侧杯子",
+                        "background_anchor": "甲身后固定可见右侧窗框",
                         "anchor_character": "甲",
                         "narrative_function": "建立决定",
                         "action": "甲按住杯子后抬眼。",
@@ -291,3 +295,8 @@ def test_storyboard_engineering_fields_are_compiled_locally() -> None:
     assert all(panel["camera"] == "中景 / 斜角30-60° / 固定" for panel in board["panels"])
     assert "CLEAN_GRID" in board["clean_grid_prompt"]
     assert "全图无文字" in board["clean_grid_prompt"]
+    camera = payload["seven_seg"]["camera_contract"][0]
+    assert camera["camera_position"] == "摄影机位于桌面东南侧，朝向甲与杯子"
+    assert camera["camera_side"] == "主轴A侧"
+    assert camera["screen_direction"] == "甲由画面左侧看向右侧杯子"
+    assert camera["background_anchor"] == "甲身后固定可见右侧窗框"

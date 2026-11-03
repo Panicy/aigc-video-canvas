@@ -422,6 +422,18 @@ export type SceneVideoPlan = {
       tone: string
       keyframe_asset_id: string | null
     }[]
+    camera_contract: {
+      axis: string
+      blocking: string
+      shots: {
+        shot_no: number
+        axis: string
+        camera_position: string
+        camera_side: string
+        screen_direction: string
+        background_anchor: string
+      }[]
+    }
     /** 每个 H3 生成段一张多面板故事板；面板表示动作相位，不表示剪辑点。 */
     storyboard: {
       layout: string

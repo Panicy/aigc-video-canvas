@@ -343,6 +343,19 @@ export default function SceneSegmentWorkbench({
     })
   }, [seg.shots])
   const linkageRows = h3Prompt?.shot_linkage?.length ? h3Prompt.shot_linkage : plannedLinkage
+  const cameraContractByShot = useMemo(
+    () => new Map((seg.camera_contract?.shots ?? []).map((item) => [item.shot_no, item])),
+    [seg.camera_contract?.shots],
+  )
+  const cameraContractReady = seg.shots.length > 0 && seg.shots.every((shot) => {
+    const item = cameraContractByShot.get(shot.shot_no)
+    return Boolean(
+      item?.camera_position &&
+      item.camera_side &&
+      item.screen_direction &&
+      item.background_anchor,
+    )
+  })
 
   const savedStoryboardAsset = seg?.storyboard?.asset
   const storyboardAssetStale = Boolean(savedStoryboardAsset?.stale && !storyboardTask?.asset_id)
@@ -1191,8 +1204,23 @@ export default function SceneSegmentWorkbench({
             <span className="text-[10px] font-medium text-ink">分镜提示词</span>
             <span className="text-[9px] text-ink-faint">{seg.shots.length} 镜 · 按顺序合并成一份 H3 提示词</span>
           </div>
+          <div className={`mb-2 rounded-md border px-2 py-1.5 text-[8px] leading-relaxed ${cameraContractReady ? 'border-ok/30 bg-ok/5 text-ink-dim' : 'border-warn/35 bg-warn/5 text-warn'}`}>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium text-[9px]">机位控制合同</span>
+              <span className={`rounded px-1.5 py-0.5 ${cameraContractReady ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
+                {cameraContractReady ? '逐镜已锁定' : '旧分镜 · 使用继承规则'}
+              </span>
+              {seg.camera_contract?.axis && <span className="text-ink-faint">主轴：{seg.camera_contract.axis}</span>}
+            </div>
+            {seg.camera_contract?.blocking && <p className="mt-1 text-ink-faint">调度：{seg.camera_contract.blocking}</p>}
+            {!cameraContractReady && (
+              <p className="mt-1">当前分镜缺少精确摄影机位置、轴侧、屏幕方向或背景锚点；H3 会保持已建立侧与空间地标。重新执行本场拆镜后可获得完整逐镜控制。</p>
+            )}
+          </div>
           <div className="space-y-1.5">
-            {seg.shots.map((shot) => (
+            {seg.shots.map((shot) => {
+              const cameraContract = cameraContractByShot.get(shot.shot_no)
+              return (
               <article key={`${seg.id}-${shot.shot_no}`} className="min-w-0 max-w-full overflow-hidden rounded-md border border-border-soft bg-surface/55 p-2">
                 <div className="flex flex-wrap items-center gap-1.5 text-[9px]">
                   <span className="font-medium text-accent">镜 {shot.shot_no}</span>
@@ -1201,12 +1229,21 @@ export default function SceneSegmentWorkbench({
                   <span className="rounded bg-canvas px-1 py-0.5 text-ink-faint">{shot.camera_view}</span>
                   <span className="rounded bg-canvas px-1 py-0.5 text-ink-faint">{shot.camera_move}</span>
                 </div>
+                {cameraContract && (
+                  <div className="mt-1.5 grid gap-1 rounded border border-border-soft bg-canvas/55 p-1.5 text-[8px] leading-relaxed text-ink-faint sm:grid-cols-2">
+                    <p><span className="text-ink-dim">位置：</span>{cameraContract.camera_position}</p>
+                    <p><span className="text-ink-dim">轴侧：</span>{cameraContract.camera_side}</p>
+                    <p><span className="text-ink-dim">方向：</span>{cameraContract.screen_direction}</p>
+                    <p><span className="text-ink-dim">背景：</span>{cameraContract.background_anchor}</p>
+                  </div>
+                )}
                 {shot.narrative_function && <p className="mt-1 text-[9px] text-ink-faint">职责：{shot.narrative_function}</p>}
                 {shot.action && <p className="mt-1 break-words text-[10px] leading-relaxed text-ink-dim">{shot.action}</p>}
                 {shot.dialogue && <p className="mt-1 break-words border-l-2 border-accent/45 pl-2 text-[10px] leading-relaxed text-ink">{shot.dialogue}</p>}
                 {(shot.state_before || shot.state_after) && <p className="mt-1 text-[9px] text-ink-faint">{shot.state_before || '起始状态'} → {shot.state_after || '结束状态'}</p>}
               </article>
-            ))}
+              )
+            })}
           </div>
 
           {linkageRows.length > 0 && (

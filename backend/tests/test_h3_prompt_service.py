@@ -1,10 +1,12 @@
 from app.domain.services.h3_prompt_service import (
+    _camera_contract_rows,
     _compile_extra_body,
     _bind_storyboard_references,
     _clean_workflow_language,
     _continuity_contract,
     _dedupe_shot_labels,
     _ensure_shot_handoffs,
+    _ensure_camera_contract,
     _ensure_source_dialogues,
     _json_object,
     _normalize_dialogue_tags,
@@ -104,6 +106,51 @@ def test_h3_compiler_adds_explicit_adjacent_shot_handoff() -> None:
     second = repaired.split("[Shot 2]", 1)[1]
     assert "开场动作承接上一镜末尾的身体姿态" in second
     assert "00:03.500" in second
+
+
+def test_h3_compiler_injects_authored_camera_contract_into_every_shot() -> None:
+    shots = _linked_shots()
+    cached = {
+        "axis": "林遥与阿青形成的关系轴",
+        "camera_contract": [
+            {
+                "shot_no": 1,
+                "camera_position": "摄影机位于平台内侧，朝向林遥与下方仓库",
+                "camera_side": "关系轴北侧",
+                "screen_direction": "林遥由画面右侧向左下方坠落",
+                "background_anchor": "画面右后方固定可见高窗与铁栏杆",
+            },
+            {
+                "shot_no": 2,
+                "camera_position": "摄影机仍在关系轴北侧，降低至栏杆下方仰拍阿青",
+                "camera_side": "关系轴北侧",
+                "screen_direction": "阿青由画面左侧探向右下方",
+                "background_anchor": "画面左后方固定可见同一扇高窗与铁栏杆",
+            },
+        ],
+    }
+    axis, rows = _camera_contract_rows(cached, shots)
+    detail = (
+        "[Shot 1] 林遥抓住账本继续下坠。 "
+        "[Shot 2] At 00:03.500 镜头切至阿青探出栏杆。"
+    )
+
+    compiled = _ensure_camera_contract(detail, shots, axis=axis, camera_rows=rows)
+
+    assert compiled.count("机位合同：") == 2
+    assert "摄影机位置：摄影机位于平台内侧，朝向林遥与下方仓库" in compiled
+    assert "机位侧：关系轴北侧" in compiled
+    assert "屏幕方向：阿青由画面左侧探向右下方" in compiled
+    assert "背景锚点：画面左后方固定可见同一扇高窗与铁栏杆" in compiled
+
+
+def test_h3_compiler_uses_conservative_camera_inheritance_for_legacy_segments() -> None:
+    axis, rows = _camera_contract_rows({"axis": "林遥与平台边缘形成的行动轴"}, _linked_shots())
+
+    assert axis == "林遥与平台边缘形成的行动轴"
+    assert rows[0]["camera_side"] == "保持本场主轴已建立侧"
+    assert rows[1]["screen_direction"] == "继承上一镜已建立的视线与运动方向"
+    assert "固定门窗、家具、通道与光源关系" in rows[0]["background_anchor"]
 
 
 def _valid_ref_fields() -> dict[str, str]:
