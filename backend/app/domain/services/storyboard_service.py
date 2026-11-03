@@ -327,6 +327,168 @@ async def set_shot_camera(
     }
 
 
+def _repair_storyboard_value(
+    segment: StoryboardSegment,
+    scene: ScriptScene,
+) -> dict[str, Any]:
+    """Rebuild the previs contract from the authoritative persisted shots.
+
+    This is an engineering repair, not a second creative pass: it keeps every shot, duration,
+    camera choice and generated video intact while replacing panels that refer to missing shots or
+    contradict the formal shot list.
+    """
+    from app.domain.services.storyboard_writer_service import _compile_clean_grid_prompt
+
+    shots = list(sorted(segment.shots, key=lambda item: item.shot_no))
+    if not shots:
+        raise ValidationError("当前生成段没有正式镜头，无法修复故事板", code="storyboard_repair_no_shots")
+
+    seven = dict(segment.seven_seg_json or {})
+    previous = dict(seven.get("storyboard") or {})
+    camera_rows = {
+        int(item.get("shot_no") or 0): item
+        for item in (seven.get("camera_contract") or [])
+        if isinstance(item, dict)
+    }
+
+    shot_numbers = [int(item.shot_no) for item in shots]
+    if len(shot_numbers) == 1:
+        assignments = shot_numbers * 4
+    elif len(shot_numbers) == 2:
+        assignments = [shot_numbers[0], shot_numbers[0], shot_numbers[1], shot_numbers[1]]
+    elif len(shot_numbers) == 3:
+        assignments = [shot_numbers[0], shot_numbers[0], shot_numbers[1], shot_numbers[2]]
+    else:
+        assignments = shot_numbers
+
+    scene_ref = f"图SCN-{str(scene.asset_location or scene.location or '').strip()}"
+    panels: list[dict[str, Any]] = []
+    by_no = {int(item.shot_no): item for item in shots}
+    for index, shot_no in enumerate(assignments):
+        shot = by_no[shot_no]
+        phase = "起始" if index == 0 else "出口" if index == len(assignments) - 1 else "反应" if index == len(assignments) - 2 else "过程"
+        if phase == "起始":
+            description_parts = [shot.state_before, shot.action]
+        elif phase == "出口":
+            description_parts = [shot.action, shot.state_after]
+        elif phase == "反应":
+            description_parts = [shot.expression, shot.state_after, shot.action]
+        else:
+            description_parts = [shot.action, shot.expression]
+        description = "；".join(dict.fromkeys(item.strip() for item in description_parts if str(item or "").strip()))
+
+        camera = camera_rows.get(shot_no, {})
+        blocking = "；".join(
+            item
+            for item in (
+                f"主体：{shot.anchor_character}" if shot.anchor_character else "",
+                str(camera.get("camera_position") or ""),
+                str(camera.get("screen_direction") or ""),
+                f"背景锚点：{camera.get('background_anchor')}" if camera.get("background_anchor") else "",
+            )
+            if item
+        ) or f"按{shot.shot_size}、{shot.camera_view}保持主体与场景关系"
+        refs = [
+            item
+            for item in (
+                f"图CHR-{shot.anchor_character}" if shot.anchor_character else "",
+                scene_ref,
+            )
+            if item
+        ]
+        panels.append(
+            {
+                "panel_id": f"段{segment.segment_no}-P{index + 1}",
+                "phase": phase,
+                "shot_no": shot_no,
+                "camera": " / ".join((shot.shot_size, shot.camera_view, shot.camera_move)),
+                "description": description or f"镜头{shot_no}的{phase}动作相位",
+                "blocking_and_gaze": blocking,
+                "asset_refs": refs,
+            }
+        )
+
+    axis = str(seven.get("axis") or "").strip()
+    first, last = shots[0], shots[-1]
+    old_entrance = dict(previous.get("entrance_frame") or {})
+    old_exit = dict(previous.get("exit_frame") or {})
+    entrance = {
+        "characters": str(first.state_before or old_entrance.get("characters") or first.anchor_character or "首镜主体进入动作起势"),
+        "hands": str(old_entrance.get("hands") or first.state_before or "手位承接首镜起始状态"),
+        "props": str(old_entrance.get("props") or first.state_before or "道具状态承接首镜起始状态"),
+        "light": str(first.light or old_entrance.get("light") or "沿用本场既定光线"),
+        "axis": str(axis or old_entrance.get("axis") or "沿用本场关系轴"),
+        "unfinished_action": str(first.action or old_entrance.get("unfinished_action") or "首镜动作即将开始"),
+    }
+    exit_frame = {
+        "characters": str(last.state_after or old_exit.get("characters") or last.anchor_character or "末镜主体保持动作终态"),
+        "hands": str(old_exit.get("hands") or last.state_after or "手位保持末镜终态"),
+        "props": str(old_exit.get("props") or last.state_after or "道具保持末镜终态"),
+        "light": str(last.light or old_exit.get("light") or "沿用本场既定光线"),
+        "axis": str(axis or old_exit.get("axis") or "沿用本场关系轴"),
+        "unfinished_action": str(last.action or old_exit.get("unfinished_action") or "末镜动作完成"),
+    }
+    columns = max(2, (len(panels) + 1) // 2)
+    layout = f"2×{columns}"
+    prompt = _compile_clean_grid_prompt(layout=layout, panels=panels)
+    return {
+        **previous,
+        "layout": layout,
+        "panel_count": len(panels),
+        "panels": panels,
+        "entrance_frame": entrance,
+        "exit_frame": exit_frame,
+        "clean_grid_prompt": prompt,
+    }
+
+
+async def repair_segment_storyboard_contract(
+    session: AsyncSession,
+    owner_id: str,
+    segment_id: str,
+) -> StoryboardSegment:
+    """Repair storyboard/shot conflicts without replacing shots or generated videos."""
+    segment = await get_segment(session, segment_id)
+    await project_service.get_project(session, owner_id, segment.project_id)
+    scene = await session.get(ScriptScene, segment.scene_id)
+    if scene is None:
+        raise NotFound("场不存在", code="scene_not_found")
+
+    storyboard = _repair_storyboard_value(segment, scene)
+    seven = dict(segment.seven_seg_json or {})
+    seven["storyboard"] = storyboard
+    seven["clean_grid_prompt"] = storyboard["clean_grid_prompt"]
+    seven["entrance_frame"] = storyboard["entrance_frame"]
+    seven["exit_frame"] = storyboard["exit_frame"]
+    seven["p3_checklist"] = (
+        f"故事板图：段{segment.segment_no} ✅ {storyboard['panel_count']}格({storyboard['layout']})"
+    )
+    seven["p45_previs_prompt"] = (
+        f"P4.5 PREVIS｜段{segment.segment_no}｜{storyboard['layout']}｜"
+        + " → ".join(
+            f"{item['panel_id']}[{item['phase']}] {item['camera']}：{item['description']}"
+            for item in storyboard["panels"]
+        )
+        + "。仅供预演沟通，不作为视频参考素材。"
+    )
+    seven.pop("h3_prompt_cache", None)
+    segment.seven_seg_json = seven
+    segment.qc_status = "stale"
+    await session.commit()
+
+    from app.domain.services import activity_log
+
+    activity_log.record(
+        "storyboard",
+        f"修复故事板合同 · 段{segment.segment_no}",
+        f"保留 {len(segment.shots)} 个正式镜头、原时长与已有视频，只按镜头重建 {storyboard['panel_count']} 个动作相位",
+        status="ok",
+        meta={"segment_id": segment.id, "scene_id": segment.scene_id, "phase": "storyboard_contract_repaired"},
+        project_id=segment.project_id,
+    )
+    return await get_segment(session, segment.id)
+
+
 # ---------------- 节拍覆盖率 ----------------
 
 

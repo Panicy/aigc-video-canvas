@@ -17,6 +17,7 @@ from app.domain.services.storyboard_writer_service import (
     _validate_blackout_shots,
 )
 from app.domain.services.storyboard_service import (
+    _repair_storyboard_value,
     _scene_anchor_key,
     _scene_asset_key,
     _scene_space_label,
@@ -127,6 +128,50 @@ def test_storyboard_scene_refs_are_bound_to_current_canonical_asset() -> None:
     assert refs == ["图CHR-段成", "图SCN-公司办公区"]
     assert "图SCN-牌桌北侧" not in storyboard["clean_grid_prompt"]
     assert "图SCN-公司办公区" in storyboard["clean_grid_prompt"]
+
+
+def test_storyboard_repair_covers_every_formal_shot_without_changing_shots() -> None:
+    shots = [
+        SimpleNamespace(
+            shot_no=index,
+            shot_size="中景",
+            camera_view="平视",
+            camera_move="固定",
+            anchor_character=f"角色{index}",
+            state_before=f"镜头{index}起态",
+            state_after=f"镜头{index}终态",
+            action=f"镜头{index}动作",
+            expression=f"镜头{index}反应",
+            light="右侧窗光",
+        )
+        for index in range(1, 5)
+    ]
+    segment = SimpleNamespace(
+        segment_no=1,
+        shots=shots,
+        seven_seg_json={
+            "axis": "牌桌关系轴",
+            "storyboard": {
+                "layout": "2×2",
+                "panels": [
+                    {"shot_no": 1, "phase": "起始"},
+                    {"shot_no": 1, "phase": "过程"},
+                    {"shot_no": 2, "phase": "反应"},
+                    {"shot_no": 2, "phase": "出口"},
+                ],
+            },
+        },
+    )
+    scene = SimpleNamespace(asset_location="周记茶室", location="茶室门厅")
+
+    repaired = _repair_storyboard_value(segment, scene)
+
+    assert [item["shot_no"] for item in repaired["panels"]] == [1, 2, 3, 4]
+    assert [item["phase"] for item in repaired["panels"]] == ["起始", "过程", "反应", "出口"]
+    assert all("图SCN-周记茶室" in item["asset_refs"] for item in repaired["panels"])
+    assert "镜头4动作" in repaired["panels"][-1]["description"]
+    assert repaired["panel_count"] == 4
+    assert "CLEAN_GRID" in repaired["clean_grid_prompt"]
 
 
 def test_storyboard_json_repairs_missing_member_and_array_commas() -> None:

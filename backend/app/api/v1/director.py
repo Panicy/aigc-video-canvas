@@ -207,6 +207,20 @@ async def qc_segment(
     return await storyboard_service.qc_segment(session, segment_id)
 
 
+@router.post("/segments/{segment_id}/repair-storyboard-contract")
+async def repair_storyboard_contract(
+    segment_id: str, user: CurrentUser, session: SessionDep
+) -> dict[str, Any]:
+    """按正式镜头重建故事板动作相位，不改镜头、时长和已有视频。"""
+    segment = await storyboard_service.repair_segment_storyboard_contract(
+        session, user.id, segment_id
+    )
+    return {
+        "segment": segment_out(segment),
+        "message": "故事板结构已按正式镜头修复；旧故事板图已过期，请重新生成图片",
+    }
+
+
 @router.get("/camera-enums")
 async def camera_enums() -> dict[str, Any]:
     """机位三要素的合法枚举与规则摘要。"""

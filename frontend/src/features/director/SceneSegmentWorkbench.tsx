@@ -253,6 +253,8 @@ export default function SceneSegmentWorkbench({
   const [confirmingAssetId, setConfirmingAssetId] = useState<string | null>(null)
   const [assetPreview, setAssetPreview] = useState<SettingAssetItem | null>(null)
   const [storyboardPreview, setStoryboardPreview] = useState(false)
+  const [repairingStoryboardConflict, setRepairingStoryboardConflict] = useState(false)
+  const [storyboardRepairMessage, setStoryboardRepairMessage] = useState('')
 
   const firstFrameTask = seg
     ? gen.tasks.find(
@@ -586,6 +588,22 @@ export default function SceneSegmentWorkbench({
   }, [plan.subjects.characters, seg, segmentSettingAssets, storyboardAssetId, storyboardAssetStale, storyboardAssetUnsafe])
 
   const usableStoryboardAssetId = storyboardConsistency.status === 'fail' ? null : storyboardAssetId
+
+  const repairStoryboardConflict = async () => {
+    if (repairingStoryboardConflict) return
+    setError(null)
+    setStoryboardRepairMessage('')
+    setRepairingStoryboardConflict(true)
+    try {
+      const result = await api.post<{ message: string }>(`/segments/${seg.id}/repair-storyboard-contract`)
+      await onAssetsChanged?.()
+      setStoryboardRepairMessage(result.message)
+    } catch (repairError) {
+      setError(errorText(repairError, '重建本场分镜失败'))
+    } finally {
+      setRepairingStoryboardConflict(false)
+    }
+  }
 
   const settingAssetIds = useMemo(
     () => segmentSettingAssets.filter((item) => item.confirmed).map((item) => item.asset_id),
@@ -1140,7 +1158,23 @@ export default function SceneSegmentWorkbench({
                       <p key={`${issue.severity}-${index}`}>{issue.severity === 'fail' ? '阻断：' : '说明：'}{issue.message}</p>
                     ))}
                   </div>
+                  {storyboardConsistency.status === 'fail' && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-bad/20 pt-2">
+                      <p className="min-w-0 flex-1 text-ink-dim">需要按正式镜头重建本场分镜结构；只重出故事板图片无法修复。</p>
+                      <button
+                        type="button"
+                        disabled={repairingStoryboardConflict}
+                        onClick={() => void repairStoryboardConflict()}
+                        className="inline-flex h-7 items-center justify-center rounded border border-bad/45 bg-bad/10 px-2.5 text-[9px] font-medium text-bad transition hover:bg-bad/15 disabled:opacity-50"
+                      >
+                        {repairingStoryboardConflict ? '正在修复…' : '按正式镜头修复'}
+                      </button>
+                    </div>
+                  )}
                 </details>
+              )}
+              {storyboardRepairMessage && (
+                <p className="mt-1.5 rounded border border-ok/30 bg-ok/5 px-2 py-1.5 text-[8px] leading-relaxed text-ok">{storyboardRepairMessage}</p>
               )}
               <div className="mt-2 grid min-w-0 grid-cols-2 gap-1 rounded-md border border-border-soft bg-black/15 p-1">
                 <button
@@ -1149,8 +1183,14 @@ export default function SceneSegmentWorkbench({
                       ? 'bg-white/[0.055] text-ink-dim hover:bg-white/[0.09] hover:text-ink'
                       : 'bg-accent/[0.12] text-accent hover:bg-accent/[0.18]'
                   }`}
-                  disabled={storyboardBusy || storyboardRunning || missingSceneReferences.length > 0}
-                  onClick={() => submitStoryboard(Boolean(storyboardUrl))}
+                  disabled={storyboardBusy || storyboardRunning || repairingStoryboardConflict || missingSceneReferences.length > 0}
+                  onClick={() => {
+                    if (storyboardConsistency.status === 'fail') {
+                      void repairStoryboardConflict()
+                      return
+                    }
+                    submitStoryboard(Boolean(storyboardUrl))
+                  }}
                 >
                   {(storyboardBusy || storyboardRunning) ? (
                     <span className="h-3 w-3 animate-spin rounded-full border border-current border-t-transparent" />
@@ -1164,11 +1204,15 @@ export default function SceneSegmentWorkbench({
                     </svg>
                   )}
                   <span className="truncate">
-                    {storyboardBusy || storyboardRunning
+                    {repairingStoryboardConflict
+                      ? '修复结构中…'
+                      : storyboardBusy || storyboardRunning
                       ? '生成中…'
                       : missingSceneReferences.length > 0
                         ? '先补场景资产'
-                        : storyboardUrl
+                        : storyboardConsistency.status === 'fail'
+                          ? '修复分镜冲突'
+                          : storyboardUrl
                           ? '重新生成'
                           : '生成故事板'}
                   </span>
