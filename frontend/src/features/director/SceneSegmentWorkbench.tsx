@@ -82,6 +82,16 @@ type DialogueAudioResult = {
   total: number
 }
 
+type SettingAssetItem = {
+  anchor: string
+  label: string
+  kind: '人物' | '场景' | '道具'
+  asset_id: string
+  url: string | null
+  thumb_url: string | null
+  confirmed: boolean
+}
+
 function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     return `${error.message}${error.hint ? `\n${error.hint}` : ''}`
@@ -235,6 +245,7 @@ export default function SceneSegmentWorkbench({
   const [cutPreviewBusy, setCutPreviewBusy] = useState(false)
   const [cutPreviewError, setCutPreviewError] = useState<string | null>(null)
   const [confirmingAssetId, setConfirmingAssetId] = useState<string | null>(null)
+  const [assetPreview, setAssetPreview] = useState<SettingAssetItem | null>(null)
 
   const firstFrameTask = seg
     ? gen.tasks.find(
@@ -351,15 +362,7 @@ export default function SceneSegmentWorkbench({
   /** 只取本段实际出现的人物和道具，供工作台展示并避免无关参考图稀释 H3 注意力。 */
   const segmentSettingAssets = useMemo(() => {
     if (!plan || !seg) return []
-    const items: {
-      anchor: string
-      label: string
-      kind: '人物' | '场景' | '道具'
-      asset_id: string
-      url: string | null
-      thumb_url: string | null
-      confirmed: boolean
-    }[] = []
+    const items: SettingAssetItem[] = []
     const resolveAsset = (anchor: string) => {
       const confirmed = plan.assets[anchor]
       if (confirmed?.asset_id) return { ...confirmed, confirmed: true }
@@ -438,6 +441,15 @@ export default function SceneSegmentWorkbench({
     () => segmentSettingAssets.filter((item) => !item.confirmed),
     [segmentSettingAssets],
   )
+
+  useEffect(() => {
+    if (!assetPreview) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setAssetPreview(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [assetPreview])
 
   const confirmSettingAsset = useCallback(async (assetId: string) => {
     if (confirmingAssetId) return
@@ -812,6 +824,49 @@ export default function SceneSegmentWorkbench({
           </div>
         </div>
       )}
+      {assetPreview && (
+        <div
+          className="fixed inset-0 z-[130] flex items-center justify-center bg-black/85 p-3 backdrop-blur-sm sm:p-6"
+          onClick={() => setAssetPreview(null)}
+          role="presentation"
+        >
+          <div
+            className="flex max-h-full w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-border bg-canvas shadow-2xl"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${assetPreview.label}资产预览`}
+          >
+            <div className="flex min-w-0 items-center gap-2 border-b border-border px-3 py-2.5">
+              <span className="truncate text-xs font-medium text-ink">{assetPreview.label}</span>
+              <span className="rounded bg-accent/10 px-1.5 py-0.5 text-[9px] text-accent">{assetPreview.kind}</span>
+              <span className={`rounded px-1.5 py-0.5 text-[9px] ${assetPreview.confirmed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
+                {assetPreview.confirmed ? '已确认' : '待确认'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setAssetPreview(null)}
+                className="ml-auto rounded px-2 py-1 text-ink-faint transition hover:bg-white/[0.06] hover:text-ink"
+                aria-label="关闭资产预览"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-black/45 p-3">
+              <img
+                src={assetPreview.url || assetPreview.thumb_url || ''}
+                alt={assetPreview.label}
+                className="max-h-[78vh] max-w-full rounded object-contain"
+              />
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-border px-3 py-2 text-[9px] text-ink-faint">
+              <span className="text-accent/80">{assetPreview.anchor}</span>
+              <span className="font-mono">{assetPreview.asset_id}</span>
+              <span className="ml-auto">点击空白处或按 Esc 关闭</span>
+            </div>
+          </div>
+        </div>
+      )}
     <div className="w-full min-w-0 max-w-full overflow-hidden rounded-xl border border-accent/25 bg-accent/[0.015]">
       <div className="flex min-w-0 flex-wrap items-center gap-2 border-b border-accent/20 bg-accent/[0.04] px-3 py-2">
         <span className="text-[11px] font-medium text-ink">当前生成段 {seg.segment_no}</span>
@@ -1013,7 +1068,17 @@ export default function SceneSegmentWorkbench({
                 {segmentSettingAssets.map((asset) => (
                   <div key={asset.asset_id} className={`overflow-hidden rounded border bg-surface/60 ${asset.confirmed ? 'border-border-soft' : 'border-warn/55'}`} title={`${asset.kind} · ${asset.label} · ${asset.anchor}`}>
                     {asset.thumb_url || asset.url ? (
-                    <img src={asset.thumb_url || asset.url || ''} alt={asset.label} className="aspect-[4/3] w-full max-w-full object-cover" />
+                      <button
+                        type="button"
+                        onClick={() => setAssetPreview(asset)}
+                        className="group relative block w-full overflow-hidden bg-black/30 text-left"
+                        title={`查看${asset.label}大图`}
+                      >
+                        <img src={asset.thumb_url || asset.url || ''} alt={asset.label} className="aspect-[4/3] w-full max-w-full object-cover transition duration-200 group-hover:scale-[1.02]" />
+                        <span className="absolute inset-0 flex items-center justify-center bg-black/0 text-[9px] text-transparent transition group-hover:bg-black/45 group-hover:text-white">
+                          查看大图
+                        </span>
+                      </button>
                     ) : (
                       <div className="flex aspect-[4/3] items-center justify-center text-[9px] text-ink-faint">无图</div>
                     )}
